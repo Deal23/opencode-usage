@@ -224,6 +224,9 @@ def refresh(config, device, home, request_input=None, open_report=None):
     for saved in sorted(unique.values()):
         try:
             data = core.read_snapshot(saved)
+            if config.get('exchange') and saved.resolve().parent == Path(config['exchange']).resolve() and data['device'] == device:
+                skipped += 1
+                continue
             if sync.receive(home, data, saved, check_only=True):
                 skipped += 1
                 sync.consume(home, saved)

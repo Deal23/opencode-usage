@@ -7,10 +7,11 @@ assert.match(html, /<details class="card sync-panel" open><summary>本机会话<
 assert.ok(html.indexOf('<summary>本机会话</summary>') > html.indexOf('id="activity-chart"') && html.indexOf('<summary>本机会话</summary>') < html.indexOf('<summary>模型用量</summary>'), 'local sessions should follow daily activity');
 assert.ok(!/id="(?:fprov|fmodel|from|to)"/.test(html), 'duplicate detail filters remain');
 assert.ok(!html.includes('项目 / agent'), 'unsupported search hint remains');
+assert.ok(!html.includes('（当前全局筛选）') && !html.includes('按星期和小时汇总，颜色越深代表 token 越多') && !html.includes('全年按周排列，每格一天'), 'redundant heatmap hints remain');
 const elements = new Map();
 function element(selector) {
   if (!elements.has(selector)) elements.set(selector, {
-    value:'',innerHTML:'',textContent:'',dataset:{},children:[],open:false,
+    value:'',innerHTML:'',textContent:'',dataset:{},children:[],open:false,classList:{toggle(){},add(){}},
     setAttribute(){},addEventListener(){},insertAdjacentHTML(){},
     closest(){return this;},appendChild(){},showModal(){this.open=true;},close(){this.open=false;},
     querySelector:element,getBoundingClientRect(){return {left:0,width:850};},setPointerCapture(){},releasePointerCapture(){},
@@ -22,6 +23,7 @@ const document = {
   querySelectorAll(selector) {
     if(selector==='.k-value') return Array.from({length:6},(_,i)=>element('kpi'+i));
     if(selector==='#activity-controls button') return ['0','30','7'].map(days=>{const button=element('period'+days);button.dataset.days=days;return button;});
+    if(selector==='#heatmap-controls button') return ['hours','calendar'].map(view=>{const button=element('heatmap'+view);button.dataset.view=view;return button;});
     return [];
   },
   createElement:()=>element('style'), head:element('head'),
@@ -29,7 +31,7 @@ const document = {
 // The obsolete chart has no container in the current template.
 const query = document.querySelector;
 document.querySelector = selector => selector==='#trend-chart' ? null : query(selector);
-const context = vm.createContext({document, console, setTimeout, clearTimeout});
+const context = vm.createContext({document, console, setTimeout, clearTimeout, setInterval, clearInterval});
 vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],context);
 vm.runInContext(`
 const savedSync=DATA.sync, savedDevices=DATA.devices;
@@ -39,7 +41,10 @@ renderSync();
 const syncHTML=document.querySelector('#sync-status').innerHTML;
 if(!syncHTML.includes('Mac &lt;工作机&gt;') || syncHTML.includes('device-a')) throw Error('device name fallback/escaping failed');
 if(!syncHTML.includes('2026/11/12 22:12') || syncHTML.includes('+00:00')) throw Error('readable sync time failed');
-if(!syncHTML.includes('未提供检查时间') || syncHTML.includes('<dt>最近检查</dt>')) throw Error('legacy heartbeat display failed');
+if(!syncHTML.includes('已接收') || syncHTML.includes('未提供检查时间') || syncHTML.includes('<dt>最近检查</dt>')) throw Error('legacy heartbeat display failed');
+DATA.local_device_id='device-a';renderSync();
+if(!document.querySelector('#sync-status').innerHTML.includes('尚未接收其他设备数据')) throw Error('local device should be hidden from sync status');
+DATA.local_device_id=null;renderSync();
 DATA.sync.devices['device-a'].checked_at='2026-11-13T05:25:00+00:00';
 DATA.sync.devices['device-a'].collection_ok=false;
 renderSync();
@@ -65,6 +70,31 @@ DATA={...DATA,rows:[
   {d:'2026-01-02',sid:'s2',title:'other',tot:3,cost:2,cost_missing:false,cr:0,prov:'p',model:'m'}
 ],activity_daily:[{date:'2026-01-01',total:0,cost:0},{date:'2026-01-02',total:18,cost:3},{date:'2026-01-10',total:0,cost:0}],activity_hours:[]};
 activitySpan=0;activityOffset=0;drawActivity();
+document.querySelectorAll('#heatmap-controls button')[1].onclick();
+let calendar=document.querySelector('#activity-heatmap').innerHTML;
+if(!calendar.includes('2026-01-02') || !calendar.includes('周一') || !calendar.includes('18 token') || document.querySelector('#calendar-nav').hidden) throw Error('calendar heatmap failed');
+if(!['周一','周二','周三','周四','周五','周六','周日'].every(day=>calendar.includes(day)) || !calendar.includes('viewBox="0 0 690 211"')) throw Error('calendar weekday labels or aligned height failed');
+if(!calendar.includes('url(#calendar-scale)') || !calendar.includes('每日 token') || !document.querySelector('#activity-summary').textContent.includes('2026 年') || !document.querySelector('#activity-insights').innerHTML.includes('1 / 365 天')) throw Error('calendar scale or yearly insights failed');
+activitySpan=1;activityOffset=0;drawActivity();
+if(!document.querySelector('#activity-summary').textContent.includes('18') || !document.querySelector('#activity-insights').innerHTML.includes('1 / 365 天') || !document.querySelector('#activity-heatmap').innerHTML.includes('2026-01-02')) throw Error('calendar affected by trend zoom');
+activitySpan=0;activityOffset=0;drawActivity();
+let calendarPrevented=false;
+document.querySelector('#activity-heatmap').onkeydown({type:'keydown',key:'Enter',preventDefault:()=>{calendarPrevented=true;},target:{closest:()=>({dataset:{day:'2026-01-02'}})}});
+if(!calendarPrevented || !document.querySelector('#activity-dialog').open) throw Error('calendar keyboard selection failed');
+document.querySelector('#activity-dialog').close();
+DATA={...DATA,activity_daily:[{date:'2025-12-30',total:1,cost:1},{date:'2026-01-02',total:18,cost:3}]};activitySpan=0;activityOffset=0;drawActivity();
+if(!document.querySelector('#calendar-year').innerHTML.includes('2025 年') || !document.querySelector('#calendar-year').innerHTML.includes('2026 年')) throw Error('calendar year options failed');
+document.querySelector('#calendar-year').onchange({target:{value:'2025'}});
+calendar=document.querySelector('#activity-heatmap').innerHTML;
+if(!calendar.includes('2025-12-30') || !calendar.includes('data-day="2025-01-01"') || document.querySelector('#calendar-year').value!=='2025' || (calendar.match(/data-day=/g)||[]).length!==365) throw Error('calendar year selection failed');
+document.querySelector('#calendar-year').onchange({target:{value:'2026'}});
+if(document.querySelector('#calendar-year').value!=='2026' || !document.querySelector('#activity-heatmap').innerHTML.includes('2026-12-31')) throw Error('calendar next year failed');
+DATA={...DATA,activity_daily:[{date:'2024-02-29',total:4,cost:1}]};activitySpan=0;drawActivity();
+calendar=document.querySelector('#activity-heatmap').innerHTML;
+if((calendar.match(/data-day=/g)||[]).length!==366 || !calendar.includes('2024-02-29')) throw Error('leap year calendar failed');
+DATA={...DATA,activity_daily:[{date:'2026-01-01',total:0,cost:0},{date:'2026-01-02',total:18,cost:3},{date:'2026-01-10',total:0,cost:0}]};activitySpan=0;activityOffset=0;
+document.querySelectorAll('#heatmap-controls button')[0].onclick();
+if(!document.querySelector('#calendar-nav').hidden || !document.querySelector('#activity-heatmap').innerHTML.includes('热力图')) throw Error('hourly heatmap switch failed');
 const chartElement=document.querySelector('#activity-chart'), hit={closest:()=>({dataset:{day:'2026-01-02'}})};
 chartElement.onwheel({clientX:60,deltaY:-1,preventDefault(){}});
 if(activitySpan!==7) throw Error('wheel zoom failed');
@@ -79,16 +109,21 @@ if(!document.querySelector('#activity-dialog').open) throw Error('dialog did not
 if(!document.querySelector('#activity-dialog-title').textContent.includes('2026-01-02')) throw Error('pointer click selected wrong date');
 let details=document.querySelector('#activity-day-detail').innerHTML;
 if(!details.includes('&lt;script&gt;') || details.includes('<script>') || !details.includes('15') || !details.includes('1 条缺价')) throw Error('daily session details failed');
-if(!details.includes('p / m · 66.7%') || !details.includes('p / m2 · 33.3%')) throw Error('daily model shares failed');
+if(!details.includes('当日总用量</span><strong>18 Token') || !details.includes('当日总参考花费</span><strong>¥3.00') || !details.includes('1 条缺价，仅已知部分')) throw Error('daily totals failed');
+if(!details.includes('模型占比</th>') || details.includes('仅统计当前筛选和当日消息')) throw Error('daily detail hint not simplified');
+if(!details.includes('p / m · 用量 66.7% · 花费 100.0%') || !details.includes('p / m2 · 用量 33.3% · 花费 0.0%')) throw Error('daily model shares failed');
 if(details.indexOf('&lt;script&gt;')>details.indexOf('other')) throw Error('sessions not ranked by daily tokens');
 DATA={...DATA,rows:DATA.rows.filter(r=>r.sid==='s2'),activity_daily:[{date:'2026-01-02',total:3,cost:2}]};
 drawActivity();details=document.querySelector('#activity-day-detail').innerHTML;
-if(details.includes('&lt;script&gt;') || !details.includes('other')) throw Error('selected-day details ignored filter');
+if(details.includes('&lt;script&gt;') || !details.includes('other') || !details.includes('3 Token') || !details.includes('¥2.00')) throw Error('selected-day details ignored filter');
 let prevented=false;
-document.querySelector('#activity-chart').onkeydown({key:'Enter',preventDefault:()=>{prevented=true;},target:{closest:()=>({dataset:{day:'2026-01-02'}})}});
+document.querySelector('#activity-chart').onkeydown({key:'Enter',currentTarget:document.querySelector('#activity-chart'),preventDefault:()=>{prevented=true;},target:{closest:()=>({dataset:{day:'2026-01-02'}})}});
 if(!prevented || !document.querySelector('#activity-day-detail').innerHTML.includes('other')) throw Error('keyboard day selection failed');
 showActivityDay('2026-01-03');
-if(!document.querySelector('#activity-day-detail').innerHTML.includes('当天没有匹配')) throw Error('empty day failed');
+if(!document.querySelector('#activity-day-detail').innerHTML.includes('当天没有匹配') || !document.querySelector('#activity-day-detail').innerHTML.includes('0 Token')) throw Error('empty day failed');
+DATA={...DATA,rows:[{d:'2026-01-03',sid:'s3',title:'zero',tot:0,cost:0,cost_missing:true,prov:'p',model:'zero'}]};
+showActivityDay('2026-01-03');
+if(!document.querySelector('#activity-day-detail').innerHTML.includes('用量 0.0% · 花费 —')) throw Error('zero-cost model share failed');
 document.querySelector('#activity-close').onclick();
 if(document.querySelector('#activity-dialog').open) throw Error('dialog did not close');
 DATA={...DATA,activity_daily:[{date:'2026-01-01',total:0,cost:0},{date:'2026-01-10',total:0,cost:0}]};activitySpan=0;activityOffset=0;drawActivity();
@@ -96,11 +131,57 @@ document.querySelectorAll('#activity-controls button')[2].onclick();
 if(activitySpan!==7 || activityOffset!==3) throw Error('week preset failed');
 document.querySelectorAll('#activity-controls button')[0].onclick();
 if(activitySpan!==10 || activityOffset!==0) throw Error('all preset failed');
+document.querySelector('#trend-zoom-in').onclick();
+if(activitySpan!==7) throw Error('zoom in button failed');
+document.querySelector('#trend-zoom-out').onclick();
+if(activitySpan!==10) throw Error('zoom out button failed');
+document.querySelectorAll('#activity-controls button')[2].onclick();
+document.querySelector('#trend-left').onpointerdown({button:0,pointerId:1});document.querySelector('#trend-left').onpointerup();
+if(activityOffset!==2) throw Error('pan button failed');
+let arrowPrevented=false;
+document.querySelector('#trend-controls').onkeydown({key:'ArrowRight',currentTarget:document.querySelector('#trend-controls'),preventDefault:()=>{arrowPrevented=true;}});
+if(!arrowPrevented || activityOffset!==3) throw Error('keyboard pan failed');
+document.querySelectorAll('#activity-controls button')[0].onclick();
 chartElement.onpointerdown({button:0,clientX:205,shiftKey:true,pointerId:1,target:hit});
 chartElement.onpointermove({clientX:422.5});chartElement.onpointerup({clientX:422.5,pointerId:1});
-if(activityOffset!==2 || activitySpan!==4) throw Error('box zoom failed');
+if(activityOffset!==1 || activitySpan!==6) throw Error('box zoom minimum failed');
+chartElement.onpointerdown({button:0,clientX:205,shiftKey:true,pointerId:1,target:hit});
+chartElement.onpointermove({clientX:220});chartElement.onpointerup({clientX:220,pointerId:1});
+if(hourSpan!==24 || activitySpan!==1) throw Error('single day box zoom failed');
+hourSpan=0;hourOffset=0;
 DATA={...DATA,rows:[],activity_daily:[],activity_hours:[]};drawActivity();
 if(document.querySelector('#activity-chart').innerHTML!=='') throw Error('empty filtered window failed');
+DATA=saved;activitySpan=0;activityOffset=0;activitySelected='';applyGlobal();
+DATA={...DATA,rows:[{d:'2026-01-02',h:5,tot:10,cost:2},{d:'2026-01-02',h:6,tot:20,cost:3}],activity_daily:[{date:'2026-01-02',total:30,cost:5}],activity_hours:[]};
+activitySpan=1;activityOffset=0;hourSpan=0;hourOffset=0;drawActivity();
+chartElement.onwheel({clientX:60,deltaY:-1,preventDefault(){}});
+if(hourSpan!==18 || !chartElement.innerHTML.includes('2026-01-02 05:00–06:00：10 token，¥2.00')) throw Error('hourly zoom and aggregation failed');
+for(let i=0;i<20;i++) chartElement.onwheel({clientX:60,deltaY:-1,preventDefault(){}});
+if(hourSpan!==6 || (chartElement.innerHTML.match(/data-day=/g)||[]).length!==6) throw Error('hourly zoom limit failed');
+chartElement.onwheel({clientX:60,deltaY:1,preventDefault(){}});
+if(hourSpan!==8) throw Error('hourly zoom out failed');
+document.querySelectorAll('#activity-controls button')[0].onclick();
+if(hourSpan!==0) throw Error('daily preset did not reset hourly zoom');
+chartElement.onpointerdown({button:0,clientX:205,shiftKey:true,pointerId:1,target:hit});
+chartElement.onpointermove({clientX:422.5});chartElement.onpointerup({clientX:422.5,pointerId:1});
+if(hourSpan<6 || hourSpan>=24 || (chartElement.innerHTML.match(/data-day=/g)||[]).length!==hourSpan) throw Error('daily box zoom to hours failed');
+chartElement.onpointerdown({button:0,clientX:205,shiftKey:true,pointerId:1,target:hit});
+chartElement.onpointermove({clientX:220});chartElement.onpointerup({clientX:220,pointerId:1});
+if(hourSpan!==6) throw Error('hourly box zoom minimum failed');
+hourSpan=0;hourOffset=0;
+DATA={...DATA,rows:[{d:'2026-01-01',h:23,sid:'a',title:'previous',tot:7,cost:1,cost_missing:false,prov:'p',model:'m',cr:0},{d:'2026-01-02',h:0,sid:'b',title:'current',tot:9,cost:2,cost_missing:false,prov:'p',model:'m',cr:0},{d:'2026-01-02',h:1,sid:'b',title:'current',tot:30,cost:5,cost_missing:false,prov:'p',model:'m',cr:0}],activity_daily:[{date:'2026-01-01',total:7,cost:1},{date:'2026-01-02',total:39,cost:7}],activity_hours:[]};
+activitySpan=1;activityOffset=1;hourSpan=6;hourOffset=0;drawActivity();
+moveActivity(-1);
+if(hourOffset!==-1 || !chartElement.innerHTML.includes('2026-01-01 23:00–24:00') || !chartElement.innerHTML.includes('2026-01-02 00:00–01:00') || !chartElement.innerHTML.includes('token · 2026-01-01 至 2026-01-02')) throw Error('hourly cross-day pan or date label failed');
+selectActivityDay({target:{closest:()=>({dataset:{day:'2026-01-02',hour:'0'}})}});
+details=document.querySelector('#activity-day-detail').innerHTML;
+if(!document.querySelector('#activity-dialog-title').textContent.includes('2026-01-02 00:00–01:00') || !details.includes('该小时总用量</span><strong>9 Token') || !details.includes('¥2.00') || details.includes('¥7.00')) throw Error('hourly consumption details failed');
+drawActivity();
+if(!document.querySelector('#activity-dialog-title').textContent.includes('00:00–01:00')) throw Error('hour selection lost on redraw');
+document.querySelector('#activity-dialog').close();
+chartElement.onpointerdown({button:0,clientX:70,shiftKey:false,pointerId:1,target:hit});chartElement.onpointerup({clientX:70,pointerId:1});
+if(!document.querySelector('#activity-dialog-title').textContent.includes('2026-01-01 23:00–24:00')) throw Error('hourly pointer selection failed');
+document.querySelector('#activity-dialog').close();hourSpan=0;hourOffset=0;
 DATA=saved;activitySpan=0;activityOffset=0;activitySelected='';applyGlobal();
 const models=Array.from({length:106},(_,i)=>({prov:'p',model:i===0?'<unsafe>':'model'+i,total:106-i,cost:i,input:0,output:0,cache:0,messages:1,share:1}));
 DATA={...DATA,models,projects:[],sessions:[]};tablePages.mtab=0;renderSummaries();renderModelDistribution('#model-distribution','total',n=>nf(n));renderModelDistribution('#model-cost-distribution','cost',n=>nf(n));

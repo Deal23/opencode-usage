@@ -839,6 +839,8 @@ class SyncTests(unittest.TestCase):
         core.store([self.row], self.ledger, {'m': [{'id': 'device-a', 'name': '测试设备'}]})
         page = self.home/'dashboard.html'
         render(self.ledger, page)
+        import html
+        self.assertIn('完整明细：' + html.escape(str(page.parent.resolve() / 'total.csv')), page.read_text(encoding='utf-8'))
         result = subprocess.run([node, str(Path(__file__).with_name('dashboard_smoke.cjs')), str(page)], capture_output=True, text=True, errors='replace')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

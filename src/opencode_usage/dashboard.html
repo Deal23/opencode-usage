@@ -139,6 +139,8 @@ dialog::backdrop{background:#11182799}
 .activity-card .activity-caption{margin:6px 0 2px}
 .activity-heading{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .activity-heading h2{margin:0}.activity-heading .period-controls{margin:0}
+.trend-controls{display:flex;align-items:center;gap:4px}.trend-controls button{border:1px solid #dce3f2;background:#fff;color:#465572;border-radius:7px;min-width:30px;padding:4px 7px;cursor:pointer;font:inherit;touch-action:none}.trend-controls button:focus-visible{outline:2px solid #596bec;outline-offset:2px}
+.calendar-year{display:flex;align-items:center;gap:5px;color:#53617b;font-size:12px}.calendar-year[hidden]{display:none}.calendar-year select{padding:5px 8px}
 .activity-chart-note{margin:8px 0 12px;color:#53617b;font-size:13px;line-height:1.6;overflow-wrap:anywhere}
 .grid2{align-items:stretch}
 .grid2 > .card{height:calc(100% - 10px)}
@@ -178,7 +180,7 @@ dialog::backdrop{background:#11182799}
 <header class="hero"><div><div class="eyebrow">OPENCODE / USAGE INSIGHTS</div>
 <h1>用量总览</h1>
 <div class="sub">@@START@@ — @@END@@　·　@@GENERATED@@　·　北京时间</div></div>
-<div class="hero-actions"><span id="refresh-status" role="status"></span><button type="button" class="session-button" id="refresh-report">刷新报告</button><button type="button" class="session-button" id="version-check" title="检查更新">v@@VERSION@@</button><button type="button" class="session-button" id="settings-open">设置</button><div class="badge">本地数据 · 隐私优先</div></div></header>
+<div class="hero-actions"><span id="refresh-status" role="status"></span><button type="button" class="session-button" id="refresh-report">刷新报告</button><button type="button" class="session-button" id="version-check" title="检查更新">v@@VERSION@@</button><button type="button" class="session-button" id="settings-open">设置</button></div></header>
 <dialog id="settings-dialog" aria-labelledby="settings-title"><div class="dialog-heading"><h2 id="settings-title">设置</h2><button type="button" id="settings-close">关闭</button></div><details class="settings-group" open><summary>常规设置</summary><h3>设备与数据源</h3><div class="settings-row"><label>设备名称 <input id="device-name" type="text"></label><button class="session-button" type="button" id="device-save">更新设备</button></div><div class="settings-row"><label>数据库路径 <input id="source-path" type="text"></label><button class="session-button" type="button" id="source-save">更新数据源</button></div><h3>报告设置</h3><p class="note">修改后刷新报告生效。</p><div class="settings-row"><label>UTC 时差 <input id="settings-timezone" type="number" min="-12" max="14" step="any"></label><label>美元汇率 <input id="settings-rate" type="number" min="0.000001" max="10000" step="any"></label><button type="button" class="session-button" id="settings-save">更新报告设置</button></div><label class="settings-check"><input id="settings-updates" type="checkbox"> 启动时检查更新</label><p class="group-status" role="status"></p></details><details class="settings-group"><summary>同步设置</summary><div class="toolbar"><label>交换目录 <input id="sync-exchange" type="text" placeholder="留空关闭同步"></label><label>直接使用价格文件 <input id="active-price-file" type="text" placeholder="留空使用工作目录默认文件"></label><button type="button" class="session-button" id="price-file-save">保存价格文件</button><label>价格同步文件 <input id="sync-price-file" type="text" placeholder="JSON 文件路径，留空关闭"></label><label>价格更新方式 <select id="sync-price-mode"><option value="append">追加（冲突时停止）</option><option value="overwrite">覆盖同键（同步文件优先）</option><option value="replace">整体替换本地价格</option></select></label><label><input id="sync-metadata" type="checkbox"> 共享标题和路径</label><label><input id="sync-relay" type="checkbox"> 转发全部历史</label><button type="button" class="session-button" id="sync-save">更新同步设置</button></div><p class="group-status" role="status"></p></details><details class="settings-group"><summary>数据与维护</summary><h3>导出快照</h3><div class="settings-row"><label>默认导出目录 <input id="export-dir" type="text" placeholder="留空使用工作目录默认位置"></label><button class="session-button" type="button" id="export-dir-save">保存默认目录</button></div><p class="note">输入文件路径或已有目录，留空使用默认导出目录。完整快照包含标题和项目路径，仅交给可信设备。</p><div class="settings-row"><label>导出路径 <input id="snapshot-path" type="text" placeholder="默认目录"></label><button class="session-button" type="button" id="export-snapshot">导出快照</button></div><label class="settings-check"><input id="snapshot-metadata" type="checkbox" checked> 包含标题和项目路径</label><h3>工作目录</h3><div class="settings-row"><label>当前目录 <input id="workspace-path" type="text" readonly></label><button class="session-button" type="button" id="open-workspace">打开</button><button class="session-button" type="button" id="migrate-workspace">迁移</button></div><h3>模型价格</h3><p class="note">价格文件：<span id="price-path">加载中</span>。固定单价仅作参考；留空表示未知，不是免费。复杂分档和分时价格请维护价格文件。</p><button class="session-button" type="button" id="prices-load">加载模型价格</button><div id="prices-panel" hidden><p id="prices-status" role="status"></p><label>缺价模型 <select id="price-missing"><option value="">请选择或手动输入</option></select></label><div class="settings-row"><label>供应商 <input id="price-provider"></label><label>模型 <input id="price-model"></label><label>生效日期 <input id="price-date" type="date"></label><label>币种 <select id="price-currency"><option>CNY</option><option>USD</option></select></label></div><div class="settings-row"><label>输入 <input id="price-input" type="number" min="0" step="any"></label><label>输出 <input id="price-output" type="number" min="0" step="any"></label><label>推理 <input id="price-reasoning" type="number" min="0" step="any"></label><label>缓存读 <input id="price-cache_read" type="number" min="0" step="any"></label><label>缓存写 <input id="price-cache_write" type="number" min="0" step="any"></label></div><div class="settings-row"><label>价格来源 <input id="price-source" placeholder="网址或说明"></label><button class="session-button" type="button" id="price-save">预览并保存</button></div><p class="note">单位：每百万 token。输入 0 代表明确免费；已保存的历史参考费用不会改变。当前价格回算历史仅是估算。</p><details><summary>已保存的自定义规则</summary><pre id="price-rules"></pre></details></div><h3>数据与维护</h3><div class="toolbar" id="settings-actions"><button class="session-button" type="button" id="install-update">更新程序</button><button class="session-button" type="button" data-action="export-csv">导出 CSV</button><button class="session-button" type="button" id="import-snapshot">导入快照</button><button class="session-button" type="button" data-action="backup-create">备份台账</button><button class="session-button" type="button" data-action="backup-restore">恢复备份</button><button class="session-button" type="button" data-action="diagnose">运行诊断</button></div><p class="note">换机请另存 ledger.db、当前价格文件（含未迁移的旧价格文件）及 report-settings.json（如存在）。自动备份不含价格和报表配置；共享价格文件可能位于工作目录外。新设备请建立独立身份。</p><p class="group-status" role="status"></p></details><p id="settings-status" role="status"></p></dialog><dialog id="confirm-dialog" aria-labelledby="confirm-title"><h2 id="confirm-title"></h2><p id="confirm-message" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><input id="confirm-input" type="text" style="width:100%" hidden><div class="toolbar"><button type="button" class="session-button" id="confirm-cancel">取消</button><button type="button" class="session-button" id="confirm-accept">确认</button></div></dialog>
 <div class="card overview-panel"><h2>用量总览</h2><div class="toolbar">
 <label>开始日期 <input type="date" id="gfrom"></label><label>结束日期 <input type="date" id="gto"></label>
@@ -192,17 +194,16 @@ dialog::backdrop{background:#11182799}
 </div>
 
 <div class="card activity-card">
-    <div class="activity-layout"><section><div class="activity-heading"><h2>每日趋势</h2><div class="period-controls" id="activity-controls"><button type="button" data-days="0" aria-pressed="true">全部</button><button type="button" data-days="30" aria-pressed="false">近 30 天</button><button type="button" data-days="7" aria-pressed="false">近一周</button></div></div><p class="activity-caption">按日期统计 token 与参考花费（柱：token，线：参考花费 ¥）</p><div class="activity-stats" id="activity-stats"></div><div class="trend-chart" id="activity-chart"></div><p class="activity-chart-note">滚轮缩放 · 左右拖动平移 · Shift + 拖动框选放大 · 单击查看会话</p></section><section><h2>活跃时段</h2><p class="activity-caption">按星期和小时汇总，颜色越深代表 token 越多</p><div class="activity-insights" id="activity-insights"></div><div class="trend-chart" id="activity-heatmap"></div><p class="activity-chart-note" id="activity-summary" aria-live="polite"></p></section></div>
+    <div class="activity-layout"><section><div class="activity-heading"><h2>每日趋势</h2><div class="period-controls" id="activity-controls"><button type="button" data-days="0" aria-pressed="true">全部</button><button type="button" data-days="30" aria-pressed="false">近 30 天</button><button type="button" data-days="7" aria-pressed="false">近一周</button></div><div class="trend-controls" id="trend-controls" role="group" aria-label="趋势缩放与移动"><button type="button" id="trend-zoom-in" aria-label="放大趋势" title="放大">＋</button><button type="button" id="trend-zoom-out" aria-label="缩小趋势" title="缩小">−</button><button type="button" id="trend-left" aria-label="向左移动趋势" title="向左移动，可长按">←</button><button type="button" id="trend-right" aria-label="向右移动趋势" title="向右移动，可长按">→</button></div></div><p class="activity-caption">柱：Token · 线：参考花费</p><div class="activity-stats" id="activity-stats"></div><div class="trend-chart" id="activity-chart" tabindex="0" aria-label="每日趋势图，左右方向键移动"></div><p class="activity-chart-note">滚轮缩放 · 拖动或方向键平移 · Shift 框选 · 点击查看详情</p></section><section><div class="activity-heading"><h2>活跃时段</h2><div class="period-controls" id="heatmap-controls"><button type="button" data-view="hours" aria-pressed="true">星期 / 小时</button><button type="button" data-view="calendar" aria-pressed="false">全年热力图</button></div><label class="calendar-year" id="calendar-nav" hidden>年份 <select id="calendar-year" aria-label="选择热力图年份"></select></label></div><p class="activity-caption" aria-hidden="true"></p><div class="activity-insights" id="activity-insights"></div><div class="trend-chart" id="activity-heatmap"></div><p class="activity-chart-note" id="activity-summary" aria-live="polite"></p></section></div>
 </div>
 <details class="card sync-panel" open><summary>本机会话</summary>
-<p class="note">来自本机数据库，不受上方筛选影响，也不重复计入累计用量。</p>
 <div class="session-toolbar"><button type="button" class="session-button session-button-danger" id="manage-delete">删除会话</button><button type="button" class="session-button session-button-danger" id="manage-confirm" hidden>确认删除</button><button type="button" class="session-button" id="manage-cancel" hidden>取消</button><span class="note" id="manage-status"></span></div>
   <div class="scroll five-rows"><table id="currenttab"><thead><tr>
     <th>序号 / 会话</th><th data-k="总token">总 token</th><th data-k="已记录花费CNY">原记录 CNY</th><th class="l" data-k="最近更新北京时间">最近更新（北京时间）</th><th class="l" data-k="会话标题">会话</th><th class="l" data-k="设备">设备</th><th class="l" data-k="目录">目录</th>
   </tr></thead><tbody></tbody></table></div>
 </details>
 <dialog id="activity-dialog" aria-labelledby="activity-dialog-title"><div class="dialog-heading"><h2 id="activity-dialog-title">会话消耗</h2><button type="button" id="activity-close">关闭</button></div><div id="activity-day-detail"></div></dialog>
-<dialog id="model-dialog" aria-labelledby="model-dialog-title"><div class="dialog-heading"><h2 id="model-dialog-title">模型消耗</h2><button type="button" id="model-dialog-close">关闭</button></div><p class="note">当前筛选范围内的参考费用，不等于账单。</p><div class="scroll five-rows"><table><thead><tr><th>Token</th><th>参考花费</th><th class="l">供应商 / 模型</th></tr></thead><tbody id="model-dialog-rows"></tbody></table></div></dialog>
+<dialog id="model-dialog" aria-labelledby="model-dialog-title"><div class="dialog-heading"><h2 id="model-dialog-title">模型消耗</h2><button type="button" id="model-dialog-close">关闭</button></div><p class="note">参考费用非账单。</p><div class="scroll five-rows"><table><thead><tr><th>Token</th><th>参考花费</th><th class="l">供应商 / 模型</th></tr></thead><tbody id="model-dialog-rows"></tbody></table></div></dialog>
 
 <details class="card sync-panel"><summary>模型用量</summary>
   <div class="model-split"><section><h3>Token 分布</h3><div class="model-distribution" id="model-distribution"></div></section><section><h3>参考费用分布</h3><div class="model-distribution" id="model-cost-distribution"></div></section></div>
@@ -224,7 +225,7 @@ dialog::backdrop{background:#11182799}
   </tr></thead><tbody></tbody></table></div>
 </details>
 
-<details class="card sync-panel"><summary>消息明细</summary><p class="note">使用顶部筛选；下方搜索只影响本表。完整明细见 total.csv。</p>
+<details class="card sync-panel"><summary>消息明细</summary><p class="note">完整明细：@@CSVPATH@@</p>
   <div class="toolbar">
     <input type="text" id="q" placeholder="搜索模型 / 会话 / 项目 / 设备…">
     <span class="muted" id="count"></span>
@@ -234,7 +235,7 @@ dialog::backdrop{background:#11182799}
   </tr></thead><tbody></tbody></table></div>
 </details>
 
-<details class="card sync-panel"><summary>设备与同步</summary><h2>设备来源</h2><p class="note">同一消息可能来自多台设备；总览只计一次，设备分项不可相加。</p><div id="device-summary"></div><h2>同步状态</h2><div id="sync-status"></div><details class="sync-help"><summary>时间与状态说明</summary>快照时间：对方导出时间；本机接收：合入本机的时间。<br>最近检查：对方运行同步的时间，旧版可能不提供。超过 24 小时提醒；无检查时间时参考快照。<br>时间均按报表时区显示；不代表云盘传输完成或对方已接收。</details></details>
+<details class="card sync-panel"><summary>设备与同步</summary><h2>设备来源</h2><p class="note">同一消息可能来自多台设备；设备分项不可相加。</p><div id="device-summary"></div><h2>同步状态</h2><div id="sync-status"></div><details class="sync-help"><summary>时间与状态说明</summary>快照时间：对方导出时间；本机接收：合入本机的时间。<br>最近检查：对方运行同步的时间，旧版可能不提供。超过 24 小时提醒；无检查时间时参考快照。<br>时间均按报表时区显示；不代表云盘传输完成或对方已接收。</details></details>
 
 <div class="foot">OCU · 本机与已导入的累计历史</div>
 </div>
@@ -373,10 +374,10 @@ function syncTime(value) {
   return new Date(date.getTime() + (DATA.timezone_offset ?? 8)*3600000).toISOString().slice(0,16).replace('T',' ').replaceAll('-','/');
 }
 function renderSync() {
-  $('#sync-status').innerHTML=Object.entries(DATA.sync?.devices||{}).map(([id,d])=>{
+  $('#sync-status').innerHTML=Object.entries(DATA.sync?.devices||{}).filter(([id])=>!DATA.local_device_id || id!==DATA.local_device_id).map(([id,d])=>{
     const known=(DATA.devices||[]).find(device=>device.id===id);
     const name=(d.name && d.name!==id ? d.name : known?.name && known.name!==id ? known.name : '未命名设备');
-    const state=d.collection_ok===false?'对方采集失败':d.stale? (d.checked_at?'超过 24 小时未检查':'快照已超过 24 小时') : d.checked_at?'已接收':'已接收 · 未提供检查时间';
+    const state=d.collection_ok===false?'已接收 · 对方采集失败':d.stale? (d.checked_at?'已接收 · 超过 24 小时未检查':'已接收 · 快照超过 24 小时') : '已接收';
     const times=[['快照时间',d.exported_at],['本机接收',d.received_at]];
     if(d.checked_at) times.push(['最近检查',d.checked_at]);
     return `<section class="sync-device"><div class="sync-heading"><strong>${esc(name)}</strong><span class="sync-state${d.collection_ok===false||d.stale?' warn':''}">${state}</span></div><dl class="sync-times">${times.map(([label,time])=>`<div><dt>${label}</dt><dd>${esc(syncTime(time))}</dd></div>`).join('')}</dl></section>`;
@@ -427,16 +428,70 @@ $('#model-dialog-close').onclick=()=>$('#model-dialog').close();
 renderModelDistribution('#model-distribution','total',n=>compactToken(n)+' token');
 renderModelDistribution('#model-cost-distribution','cost',n=>'¥'+n.toFixed(2));
 
-let activitySpan=0, activityOffset=0, activitySelected='';
+let activitySpan=0, activityOffset=0, activitySelected='', activitySelectedHour=null;
+let hourSpan=0, hourOffset=0;
+let heatmapView='hours', calendarYear=0;
 let activityLeft=60, activityWidth=725;
 const dayMs=86400000;
+function drawCalendar(days) {
+  const first=Number(days[0].date.slice(0,4)), last=Number(days[days.length-1].date.slice(0,4));
+  if(!calendarYear || calendarYear<first || calendarYear>last) calendarYear=last;
+  $('#calendar-year').innerHTML=Array.from({length:last-first+1},(_,i)=>`<option value="${last-i}">${last-i} 年</option>`).join('');
+  $('#calendar-year').value=String(calendarYear);
+  const byDate=new Map(days.map(d=>[d.date,d])), yearDays=days.filter(d=>d.date.startsWith(String(calendarYear)));
+  const max=Math.max(0,...yearDays.map(d=>d.total)), begin=Date.UTC(calendarYear,0,1), end=Date.UTC(calendarYear+1,0,1);
+  const start=(new Date(begin).getUTCDay()+6)%7, cell=12, left=38, top=24, height=211, rowHeight=19;
+  const from=$('#gfrom').value,to=$('#gto').value;
+  let svg=`<svg viewBox="0 0 690 ${height}" role="group" aria-label="${calendarYear} 年每日 token 热力图"><defs><linearGradient id="calendar-scale"><stop offset="0%" stop-color="#edf0f7"/><stop offset="1%" stop-color="#ced4f5"/><stop offset="100%" stop-color="#5c70ec"/></linearGradient></defs>`;
+  ['周一','周二','周三','周四','周五','周六','周日'].forEach((label,i)=>svg+=`<text x="0" y="${top+i*rowHeight+14}" style="font-size:10px">${label}</text>`);
+  for(let t=begin;t<end;t+=dayMs) {
+    const date=new Date(t), index=Math.round((t-begin)/dayMs), key=date.toISOString().slice(0,10), value=byDate.get(key)||{total:0,cost:0};
+    const x=left+Math.floor((start+index)/7)*cell, y=top+(start+index)%7*rowHeight, inRange=(!from||key>=from)&&(!to||key<=to);
+    if(date.getUTCDate()===1) svg+=`<text x="${x}" y="14" style="font-size:10px">${date.getUTCMonth()+1}月</text>`;
+    const alpha=max && value.total ? .2+.75*value.total/max : 0;
+    svg+=`<rect x="${x}" y="${y}" width="10" height="17" rx="2" fill="${inRange?'#edf0f7':'#f8f9fb'}"/>`;
+    if(inRange) svg+=`<rect x="${x}" y="${y}" width="10" height="17" rx="2" fill="#5468ed" fill-opacity="${alpha}" data-day="${key}" role="button" tabindex="0" aria-label="${key}，${compactToken(value.total)} token，查看会话"><title>${key}：${compactToken(value.total)} token，¥${value.cost.toFixed(2)} · 点击查看会话</title></rect>`;
+  }
+  const scaleX=45, scaleW=629;
+  svg+=`<text x="${scaleX}" y="174" style="font-size:10px">每日 token 用量 · 点击日期查看会话</text><rect x="${scaleX}" y="181" width="${scaleW}" height="8" rx="4" fill="url(#calendar-scale)"/><text x="${scaleX}" y="206" style="font-size:10px">0</text><text x="${scaleX+scaleW/2}" y="206" text-anchor="middle" style="font-size:10px">${compactToken(max/2)}</text><text x="${scaleX+scaleW}" y="206" text-anchor="end" style="font-size:10px">${compactToken(max)}</text></svg>`;
+  $('#activity-heatmap').innerHTML=svg;
+  const firstDate=String(calendarYear)+'-01-01', lastDate=String(calendarYear)+'-12-31';
+  const rangeStart=from && from>firstDate?from:firstDate, rangeEnd=to && to<lastDate?to:lastDate;
+  const count=rangeStart<=rangeEnd?Math.round((Date.parse(rangeEnd+'T00:00:00Z')-Date.parse(rangeStart+'T00:00:00Z'))/dayMs)+1:0;
+  const total=yearDays.reduce((sum,d)=>sum+d.total,0), cost=yearDays.reduce((sum,d)=>sum+d.cost,0);
+  renderActivityInsights(yearDays,count,total,DATA.rows.filter(r=>r.d>=firstDate && r.d<=lastDate));
+  $('#activity-summary').textContent=`${calendarYear} 年 · 总 token：${compactToken(total)} · 参考花费：¥${cost.toFixed(2)}`;
+}
+function renderActivityInsights(days,count,total,rows) {
+  const cached=rows.reduce((sum,r)=>sum+r.cr,0), modelUsage=new Map();
+  rows.forEach(r=>{const key=r.prov+' / '+r.model; modelUsage.set(key,(modelUsage.get(key)||0)+r.tot);});
+  const topModel=[...modelUsage.entries()].sort((a,b)=>b[1]-a[1])[0], activeDays=days.filter(d=>d.total>0).length;
+  $('#activity-insights').innerHTML=`<div class="activity-stat"><span>活跃天数</span><strong>${activeDays} / ${count} 天</strong></div><div class="activity-stat"><span>缓存读占总 token</span><strong>${total ? (cached/total*100).toFixed(1) : '0.0'}%</strong></div><div class="activity-stat"><span>主要使用模型</span><strong>${topModel ? esc(topModel[0]) : '无用量'}</strong></div>`;
+}
+$('#calendar-year').onchange=event=>{calendarYear=Number(event.target.value);drawActivity();};
+document.querySelectorAll('#heatmap-controls button').forEach(button=>button.onclick=()=>{
+  heatmapView=button.dataset.view;
+  document.querySelectorAll('#heatmap-controls button').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
+  $('#calendar-nav').hidden=heatmapView!=='calendar';
+  drawActivity();
+});
+function openHeatmapDay(event) {
+  const target=event.target.closest('[data-day]'); if(!target) return;
+  if(event.type==='keydown' && event.key!=='Enter' && event.key!==' ') return;
+  if(event.type==='keydown') event.preventDefault();
+  showActivityDay(target.dataset.day); if(!$('#activity-dialog').open) $('#activity-dialog').showModal();
+}
+$('#activity-heatmap').onclick=openHeatmapDay; $('#activity-heatmap').onkeydown=openHeatmapDay;
 function drawActivity() {
   const daily = DATA.activity_daily;
-  if (!daily.length) { ['activity-chart','activity-heatmap','activity-stats','activity-insights'].forEach(id=>$('#'+id).innerHTML='');$('#activity-summary').textContent='无匹配数据';if($('#activity-dialog').open) $('#activity-dialog').close();return; }
+  if (!daily.length) { ['activity-chart','activity-heatmap','activity-stats','activity-insights'].forEach(id=>$('#'+id).innerHTML='');$('#activity-summary').textContent='无匹配数据';$('#calendar-nav').hidden=true;if($('#activity-dialog').open) $('#activity-dialog').close();return; }
+  $('#calendar-nav').hidden=heatmapView!=='calendar';
   const first=Date.parse(daily[0].date+'T00:00:00Z'), last=Date.parse(daily[daily.length-1].date+'T00:00:00Z');
   const totalDays=Math.round((last-first)/dayMs)+1;
   activitySpan=activitySpan ? Math.min(Math.max(1,activitySpan),totalDays) : totalDays;
   activityOffset=Math.min(Math.max(0,activityOffset),totalDays-activitySpan);
+  if(activitySpan!==1) {hourSpan=0;hourOffset=0;}
+  if(hourSpan) {hourSpan=Math.max(6,Math.min(24,hourSpan));hourOffset=Math.max(-activityOffset*24,Math.min((totalDays-activityOffset)*24-hourSpan,hourOffset));}
   const start=first+activityOffset*dayMs, end=start+(activitySpan-1)*dayMs;
   const byDate=new Map(daily.map(r=>[r.date,r])), days=[];
   for(let t=start;t<=end;t+=86400000) {const date=new Date(t).toISOString().slice(0,10);days.push(byDate.get(date)||{date,total:0,cost:0});}
@@ -445,15 +500,16 @@ function drawActivity() {
   const peakDay=days.reduce((best,d)=>d.total>best.total?d:best,days[0]);
   $('#activity-stats').innerHTML=`<div class="activity-stat"><span>日均 token（含无用量日期）</span><strong>${compactToken(Math.round(sumTokens/days.length))}</strong></div><div class="activity-stat"><span>日均参考花费</span><strong>¥${(sumCost/days.length).toFixed(2)}</strong></div><div class="activity-stat"><span>最高用量日</span><strong>${peakDay.total ? peakDay.date.slice(5).replace('-','/')+' · '+compactToken(peakDay.total) : '无用量'}</strong></div>`;
   const firstDate=days[0].date, lastDate=days[days.length-1].date;
-  const periodRows=DATA.rows.filter(r=>r.d>=firstDate && r.d<=lastDate);
-  const cached=periodRows.reduce((sum,r)=>sum+r.cr,0), modelUsage=new Map();
-  periodRows.forEach(r=>{const key=r.prov+' / '+r.model; modelUsage.set(key,(modelUsage.get(key)||0)+r.tot);});
-  const topModel=[...modelUsage.entries()].sort((a,b)=>b[1]-a[1])[0];
-  const activeDays=days.filter(d=>d.total>0).length;
-  $('#activity-insights').innerHTML=`<div class="activity-stat"><span>活跃天数</span><strong>${activeDays} / ${days.length} 天</strong></div><div class="activity-stat"><span>缓存读占总 token</span><strong>${sumTokens ? (cached/sumTokens*100).toFixed(1) : '0.0'}%</strong></div><div class="activity-stat"><span>主要使用模型</span><strong>${topModel ? esc(topModel[0]) : '无用量'}</strong></div>`;
+  renderActivityInsights(days,days.length,sumTokens,DATA.rows.filter(r=>r.d>=firstDate && r.d<=lastDate));
   const w=850,h=260,R=65,T=20,B=38;
   const nice = n => {if(!n)return 1; const p=10**Math.floor(Math.log10(n/4)), v=n/4;return [1,2,5,10].map(x=>x*p).find(x=>x>=v)};
-  const maxTokens=Math.max(0,...days.map(d=>d.total)), maxCost=Math.max(0,...days.map(d=>d.cost));
+  let chartDays=days;
+  if(hourSpan) {
+    chartDays=Array.from({length:hourSpan},(_,i)=>{const index=hourOffset+i, date=new Date(start+Math.floor(index/24)*dayMs).toISOString().slice(0,10), hour=((index%24)+24)%24;return {date,hour,total:0,cost:0};});
+    const hourly=new Map(chartDays.map(d=>[d.date+'/'+d.hour,d]));
+    DATA.rows.forEach(r=>{const d=hourly.get(r.d+'/'+r.h);if(d){d.total+=r.tot;d.cost+=r.cost;}});
+  }
+  const maxTokens=Math.max(0,...chartDays.map(d=>d.total)), maxCost=Math.max(0,...chartDays.map(d=>d.cost));
   const step=nice(maxTokens), ceil=Math.ceil(maxTokens/step)*step||step*4;
   const costStep=nice(maxCost), costCeil=Math.ceil(maxCost/costStep)*costStep||costStep*4;
   const money=n=>n.toFixed(2);
@@ -462,16 +518,18 @@ function drawActivity() {
   for(let n=0;n<=ceil+step/100;n+=step) tokenLabelLength=Math.max(tokenLabelLength,axisToken(n).length);
   const L=Math.max(60,tokenLabelLength*8+20), pw=w-L-R, ph=h-T-B;
   activityLeft=L; activityWidth=pw;
-  let svg=`<svg viewBox="0 0 ${w} ${h}" role="group" aria-label="每日 token 与花费"><text x="${L}" y="12">token</text><text x="${w-R}" y="12" text-anchor="end">人民币</text>`;
+  let svg=`<svg viewBox="0 0 ${w} ${h}" role="group" aria-label="每日 token 与花费"><text x="${L}" y="12">token${hourSpan?' · '+chartDays[0].date+(chartDays[0].date!==chartDays[chartDays.length-1].date?' 至 '+chartDays[chartDays.length-1].date:''):''}</text><text x="${w-R}" y="12" text-anchor="end">人民币</text>`;
   for(let n=0;n<=ceil+step/100;n+=step) {const y=T+ph-n/ceil*ph;svg+=`<line x1="${L}" y1="${y}" x2="${w-R}" y2="${y}" stroke="#e9edf5"/><text x="${L-8}" y="${y+4}" text-anchor="end">${axisToken(n)}</text>`;}
   for(let n=0;n<=costCeil+costStep/100;n+=costStep) {const y=T+ph-n/costCeil*ph;svg+=`<text x="${w-R+8}" y="${y+4}">¥${money(n)}</text>`;}
-  const slot=pw/days.length,bw=Math.max(.5,slot*.7);
-  days.forEach((d,i)=>{const x=L+i*slot+(slot-bw)/2, bh=d.total/ceil*ph; if(d.total) svg+=`<rect x="${x}" y="${T+ph-bh}" width="${bw}" height="${bh}" fill="#aebbee"><title>${d.date}：${compactToken(d.total)} token，¥${d.cost.toFixed(2)}</title></rect>`;});
-  if(maxCost) svg+=`<polyline fill="none" stroke="#d45e71" stroke-width="2" points="${days.map((d,i)=>`${L+(i+.5)*slot},${T+ph-d.cost/costCeil*ph}`).join(' ')}"/>`;
-  days.forEach((d,i)=>{svg+=`<rect x="${L+i*slot}" y="${T}" width="${slot}" height="${ph}" fill="transparent" data-day="${d.date}" role="button" tabindex="0" aria-label="${d.date}，${compactToken(d.total)} token，查看会话"><title>${d.date}：${compactToken(d.total)} token，¥${d.cost.toFixed(2)} · 点击查看会话</title></rect>`;});
-  dateTicks(days,days.length<=7?7:5).forEach(k=>{const x=L+(k+.5)*slot; svg+=`<text x="${x}" y="${h-10}" text-anchor="middle">${shortDate(days[k].date)}</text>`;});
+  const slot=pw/chartDays.length,bw=Math.max(.5,slot*.7), label=d=>d.hour===undefined?d.date:`${d.date} ${String(d.hour).padStart(2,'0')}:00–${String(d.hour+1).padStart(2,'0')}:00`;
+  chartDays.forEach((d,i)=>{const x=L+i*slot+(slot-bw)/2, bh=d.total/ceil*ph; if(d.total) svg+=`<rect x="${x}" y="${T+ph-bh}" width="${bw}" height="${bh}" fill="#aebbee"><title>${label(d)}：${compactToken(d.total)} token，¥${d.cost.toFixed(2)}</title></rect>`;});
+  if(maxCost) svg+=`<polyline fill="none" stroke="#d45e71" stroke-width="2" points="${chartDays.map((d,i)=>`${L+(i+.5)*slot},${T+ph-d.cost/costCeil*ph}`).join(' ')}"/>`;
+  chartDays.forEach((d,i)=>{svg+=`<rect x="${L+i*slot}" y="${T}" width="${slot}" height="${ph}" fill="transparent" data-day="${d.date}"${d.hour===undefined?'':` data-hour="${d.hour}"`} role="button" tabindex="0" aria-label="${label(d)}，${compactToken(d.total)} token，查看会话"><title>${label(d)}：${compactToken(d.total)} token，¥${d.cost.toFixed(2)} · 点击查看会话</title></rect>`;});
+  if(hourSpan) {const tickStep=Math.max(1,Math.ceil(chartDays.length/8));chartDays.forEach((d,k)=>{if(k%tickStep===0) svg+=`<text x="${L+(k+.5)*slot}" y="${h-10}" text-anchor="middle">${d.date.slice(5)} ${String(d.hour).padStart(2,'0')}:00</text>`;});}
+  else dateTicks(days,days.length<=7?7:5).forEach(k=>{const x=L+(k+.5)*slot; svg+=`<text x="${x}" y="${h-10}" text-anchor="middle">${shortDate(days[k].date)}</text>`;});
   $('#activity-chart').innerHTML=svg+'<rect id="activity-selection" y="20" height="202" fill="#596bec" fill-opacity="0.2" stroke="#596bec" visibility="hidden" pointer-events="none"/></svg>';
-  if($('#activity-dialog').open) {if(activitySelected>=firstDate && activitySelected<=lastDate) showActivityDay(activitySelected); else $('#activity-dialog').close();}
+  if($('#activity-dialog').open) {if(heatmapView==='calendar' || (activitySelected>=firstDate && activitySelected<=lastDate) || (hourSpan && chartDays.some(d=>d.date===activitySelected))) showActivityDay(activitySelected,activitySelectedHour); else $('#activity-dialog').close();}
+  if(heatmapView==='calendar') {drawCalendar(daily);return;}
   const matrix=Array.from({length:7},()=>Array(24).fill(0));
   DATA.activity_hours.forEach(r=>{const t=Date.parse(r.date+'T00:00:00Z');if(t>=start&&t<=end) matrix[r.weekday][r.hour]+=r.total;});
   const max=Math.max(0,...matrix.flat()), hw=850,hh=260, ml=55,mr=20,mt=20,mb=80,cw=(hw-ml-mr)/24,ch=(hh-mt-mb)/7;
@@ -484,17 +542,21 @@ function drawActivity() {
   heat+=`<text x="${scaleX}" y="${scaleY-8}">token 用量（每个星期 × 小时的累计值）</text><rect x="${scaleX}" y="${scaleY}" width="${scaleW}" height="10" rx="5" fill="url(#heat-scale)"/><text x="${scaleX}" y="${scaleY+26}">0</text><text x="${scaleX+scaleW/2}" y="${scaleY+26}" text-anchor="middle">${compact(max/2)}</text><text x="${scaleX+scaleW}" y="${scaleY+26}" text-anchor="end">${compact(max)}</text>`;
   $('#activity-heatmap').innerHTML=heat+'</svg>';
 }
-function showActivityDay(date) {
-  activitySelected=date;
+function showActivityDay(date,hour=null) {
+  activitySelected=date; activitySelectedHour=hour;
   const sessions=new Map();
-  DATA.rows.filter(r=>r.d===date).forEach(r=>{
+  DATA.rows.filter(r=>r.d===date && (hour===null || r.h===hour)).forEach(r=>{
     if(!sessions.has(r.sid)) sessions.set(r.sid,{id:r.sid,title:r.title||'未命名会话',total:0,cost:0,missing:0,messages:0,models:new Map()});
     const s=sessions.get(r.sid); s.total+=r.tot; s.cost+=r.cost; s.messages++; s.missing+=r.cost_missing?1:0;
-    const model=r.prov+' / '+r.model;s.models.set(model,(s.models.get(model)||0)+r.tot);
+    const model=r.prov+' / '+r.model, usage=s.models.get(model)||{total:0,cost:0};
+    usage.total+=r.tot; usage.cost+=r.cost; s.models.set(model,usage);
   });
   const rows=[...sessions.values()].sort((a,b)=>b.total-a.total||String(a.id).localeCompare(String(b.id)));
-  $('#activity-dialog-title').textContent=`${date} · 会话消耗`;
-  $('#activity-day-detail').innerHTML=`<p class="note">仅统计当前筛选和当日消息；模型占比按当日会话 Token 计算，参考花费不等于账单。</p>`+(rows.length?`<div class="scroll"><table><thead><tr><th class="l">会话</th><th>消息数</th><th>Token</th><th>参考花费</th><th class="l">模型及占比</th></tr></thead><tbody>${rows.map(s=>`<tr><td class="l" title="${esc(s.id)}">${esc(s.title)}</td><td>${nf(s.messages)}</td><td>${compactToken(s.total)}</td><td>¥${s.cost.toFixed(2)}${s.missing?'（'+s.missing+' 条缺价，仅已知部分）':''}</td><td class="l">${[...s.models].sort((a,b)=>b[1]-a[1]).map(([name,value])=>`${esc(name)} · ${s.total?(value/s.total*100).toFixed(1):'0.0'}%`).join('<br>')}</td></tr>`).join('')}</tbody></table></div>`:'<p class="note">当天没有匹配的会话用量。</p>');
+  const daily=rows.reduce((sum,s)=>({total:sum.total+s.total,cost:sum.cost+s.cost,missing:sum.missing+s.missing}),{total:0,cost:0,missing:0});
+  const period=hour===null?'当日':`${String(hour).padStart(2,'0')}:00–${String(hour+1).padStart(2,'0')}:00`;
+  $('#activity-dialog-title').textContent=`${date}${hour===null?'':' '+period} · 会话消耗`;
+  $('#activity-day-detail').innerHTML=`<div class="activity-stats"><div class="activity-stat"><span>当日总用量</span><strong>${compactToken(daily.total)} Token</strong></div><div class="activity-stat"><span>当日总参考花费</span><strong>¥${daily.cost.toFixed(2)}</strong>${daily.missing?`<span>${nf(daily.missing)} 条缺价，仅已知部分</span>`:''}</div></div>`+(rows.length?`<div class="scroll"><table><thead><tr><th class="l">会话</th><th>消息数</th><th>Token</th><th>参考花费</th><th class="l">模型占比</th></tr></thead><tbody>${rows.map(s=>`<tr><td class="l" title="${esc(s.id)}">${esc(s.title)}</td><td>${nf(s.messages)}</td><td>${compactToken(s.total)}</td><td>¥${s.cost.toFixed(2)}${s.missing?'（'+s.missing+' 条缺价，仅已知部分）':''}</td><td class="l">${[...s.models].sort((a,b)=>b[1].total-a[1].total).map(([name,value])=>`${esc(name)} · 用量 ${s.total?(value.total/s.total*100).toFixed(1):'0.0'}% · 花费 ${s.cost?(value.cost/s.cost*100).toFixed(1)+'%':'—'}`).join('<br>')}</td></tr>`).join('')}</tbody></table></div>`:'<p class="note">当天没有匹配的会话用量。</p>');
+  if(hour!==null) $('#activity-day-detail').innerHTML=$('#activity-day-detail').innerHTML.replace('当日总用量','该小时总用量').replace('当日总参考花费','该小时总参考花费').replace('当天没有匹配','该小时没有匹配');
 }
 const activityChart=$('#activity-chart');
 let activityDrag=null;
@@ -503,15 +565,44 @@ function chartX(event) {
   const svg=activityChart.querySelector('svg'), rect=svg.getBoundingClientRect();
   return Math.max(0,Math.min(1,((event.clientX-rect.left)*850/rect.width-activityLeft)/activityWidth));
 }
-activityChart.onwheel=event=>{
+function zoomActivity(direction,anchor) {
   if(!DATA.activity_daily.length) return;
-  event.preventDefault();clearActivityPreset();
-  const anchor=chartX(event), next=event.deltaY<0 ? Math.max(1,Math.floor(activitySpan*0.75)) : Math.max(activitySpan+1,Math.ceil(activitySpan*1.33));
+  clearActivityPreset();
+  if(hourSpan || (activitySpan===1 && direction<0)) {
+    const current=hourSpan||24;
+    const next=direction<0 ? Math.max(6,Math.floor(current*.75)) : Math.max(current+1,Math.ceil(current*1.33));
+    if(next>24) {activityOffset+=Math.floor((hourOffset+anchor*current)/24);hourSpan=0;hourOffset=0;activityOffset-=Math.round(anchor*5);activitySpan=6;}
+    else {hourOffset+=Math.round(anchor*(current-next));hourSpan=next;}
+    drawActivity();return;
+  }
+  const next=direction<0 ? Math.max(1,Math.floor(activitySpan*0.75)) : Math.max(activitySpan+1,Math.ceil(activitySpan*1.33));
+  if(direction<0 && next<6 && activitySpan>1) {
+    if(activitySpan<=6){activityOffset+=Math.min(activitySpan-1,Math.floor(anchor*activitySpan));activitySpan=1;hourSpan=24;hourOffset=0;}
+    else {activityOffset+=Math.round(anchor*(activitySpan-6));activitySpan=6;}
+    drawActivity();return;
+  }
   activityOffset+=Math.round(anchor*(activitySpan-next));activitySpan=next;drawActivity();
-};
+}
+activityChart.onwheel=event=>{if(!DATA.activity_daily.length) return;event.preventDefault();zoomActivity(event.deltaY,chartX(event));};
+function moveActivity(direction) {
+  if(!DATA.activity_daily.length) return;
+  clearActivityPreset();
+  if(hourSpan) hourOffset+=direction; else activityOffset+=direction;
+  drawActivity();
+}
+$('#trend-zoom-in').onclick=()=>zoomActivity(-1,.5);
+$('#trend-zoom-out').onclick=()=>zoomActivity(1,.5);
+let panTimer=null, panRepeat=null;
+function stopTrendPan(){clearTimeout(panTimer);clearInterval(panRepeat);panTimer=null;panRepeat=null;}
+[['#trend-left',-1],['#trend-right',1]].forEach(([selector,direction])=>{
+  const button=$(selector);
+  button.onclick=event=>{if(event.detail===0) moveActivity(direction);};
+  button.onpointerdown=event=>{if(event.button!==0) return;stopTrendPan();moveActivity(direction);button.setPointerCapture(event.pointerId);panTimer=setTimeout(()=>{panRepeat=setInterval(()=>moveActivity(direction),100);},350);};
+  button.onpointerup=stopTrendPan;button.onpointercancel=stopTrendPan;button.onlostpointercapture=stopTrendPan;button.onblur=stopTrendPan;
+});
 activityChart.onpointerdown=event=>{
   if(event.button!==0 || !DATA.activity_daily.length || !event.target.closest('svg')) return;
-  activityDrag={start:chartX(event),clientX:event.clientX,offset:activityOffset,span:activitySpan,box:event.shiftKey,moved:false};
+  activityDrag={start:chartX(event),clientX:event.clientX,offset:hourSpan?hourOffset:activityOffset,span:hourSpan||activitySpan,hourly:!!hourSpan,box:event.shiftKey,moved:false};
   activityChart.setPointerCapture(event.pointerId);
 };
 activityChart.onpointermove=event=>{
@@ -519,22 +610,27 @@ activityChart.onpointermove=event=>{
   const drag=activityDrag,x=chartX(event);if(Math.abs(event.clientX-drag.clientX)<4 && !drag.moved) return;
   drag.moved=true;
   if(drag.box){const rect=activityChart.querySelector('#activity-selection');rect.setAttribute('x',activityLeft+activityWidth*Math.min(drag.start,x));rect.setAttribute('width',activityWidth*Math.abs(drag.start-x));rect.setAttribute('visibility','visible');}
-  else {activityOffset=drag.offset+Math.round((drag.start-x)*drag.span);drawActivity();}
+  else {if(drag.hourly) hourOffset=drag.offset+Math.round((drag.start-x)*drag.span);else activityOffset=drag.offset+Math.round((drag.start-x)*drag.span);drawActivity();}
 };
 activityChart.onpointerup=event=>{
   if(!activityDrag) return;
   const drag=activityDrag,x=chartX(event);activityDrag=null;
-  if(drag.moved){clearActivityPreset();if(drag.box){const left=Math.min(drag.start,x),right=Math.max(drag.start,x);const first=Math.min(drag.span-1,Math.floor(left*drag.span)),last=Math.min(drag.span-1,Math.floor(right*drag.span));activityOffset=drag.offset+first;activitySpan=last-first+1;}drawActivity();}
-  else {const first=Date.parse(DATA.activity_daily[0].date+'T00:00:00Z');const index=Math.min(activitySpan-1,Math.floor(x*activitySpan));showActivityDay(new Date(first+(activityOffset+index)*dayMs).toISOString().slice(0,10));if(!$('#activity-dialog').open) $('#activity-dialog').showModal();}
+  if(drag.moved){clearActivityPreset();if(drag.box){const left=Math.min(drag.start,x),right=Math.max(drag.start,x);if(drag.hourly || drag.span===1){const span=drag.hourly?drag.span:24, offset=drag.hourly?drag.offset:0, first=Math.min(span-1,Math.floor(left*span)),last=Math.min(span-1,Math.floor(right*span));hourSpan=Math.max(6,last-first+1);hourOffset=offset+Math.floor((first+last+1-hourSpan)/2);}else{const first=Math.min(drag.span-1,Math.floor(left*drag.span)),last=Math.min(drag.span-1,Math.floor(right*drag.span)),count=last-first+1;if(count===1){activityOffset=drag.offset+first;activitySpan=1;hourSpan=24;hourOffset=0;}else{activitySpan=Math.min(drag.span,Math.max(6,count));activityOffset=drag.offset+Math.max(0,Math.min(drag.span-activitySpan,Math.floor((first+last+1-activitySpan)/2)));}}}drawActivity();}
+  else {const first=Date.parse(DATA.activity_daily[0].date+'T00:00:00Z');if(hourSpan){const index=hourOffset+Math.min(hourSpan-1,Math.floor(x*hourSpan));showActivityDay(new Date(first+(activityOffset+Math.floor(index/24))*dayMs).toISOString().slice(0,10),((index%24)+24)%24);}else{const index=Math.min(activitySpan-1,Math.floor(x*activitySpan));showActivityDay(new Date(first+(activityOffset+index)*dayMs).toISOString().slice(0,10));}if(!$('#activity-dialog').open) $('#activity-dialog').showModal();}
   activityChart.releasePointerCapture(event.pointerId);
 };
 activityChart.onpointercancel=()=>{activityDrag=null;drawActivity();};
-function selectActivityDay(event) { const target=event.target.closest('[data-day]'); if(target) {showActivityDay(target.dataset.day);if(!$('#activity-dialog').open) $('#activity-dialog').showModal();} }
-activityChart.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();selectActivityDay(event);}};
+function selectActivityDay(event) { const target=event.target.closest('[data-day]'); if(target) {showActivityDay(target.dataset.day,target.dataset.hour===undefined?null:Number(target.dataset.hour));if(!$('#activity-dialog').open) $('#activity-dialog').showModal();} }
+function activityKeydown(event) {
+  if(event.key==='ArrowLeft'||event.key==='ArrowRight'){event.preventDefault();if(event.currentTarget===activityChart && event.target!==activityChart) activityChart.focus();moveActivity(event.key==='ArrowLeft'?-1:1);}
+  else if(event.currentTarget===activityChart && (event.key==='Enter'||event.key===' ')){event.preventDefault();selectActivityDay(event);}
+}
+activityChart.onkeydown=activityKeydown;$('#trend-controls').onkeydown=activityKeydown;
 $('#activity-close').onclick=()=>$('#activity-dialog').close();
 document.querySelectorAll('#activity-controls button').forEach(button=>button.onclick=()=>{
   document.querySelectorAll('#activity-controls button').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
   const daily=DATA.activity_daily, span=Number(button.dataset.days);
+  hourSpan=0;hourOffset=0;
   if(!daily.length){activitySpan=0;activityOffset=0;drawActivity();return;}
   const total=Math.round((Date.parse(daily[daily.length-1].date+'T00:00:00Z')-Date.parse(daily[0].date+'T00:00:00Z'))/dayMs)+1;
   activitySpan=span?Math.min(span,total):total;activityOffset=total-activitySpan;drawActivity();
@@ -687,10 +783,10 @@ function applyGlobal() {
   const values=[compactToken(total),compactToken(rows.reduce((n,r)=>n+r.out,0)),compactToken(rows.reduce((n,r)=>n+r.cr,0)),nf(rows.length),'¥'+rows.reduce((n,r)=>n+r.cost,0).toFixed(2),'$'+rows.reduce((n,r)=>n+r.original_cost,0).toFixed(2)];
   document.querySelectorAll('.k-value').forEach((e,i)=>e.textContent=values[i]);
   const input=rows.reduce((n,r)=>n+r.in,0),cache=rows.reduce((n,r)=>n+r.cr,0);
-  const notes=[`${days.length} 个活跃日`,`输入 ${compactToken(input)}`,`占总 token ${total?(100*cache/total).toFixed(0):0}%`,`${DATA.sessions.length} 个有用量会话`,'参考估算，非账单','源记录美元金额'];
+  const notes=[`${days.length} 个活跃日`,`输入 ${compactToken(input)}`,`占总 token ${total?(100*cache/total).toFixed(0):0}%`,`${DATA.sessions.length} 个有用量会话`,'参考估算','原始美元值'];
   document.querySelectorAll('.k-sub').forEach((e,i)=>e.textContent=notes[i]);
   const missing=rows.filter(r=>r.cost_missing).length;
-  const costNote=document.querySelectorAll('.k-sub')[4];if(costNote)costNote.textContent=missing?`${missing} 条缺价，仅汇总已知部分`:'参考估算，非账单';
+  const costNote=document.querySelectorAll('.k-sub')[4];if(costNote)costNote.textContent=missing?`${missing} 条缺价，仅汇总已知部分`:'参考估算';
   $('#device-summary').innerHTML=DATA.devices.map(d=>`<p>${esc(d.name)} · ${nf(d.messages)} 条 · ${compactToken(d.total)} token · ¥${d.cost.toFixed(2)}</p>`).join('')||'无匹配数据';
   activitySpan=0;activityOffset=0;if($('#activity-dialog').open) $('#activity-dialog').close();if($('#model-dialog').open) $('#model-dialog').close();
   document.querySelectorAll('#activity-controls button').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.days==='0')));

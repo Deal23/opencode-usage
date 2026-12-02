@@ -249,6 +249,12 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     payload['pricing_version'] = hashlib.sha256(json.dumps(price_settings, sort_keys=True).encode()).hexdigest()[:12]
     from .sync import status
     payload['sync'] = status(Path(ledger).parent)
+    try:
+        payload['local_device_id'] = json.loads((Path(ledger).parent / 'workspace-owner.json').read_text(encoding='utf-8')).get('id')
+    except (OSError, ValueError, AttributeError):
+        payload['local_device_id'] = None
+    if not payload['local_device_id']:
+        payload['local_device_id'] = payload['sync'].get('published', {}).get('device')
     payload["projects"].sort(key=lambda p: (-p["total"], p["name"]))
     payload["devices"] = list(devices.values())
     payload["message_sources"] = {mid: ", ".join(name for _, name in ds) for mid, ds in sources.items()}
@@ -271,7 +277,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
             unit += 1
         return f"{number:.2f} {units[unit]}"
 
-    kpis = [("总 token", token_display(total), f"{len(daily)} 个活跃日"), ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"), ("缓存读", token_display(cache), f"占总 token {cache/max(1,total)*100:.0f}%"), ("消息数", f"{len(rows):,}", f"{len(sessions)} 个会话"), ("参考花费", f"¥{cost:,.2f}", f"{missing} 条缺价，仅包含已知部分" if missing else "参考估算，非账单"), ("原记录费用", f"${sum(r['cost'] for r in rows):,.2f}", "原始美元值，未改写")]
+    kpis = [("总 token", token_display(total), f"{len(daily)} 个活跃日"), ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"), ("缓存读", token_display(cache), f"占总 token {cache/max(1,total)*100:.0f}%"), ("消息数", f"{len(rows):,}", f"{len(sessions)} 个会话"), ("参考花费", f"¥{cost:,.2f}", f"{missing} 条缺价，仅包含已知部分" if missing else "参考估算"), ("原记录费用", f"${sum(r['cost'] for r in rows):,.2f}", "原始美元值")]
     values = dict(START=min(daily, default="无数据"), END=max(daily, default="无数据"), GENERATED=datetime.now().strftime("%Y-%m-%d %H:%M"), FX=str(FX), MISSING=str(missing), DATA=json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c"), KPIS="".join(f'<div class="kpi"><div class="k-label">{html.escape(k)}</div><div class="k-value">{html.escape(v)}</div><div class="k-sub">{html.escape(note)}</div></div>' for k, v, note in kpis))
     template = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
     # Source session timestamps remain explicitly labelled Beijing time.
@@ -281,6 +287,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     values['FX'] = str(settings['usd_to_cny'])
     from . import __version__
     values['VERSION'] = __version__
+    values['CSVPATH'] = html.escape(str(Path(dest).resolve().parent / 'total.csv'))
     # One pass prevents user-provided text from being interpreted as template tokens.
     import re
     page = re.sub(r"@@([A-Z]+)@@", lambda m: values[m[1]], template)

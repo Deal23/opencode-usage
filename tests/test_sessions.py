@@ -61,9 +61,34 @@ class SessionTests(unittest.TestCase):
 
     def test_open_session_uses_current_location(self):
         with patch.object(sessions, 'local_service'), \
+             patch.object(sessions, 'opencode_command', return_value='opencode'), \
              patch.object(sessions, 'api', return_value={'data': {'id': 'ses-a', 'location': {'directory': '/demo'}}}):
             command = sessions.session_command({'id': 'ses-a'})
         self.assertEqual(command, ['opencode', '--session', 'ses-a', '/demo'])
+
+    def test_windows_npm_shim_resolves_executable(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / 'node_modules' / '@opencode' / 'cli' / 'bin' / 'opencode.exe'
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            with patch.object(sessions.shutil, 'which', return_value=str(root / 'opencode.cmd')):
+                self.assertEqual(sessions.opencode_command(), str(binary))
+
+    def test_unknown_batch_shim_is_rejected(self):
+        with patch.object(sessions.shutil, 'which', return_value='other.cmd'):
+            with self.assertRaises(ValueError):
+                sessions.opencode_command()
+
+    def test_api_preserves_arguments_and_utf8(self):
+        from unittest.mock import Mock
+        with patch.object(sessions, 'opencode_command', return_value='opencode.exe'), \
+             patch.object(sessions.subprocess, 'run', return_value=Mock(returncode=0, stdout='{}')) as run:
+            self.assertEqual(sessions.api('get', '/api/session?limit=100&archived=false'), {})
+        self.assertEqual(run.call_args.args[0], ['opencode.exe', 'api', 'get', '/api/session?limit=100&archived=false'])
+        self.assertEqual(run.call_args.kwargs['encoding'], 'utf-8')
 
     def test_open_session_rejects_missing_session(self):
         with patch.object(sessions, 'local_service'), patch.object(sessions, 'api', return_value={'data': {}}), \

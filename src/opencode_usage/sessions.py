@@ -1,5 +1,7 @@
 """Manage local OpenCode sessions through its authenticated CLI API."""
 import json
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unicodedata
@@ -7,12 +9,26 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 
+def opencode_command():
+    """Resolve the executable, avoiding Windows batch argument parsing."""
+    command = shutil.which('opencode')
+    if not command:
+        raise ValueError('未找到 OpenCode 命令，无法管理会话。')
+    executable = Path(command)
+    if executable.suffix.lower() in ('.cmd', '.bat'):
+        binary = executable.parent / 'node_modules' / '@opencode' / 'cli' / 'bin' / 'opencode.exe'
+        if executable.name.lower() == 'opencode.cmd' and binary.is_file():
+            return str(binary)
+        raise ValueError('无法安全调用 OpenCode 批处理入口，请将 OpenCode 可执行文件加入 PATH。')
+    return command
+
+
 def api(method, path, body=None):
-    command = ['opencode', 'api', method, path]
+    command = [opencode_command(), 'api', method, path]
     if body is not None:
         command += ['--data', json.dumps(body, ensure_ascii=False)]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+        result = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=30, check=False)
     except FileNotFoundError as exc:
         raise ValueError('未找到 OpenCode 命令，无法管理会话。') from exc
     except subprocess.TimeoutExpired as exc:
@@ -92,7 +108,7 @@ def session_command(item):
     directory = (current.get('location') or {}).get('directory')
     if not isinstance(directory, str) or not directory:
         raise ValueError('无法确认会话工作目录，未启动 OpenCode。')
-    return ['opencode', '--session', item['id'], directory]
+    return [opencode_command(), '--session', item['id'], directory]
 
 
 def parse_selection(value, count):

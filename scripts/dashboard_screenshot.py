@@ -28,7 +28,17 @@ def main():
                 ))))
         ledger, page = home / 'ledger.db', home / 'report.html'
         core.store(rows, ledger)
-        dashboard.render(ledger, page, device_name='示例设备', local_sessions=[])
+        sessions = [
+            {'会话ID': 'ses-example-1', '会话标题': '示例项目分析', '目录': '/projects/example',
+             '设备': '示例设备', '模型': 'example/model-alpha', '状态': '未归档',
+             '总token': 1250000, '已记录花费CNY': 8.64,
+             '最近更新北京时间': '2026-10-31 18:30'},
+            {'会话ID': 'ses-example-2', '会话标题': '数据处理与可视化', '目录': '/projects/demo',
+             '设备': '示例设备', '模型': 'example/model-beta', '状态': '未归档',
+             '总token': 845000, '已记录花费CNY': 5.32,
+             '最近更新北京时间': '2026-10-30 14:20'},
+        ]
+        dashboard.render(ledger, page, device_name='示例设备', local_sessions=sessions)
         subprocess.run([args.browser, '--headless', '--disable-gpu', '--hide-scrollbars',
                         '--force-device-scale-factor=1', '--window-size=1440,1380',
                         f'--user-data-dir={home / "browser"}', f'--screenshot={output}', page.as_uri()], check=True)

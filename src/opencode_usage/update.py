@@ -1,13 +1,18 @@
 """Best-effort version checks and explicit HTTPS updates; never upload usage."""
+import hashlib
 import re
+import stat
 import subprocess
 import sys
 import json
 import tempfile
 import time
 import zipfile
+import zlib
 import os
 import shutil
+from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -15,32 +20,49 @@ from . import __version__
 from .terminal import notice
 from .workspace import state_path
 
-VERSION_URL = "https://raw.githubusercontent.com/Deal23/opencode-usage/main/pyproject.toml"
-API_VERSION_URL = "https://api.github.com/repos/Deal23/opencode-usage/contents/pyproject.toml?ref=main"
+GITHUB_REPOSITORY = "Deal23/opencode-usage"
+GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPOSITORY}"
+COMMIT_URL = f"{GITHUB_API_URL}/commits/main"
+VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_REPOSITORY}/{{commit}}/pyproject.toml"
+API_VERSION_URL = f"{GITHUB_API_URL}/contents/pyproject.toml?ref={{commit}}"
+TREE_URL = f"{GITHUB_API_URL}/git/trees/{{tree}}?recursive=1"
 ARCHIVE_URLS = (
-    "https://codeload.github.com/Deal23/opencode-usage/zip/refs/heads/main",
-    "https://github.com/Deal23/opencode-usage/archive/refs/heads/main.zip",
+    f"https://codeload.github.com/{GITHUB_REPOSITORY}/zip/{{commit}}",
+    f"https://github.com/{GITHUB_REPOSITORY}/archive/{{commit}}.zip",
 )
+MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
+MAX_SOURCE_BYTES = 100 * 1024 * 1024
+MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_TREE_ENTRIES = 20000
+
+
+@dataclass(frozen=True)
+class UpdateResolution:
+    """Immutable GitHub commit and tree identifiers resolved for one update."""
+
+    commit: str
+    tree: str
 
 
 def clean_workspace(home, mode):
     """Remove or archive workspace contents other than persistent data."""
     from uuid import uuid4
+    from .reporting import PRICE_MIGRATION_MARKERS
     from .workspace import active_price_path
     if mode not in ('overwrite', 'archive'):
         raise ValueError('请选择覆盖或归档')
     home = Path(home)
     protected = {'ledger.db', 'ledger.db-wal', 'ledger.db-shm', 'ledger.db-journal',
                  'menu-config.json', 'report-settings.json', 'workspace-owner.json',
-                 'prices', 'model-prices.json', 'reverix-prices.json', 'backups', '.ocusage.lock'}
+                 'prices', 'model-prices.json', 'reverix-prices.json', 'backups', '.ocusage.lock',
+                 *PRICE_MIGRATION_MARKERS}
     price = active_price_path(home)
     try:
         protected.add(price.relative_to(home).parts[0])
     except ValueError:
         pass
     state = home / '.state'
-    state_keep = {'deepseek-price-migration.json', 'reverix-price-migration.json',
-                  'opencode-price-migration.json', 'pending-update.json'}
+    state_keep = {*PRICE_MIGRATION_MARKERS, 'pending-update.json', 'inbox'}
     entries = [(p, Path(p.name)) for p in home.iterdir() if p.name not in protected and p.name != '.state']
     if state.is_symlink() or (state.exists() and not state.is_dir()):
         raise ValueError('内部状态目录不可用，未清理工作目录')
@@ -68,9 +90,132 @@ def clean_workspace(home, mode):
 
 
 def version_tuple(version):
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("无法识别版本格式")
     return tuple(map(int, version.split(".")))
+
+
+def _validate_sha(value, label):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise ValueError(f"{label}格式无效")
+    return value
+
+
+def _declared_length(response, limit, label):
+    headers = getattr(response, "headers", None)
+    raw_length = headers.get("Content-Length") if headers is not None else None
+    if raw_length is None:
+        return None
+    if not isinstance(raw_length, str) or not re.fullmatch(r"\d+", raw_length):
+        raise ValueError(f"{label}长度响应无效")
+    declared = int(raw_length)
+    if declared > limit:
+        raise ValueError(f"{label}过大")
+    return declared
+
+
+def _read_limited(response, limit, declared=None):
+    chunks = []
+    total = 0
+    while True:
+        chunk = response.read(min(65536, limit - total + 1))
+        if not chunk:
+            if declared is not None and total != declared:
+                raise ValueError("GitHub 响应下载不完整")
+            return b"".join(chunks)
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise ValueError("GitHub 响应格式无效")
+        total += len(chunk)
+        if total > limit or (declared is not None and total > declared):
+            raise ValueError("GitHub 响应过大或长度无效")
+        chunks.append(bytes(chunk))
+
+
+def _fetch_json(url, limit=MAX_JSON_BYTES, timeout=5):
+    request = Request(url, headers={"User-Agent": "OCU-updater", "Accept": "application/vnd.github+json"})
+    with urlopen(request, timeout=timeout) as response:
+        declared = _declared_length(response, limit, "GitHub 响应")
+        data = _read_limited(response, limit, declared)
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("GitHub 响应格式无效") from exc
+
+
+def resolve_update(timeout=5):
+    """Resolve mutable main once; every later request uses these immutable IDs."""
+    payload = _fetch_json(COMMIT_URL, timeout=timeout)
+    if not isinstance(payload, dict):
+        raise ValueError("GitHub 提交响应格式无效")
+    commit = _validate_sha(payload.get("sha"), "GitHub 提交")
+    commit_data = payload.get("commit")
+    tree = commit_data.get("tree") if isinstance(commit_data, dict) else None
+    if not isinstance(tree, dict):
+        raise ValueError("GitHub 提交缺少文件树")
+    return UpdateResolution(commit, _validate_sha(tree.get("sha"), "GitHub 文件树"))
+
+
+def _validate_relative_path(path, directory=False):
+    if not isinstance(path, str) or not path or "\x00" in path or "\\" in path:
+        raise ValueError("安装包路径不安全")
+    if path.startswith("/") or re.match(r"^[A-Za-z]:", path):
+        raise ValueError("安装包路径不安全")
+    if any(ord(char) < 32 or ord(char) == 127 for char in path):
+        raise ValueError("安装包路径不安全")
+    parts = path.split("/")
+    if directory and parts and parts[-1] == "":
+        parts = parts[:-1]
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError("安装包路径不安全")
+    reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                *(f"LPT{i}" for i in range(1, 10))}
+    for part in parts:
+        if ":" in part or part.endswith((" ", ".")) or part.split(".", 1)[0].upper() in reserved:
+            raise ValueError("安装包路径不安全")
+    return parts
+
+
+def fetch_update_tree(resolution, timeout=5):
+    """Load and strictly validate the complete Git tree for a resolved commit."""
+    _validate_sha(resolution.commit, "GitHub 提交")
+    tree_sha = _validate_sha(resolution.tree, "GitHub 文件树")
+    payload = _fetch_json(TREE_URL.format(tree=tree_sha), timeout=timeout)
+    if not isinstance(payload, dict) or payload.get("sha") != tree_sha:
+        raise ValueError("GitHub 文件树与提交不匹配")
+    if payload.get("truncated") is not False:
+        raise ValueError("GitHub 文件树不完整")
+    entries = payload.get("tree")
+    if not isinstance(entries, list) or not entries or len(entries) > MAX_TREE_ENTRIES:
+        raise ValueError("GitHub 文件树格式无效")
+    blobs = {}
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("GitHub 文件树条目格式无效")
+        path = entry.get("path")
+        parts = _validate_relative_path(path)
+        path = "/".join(parts)
+        if path in seen:
+            raise ValueError("GitHub 文件树包含重复路径")
+        seen.add(path)
+        kind = entry.get("type")
+        mode = entry.get("mode")
+        sha = _validate_sha(entry.get("sha"), "GitHub 文件树条目")
+        if kind == "blob":
+            if mode not in ("100644", "100755"):
+                raise ValueError("GitHub 文件树包含不受支持的符号链接")
+            blobs[path] = sha
+        elif kind == "tree":
+            if mode not in ("040000", "40000"):
+                raise ValueError("GitHub 文件树目录格式无效")
+        else:
+            raise ValueError("GitHub 文件树包含不受支持的对象")
+    for path in blobs:
+        parts = path.split("/")
+        for index in range(1, len(parts)):
+            if "/".join(parts[:index]) in blobs:
+                raise ValueError("GitHub 文件树路径冲突")
+    return blobs
 
 
 def check(force=False):
@@ -80,6 +225,8 @@ def check(force=False):
     if not force:
         try:
             saved = json.loads(cache.read_text(encoding='utf-8'))
+            if not isinstance(saved, dict):
+                raise ValueError('更新缓存格式无效')
             ttl = 300 if saved.get('message') == '暂无法检查更新 · 本地统计不受影响' else 21600
             if saved.get('format') == 2 and saved.get("installed") == __version__ and 0 <= time.time() - saved["at"] < ttl:
                 return saved['message']
@@ -91,11 +238,17 @@ def check(force=False):
         except OSError:
             pass
         return message
-    for url in (VERSION_URL, API_VERSION_URL):
+    try:
+        resolution = resolve_update(timeout=2)
+    except (OSError, ValueError, HTTPException):
+        return remember('暂无法检查更新 · 本地统计不受影响')
+    for template in (VERSION_URL, API_VERSION_URL):
         try:
+            url = template.format(commit=resolution.commit)
             request = Request(url, headers={"User-Agent": "OCU-version-check", "Accept": "application/vnd.github.raw+json"})
             with urlopen(request, timeout=2) as response:
-                text = response.read(128 * 1024).decode("utf-8")
+                declared = _declared_length(response, 128 * 1024, "版本响应")
+                text = _read_limited(response, 128 * 1024, declared).decode("utf-8")
             match = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', text, re.M)
             if not match:
                 raise ValueError("无法识别远端版本")
@@ -103,55 +256,250 @@ def check(force=False):
             if version_tuple(latest) > version_tuple(__version__):
                 return remember(f"发现新版本 {latest} · 设置 → 更新程序")
             return remember('已是最新版本' if version_tuple(latest) == version_tuple(__version__) else '本机版本高于远端')
-        except (OSError, ValueError):
+        except (OSError, ValueError, HTTPException):
             continue
     return remember('暂无法检查更新 · 本地统计不受影响')
 
 
-def download_source(folder):
-    """Retry whole ZIP downloads; validate before installing. Never execute remote shell."""
+def _archive_layout(archive, expected_root=None):
+    """Validate ZIP paths and types before reading or extracting any member."""
+    with zipfile.ZipFile(archive) as z:
+        infos = z.infolist()
+        if not infos or sum(item.file_size for item in infos) > MAX_SOURCE_BYTES:
+            raise ValueError("安装包为空或解压后文件过大")
+        root_name = None
+        seen = set()
+        files = {}
+        for item in infos:
+            parts = _validate_relative_path(item.orig_filename, directory=item.is_dir())
+            if root_name is None:
+                root_name = parts[0]
+                if expected_root is not None and root_name != expected_root:
+                    raise ValueError("安装包根目录与锁定提交不匹配")
+            elif parts[0] != root_name:
+                raise ValueError("安装包包含多个根目录")
+            normalized = "/".join(parts)
+            if normalized in seen:
+                raise ValueError("安装包包含重复路径")
+            seen.add(normalized)
+            if item.flag_bits & 0x1:
+                raise ValueError("安装包包含加密文件")
+            file_type = stat.S_IFMT(item.external_attr >> 16)
+            if item.is_dir():
+                if file_type not in (0, stat.S_IFDIR):
+                    raise ValueError("安装包包含非常规目录")
+                continue
+            if file_type not in (0, stat.S_IFREG):
+                raise ValueError("安装包包含非常规文件")
+            relative = "/".join(parts[1:])
+            if not relative:
+                raise ValueError("安装包根目录格式无效")
+            files[relative] = item
+        for relative in files:
+            parts = relative.split("/")
+            for index in range(1, len(parts)):
+                if "/".join(parts[:index]) in files:
+                    raise ValueError("安装包文件路径冲突")
+    return root_name, files
+
+
+def _verify_archive(archive, resolution, tree):
+    """Verify every ZIP file against the Git blob SHA-1 in the pinned tree."""
+    _validate_sha(resolution.commit, "GitHub 提交")
+    _validate_sha(resolution.tree, "GitHub 文件树")
+    expected_root = f"{GITHUB_REPOSITORY.rsplit('/', 1)[-1]}-{resolution.commit}"
+    _, files = _archive_layout(archive, expected_root)
+    if set(files) != set(tree):
+        raise ValueError("安装包文件与 GitHub 提交树不一致")
+    with zipfile.ZipFile(archive) as z:
+        total = 0
+        for relative, item in files.items():
+            blob = hashlib.sha1()
+            blob.update(b"blob " + str(item.file_size).encode("ascii") + b"\0")
+            size = 0
+            with z.open(item) as stream:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    total += len(chunk)
+                    if total > MAX_SOURCE_BYTES:
+                        raise ValueError("解压后文件过大")
+                    blob.update(chunk)
+            if size != item.file_size:
+                raise ValueError("安装包文件不完整")
+            if blob.hexdigest() != tree[relative]:
+                raise ValueError("安装包内容与 GitHub 提交树校验失败")
+
+
+def _download_archive(url, partial):
+    """Download one bounded archive and return its SHA256; reject truncation."""
+    digest = hashlib.sha256()
+    total = 0
+    with urlopen(Request(url, headers={"User-Agent": "OCU-updater"}), timeout=15) as response, partial.open("wb") as output:
+        declared = _declared_length(response, MAX_ARCHIVE_BYTES, "安装包")
+        while True:
+            chunk = response.read(65536)
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("安装包下载响应无效")
+            total += len(chunk)
+            if total > MAX_ARCHIVE_BYTES or (declared is not None and total > declared):
+                raise ValueError("安装包过大或长度无效，停止下载")
+            output.write(chunk)
+            digest.update(chunk)
+    if declared is not None and total != declared:
+        raise ValueError("安装包下载不完整")
+    return digest.hexdigest()
+
+
+def _existing_archive_record(folder, resolution):
+    checksum_path = folder / "source.zip.sha256"
+    metadata_path = folder / "source.zip.json"
+    if not checksum_path.exists() and not metadata_path.exists():
+        return None
+    if not checksum_path.is_file() or not metadata_path.is_file():
+        raise ValueError("安装包校验记录不完整")
+    match = re.fullmatch(r"([0-9a-f]{64})  source\.zip\n?", checksum_path.read_text(encoding="ascii"))
+    if not match:
+        raise ValueError("安装包 SHA256 记录无效")
+    digest = match[1]
+    try:
+        record = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError("安装包校验记录无效") from exc
+    if (not isinstance(record, dict) or record.get("format") != 1
+            or record.get("archive") != "source.zip" or record.get("sha256") != digest
+            or record.get("commit") != resolution.commit or record.get("tree") != resolution.tree):
+        raise ValueError("安装包校验记录与更新来源不匹配")
+    return digest
+
+
+def _record_archive(folder, resolution, digest):
+    checksum_path = folder / "source.zip.sha256"
+    metadata_path = folder / "source.zip.json"
+    checksum_tmp = folder / "source.zip.sha256.tmp"
+    metadata_tmp = folder / "source.zip.json.tmp"
+    record = dict(format=1, archive="source.zip", sha256=digest,
+                  commit=resolution.commit, tree=resolution.tree)
+    checksum_tmp.write_text(f"{digest}  source.zip\n", encoding="ascii")
+    metadata_tmp.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+    checksum_tmp.replace(checksum_path)
+    metadata_tmp.replace(metadata_path)
+
+
+def _extract_project(folder, archive, attempt, index, expected_version):
+    root = Path(tempfile.mkdtemp(prefix=f"source-{attempt}-{index}-", dir=str(folder)))
+    try:
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(root)
+        projects = list(root.glob("*/pyproject.toml"))
+        if len(projects) != 1:
+            raise ValueError("安装包缺少唯一项目元数据")
+        project = projects[0].resolve().parent
+        if root.resolve() not in project.parents:
+            raise ValueError("安装包路径不安全")
+        text = (project / "pyproject.toml").read_text(encoding="utf-8")
+        match = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', text, re.M)
+        if not match:
+            raise ValueError("安装包版本无效")
+        version = match[1]
+        if version_tuple(version) < version_tuple(__version__):
+            raise ValueError("版本低于当前版本，拒绝降级")
+        if expected_version is not None and version_tuple(version) != version_tuple(expected_version):
+            raise ValueError("安装包版本与校验目标不一致")
+        init = project / "src" / "opencode_usage" / "__init__.py"
+        if not init.is_file():
+            raise ValueError("安装包缺少包版本元数据")
+        init_match = re.search(r'^__version__\s*=\s*["\'](\d+\.\d+\.\d+)["\']', init.read_text(encoding="utf-8"), re.M)
+        if not init_match or init_match[1] != version:
+            raise ValueError("安装包版本元数据不一致")
+        return project
+    except Exception:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+
+
+def download_source(folder, expected_version=None):
+    """Resolve once, then retry only commit-pinned, tree-verified ZIP downloads."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    if expected_version is not None:
+        version_tuple(expected_version)
+    try:
+        resolution = resolve_update()
+        tree = fetch_update_tree(resolution)
+        recorded_digest = _existing_archive_record(folder, resolution)
+    except (OSError, ValueError, HTTPException) as exc:
+        raise OSError(f"无法锁定并校验更新来源：{exc}") from exc
     last = None
     for attempt in range(2):
-        for index, url in enumerate(ARCHIVE_URLS):
+        for index, template in enumerate(ARCHIVE_URLS):
+            partial = folder / "source.zip.part"
             try:
                 notice(f"下载源码 · 第 {attempt + 1}/2 轮")
-                archive = folder / "source.zip"
-                with urlopen(Request(url, headers={"User-Agent": "OCU-updater"}), timeout=15) as response, archive.open("wb") as f:
-                    total = 0
-                    while True:
-                        chunk = response.read(65536)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > 20 * 1024 * 1024:
-                            raise ValueError("安装包过大，停止下载")
-                        f.write(chunk)
-                with zipfile.ZipFile(archive) as z:
-                    if sum(i.file_size for i in z.infolist()) > 100 * 1024 * 1024:
-                        raise ValueError("解压后文件过大")
-                    root = folder / f"source-{attempt}-{index}"
-                    for item in z.infolist():
-                        path = (root / item.filename).resolve()
-                        if root.resolve() not in path.parents or "\\" in item.filename:
-                            raise ValueError("安装包路径不安全")
-                    if z.testzip() is not None:
-                        raise ValueError("安装包校验失败")
-                    z.extractall(root)
-                projects = list(root.glob("*/pyproject.toml"))
-                if len(projects) != 1:
-                    raise ValueError("安装包缺少项目元数据")
-                text = projects[0].read_text(encoding='utf-8')
-                match = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', text, re.M)
-                if not match or version_tuple(match[1]) < version_tuple(__version__):
-                    raise ValueError("版本无效或低于当前版本，拒绝降级")
-                return projects[0].parent
-            except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                url = template.format(commit=resolution.commit)
+                digest = _download_archive(url, partial)
+                if recorded_digest is not None and digest != recorded_digest:
+                    raise ValueError("安装包 SHA256 与已校验记录不一致")
+                _verify_archive(partial, resolution, tree)
+                project = _extract_project(folder, partial, attempt, index, expected_version)
+                partial.replace(folder / "source.zip")
+                _record_archive(folder, resolution, digest)
+                notice(f"源码校验通过 · 提交 {resolution.commit}\nZIP SHA256 {digest}", "ok")
+                return project
+            except (OSError, ValueError, zipfile.BadZipFile, zipfile.LargeZipFile,
+                    HTTPException, EOFError, NotImplementedError, zlib.error) as exc:
                 last = exc
+                try:
+                    partial.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 notice(f"当前通道下载未成功：{exc}", "warn")
     raise OSError(f"所有 HTTPS 下载通道均失败：{last}")
 
 
+VERIFY_CODE = r'''import os, re, subprocess, sys, zipfile
+from pathlib import Path
+wheel = Path(sys.argv[1])
+with zipfile.ZipFile(wheel) as archive:
+    names = [name for name in archive.namelist() if name.endswith('.dist-info/METADATA')]
+    if len(names) != 1:
+        raise SystemExit('安装包元数据无效')
+    metadata = archive.read(names[0]).decode('utf-8')
+match = re.search(r'^Version:\s*(\S+)\s*$', metadata, re.M)
+if not match:
+    raise SystemExit('安装包版本无效')
+expected = match.group(1)
+env = dict(os.environ)
+env.pop('PYTHONPATH', None)
+result = subprocess.run([sys.executable, '-m', 'opencode_usage', '--version'], cwd=wheel.parent,
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, errors='replace')
+parts = result.stdout.strip().split()
+if result.returncode or not parts or parts[-1] != expected:
+    print('安装后版本校验失败：' + result.stdout.strip(), file=sys.stderr)
+    raise SystemExit(1)
+'''
+
+
+def verify_installation(wheel):
+    """Verify the installed entry point from outside the source checkout."""
+    wheel = Path(wheel).resolve()
+    env = dict(os.environ)
+    env.pop('PYTHONPATH', None)
+    result = subprocess.run([sys.executable, '-c', VERIFY_CODE, str(wheel)], cwd=wheel.parent,
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors='replace')
+    if result.returncode:
+        raise OSError('安装后版本校验失败：' + result.stdout.strip())
+
+
 def install(home=None, mode=None, cleanup_result=None):
+    if mode is not None and mode not in ('overwrite', 'archive'):
+        raise ValueError('请选择覆盖或归档')
     if getattr(sys, 'frozen', False):
         notice('独立可执行版本请下载新版并核对 SHA256SUMS 后替换程序；不会执行 pip 自更新。', 'warn')
         return False
@@ -177,7 +525,7 @@ def install(home=None, mode=None, cleanup_result=None):
                 wheel = stage/packages[0].name
                 shutil.copy2(packages[0], wheel)
                 script = stage/'install.py'
-                script.write_text(WINDOWS_WORKER, encoding='utf-8')
+                script.write_text(WINDOWS_WORKER.replace('__VERIFY_CODE__', repr(VERIFY_CODE)), encoding='utf-8')
                 log = stage/'update.log'
                 from .core import DEFAULT_LEDGER, atomic_json
                 atomic_json(state_path(DEFAULT_LEDGER.parent, 'pending-update.json'), {'stage': str(stage), 'mode': mode})
@@ -189,11 +537,16 @@ def install(home=None, mode=None, cleanup_result=None):
                 notice(f'如需手动重试："{sys.executable}" -m pip install --force-reinstall "{wheel}"')
                 return True
             result = subprocess.run(command + ["--no-index", "--no-deps", str(packages[0])], check=False)
+            if result.returncode:
+                notice("安装失败，请检查输出或下载源码运行 install.py；台账未清空。", "error")
+                return False
+            try:
+                verify_installation(packages[0])
+            except (OSError, ValueError) as exc:
+                notice(f"程序已安装，但版本校验未通过：{exc}；未清理工作目录，请检查安装环境。", "error")
+                return False
     except (OSError, ValueError) as exc:
         notice(f"更新未完成：{exc}。可下载 ZIP 后运行 install.py；本地统计不受影响。", "error")
-        return False
-    if result.returncode:
-        notice("安装失败，请检查输出或下载源码运行 install.py；台账未清空。", "error")
         return False
     if home is not None and mode:
         try:
@@ -219,22 +572,29 @@ def previous_result(home):
         return
     try:
         pending = json.loads(pointer.read_text(encoding='utf-8'))
+        if not isinstance(pending, dict) or not isinstance(pending.get('stage'), str) or not pending['stage'].strip():
+            raise ValueError('待安装状态格式无效')
         stage = Path(pending['stage'])
+        mode = pending.get('mode')
+        if mode is not None and mode not in ('overwrite', 'archive'):
+            raise ValueError('待安装清理模式无效')
         result = stage/'result.txt'
         if not result.exists():
             notice(f'上次更新尚未写入结果，请稍后重试；日志：{stage / "update.log"}', 'warn')
             return
         code = result.read_text(encoding='utf-8').strip()
+        if not re.fullmatch(r'-?\d+', code):
+            raise ValueError('上次更新结果格式无效')
         notice('上次更新已成功完成。' if code == '0' else f'上次更新失败（{code}），可重新安装；日志：{stage / "update.log"}', 'ok' if code == '0' else 'error')
         if code == '0':
-            if pending.get('mode'):
-                archived = clean_workspace(home, pending['mode'])
+            if mode:
+                archived = clean_workspace(home, mode)
                 if archived:
                     notice(f'旧文件已移至 {archived}，请自行清理。', 'warn')
             cleanup_stage(stage)
         pointer.unlink()
-    except (OSError, ValueError, KeyError) as exc:
-        notice(f'无法确认上次更新结果：{exc}', 'warn')
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        notice(f'无法确认上次更新结果：{exc}，已保留待安装状态以便检查。', 'warn')
 
 
 def cleanup_stage(stage):
@@ -254,6 +614,7 @@ def cleanup_stage(stage):
 
 
 WINDOWS_WORKER = '''import ctypes
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -266,6 +627,11 @@ if handle:
     kernel.WaitForSingleObject(handle, 0xFFFFFFFF)
     kernel.CloseHandle(handle)
 result = subprocess.run(sys.argv[2:-1] + ['--no-index', '--no-deps', sys.argv[-1]])
-Path(__file__).with_name('result.txt').write_text(str(result.returncode), encoding='utf-8')
-print('Update exit code:', result.returncode, flush=True)
+env = dict(os.environ)
+env.pop('PYTHONPATH', None)
+verified = subprocess.run([sys.executable, '-c', __VERIFY_CODE__, sys.argv[-1]],
+                          cwd=Path(sys.argv[-1]).parent, env=env)
+code = result.returncode or verified.returncode
+Path(__file__).with_name('result.txt').write_text(str(code), encoding='utf-8')
+print('Update exit code:', code, flush=True)
 '''

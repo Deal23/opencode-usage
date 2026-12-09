@@ -3,18 +3,61 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const html = fs.readFileSync(process.argv[2], 'utf8');
+const inlineScript = html.match(/<script>\n([\s\S]*?)\n<\/script>/)?.[1];
+assert.ok(inlineScript, 'dashboard should contain one inline script');
+assert.equal((html.match(/<style>/g)||[]).length, 1, 'dashboard should contain one inline stylesheet');
+assert.equal((html.match(/<script>/g)||[]).length, 1, 'dashboard should not load external scripts');
+assert.doesNotMatch(html, /<link\b[^>]*rel=["']stylesheet["']|<script\b[^>]*\bsrc=/, 'dashboard assets should remain inline');
+assert.doesNotMatch(html, /@@(?:CSS|SCRIPT|DATA)@@/, 'dashboard template tokens should be rendered');
+assert.match(html, /\.activity-layout\{display:grid/, 'dashboard CSS asset was not inlined');
+assert.match(inlineScript, /^let DATA = .*;\nconst ORIGINAL = DATA;/, 'inline-script data contract changed');
 assert.match(html, /<details class="card sync-panel" open><summary>本机会话<\/summary>/, 'local sessions should be expanded');
 assert.ok(html.indexOf('<summary>本机会话</summary>') > html.indexOf('id="activity-chart"') && html.indexOf('<summary>本机会话</summary>') < html.indexOf('<summary>模型用量</summary>'), 'local sessions should follow daily activity');
 assert.ok(!/id="(?:fprov|fmodel|from|to)"/.test(html), 'duplicate detail filters remain');
 assert.ok(!html.includes('项目 / agent'), 'unsupported search hint remains');
+assert.match(html, /id="gprovider-dialog-title">筛选供应商<\/h2>/, 'provider filter dialog title missing');
+assert.match(html, /id="gmodel-dialog-title">筛选模型<\/h2>/, 'model filter dialog title missing');
+for(const id of ['gprovider','gmodel']) {
+  assert.ok(html.includes(`id="${id}-search"`), `${id} search missing`);
+  assert.ok(html.includes(`id="${id}-result"`), `${id} result count missing`);
+  assert.ok(html.includes(`id="${id}-dialog"`), `${id} dialog missing`);
+}
+assert.ok(html.includes('id="date-error"') && html.includes('id="filter-empty"'), 'date validation or empty state missing');
 assert.ok(!html.includes('（当前全局筛选）') && !html.includes('按星期和小时汇总，颜色越深代表 token 越多') && !html.includes('全年按周排列，每格一天'), 'redundant heatmap hints remain');
+assert.ok(!html.includes('<div class="card overview-panel"><h2>用量总览</h2>'), 'duplicate overview title remains');
+assert.ok(!html.includes('提供商') && !html.includes('data-k="agent"') && !html.includes('data-k="dur"'), 'obsolete labels or columns remain');
+assert.ok(html.includes('id="export-filtered"') && html.includes('导出当前筛选 CSV'), 'filtered CSV export missing');
+assert.ok(html.includes('id="readonly-banner"') && html.includes('只读报告'), 'read-only banner missing');
+assert.ok(!html.includes('date-preset-note') && !html.includes('不是当前日期'), 'redundant date note remains');
+assert.ok(!html.includes('不受上方全局筛选影响') && !html.includes('删除会话不会清除已采集历史'), 'redundant local-session note remains');
+assert.match(html, /id="gdate-dialog-title">日期筛选<\/h2>/, 'date filter dialog title missing');
+assert.ok(html.includes('id="gdate-clear"') && html.includes('id="gdate-close"'), 'date filter actions missing');
+assert.ok(html.includes('for="q"') && html.includes('id="count" role="status"'), 'message search label/live region missing');
+assert.ok(html.includes('id="gfrom" aria-describedby="date-error"') && html.includes('id="gto" aria-describedby="date-error"'), 'date error association missing');
+assert.ok((html.match(/class="scroll five-rows" tabindex="0" role="region"/g)||[]).length>=5, 'scroll regions are not focusable');
+const embedded=JSON.parse(html.match(/let DATA = (.*);\nconst ORIGINAL = DATA;/)[1]);
+assert.ok(!('message_sources' in embedded) && !('activity_daily' in embedded) && 'daily' in embedded, 'browser payload duplication remains');
 const elements = new Map();
 function element(selector) {
   if (!elements.has(selector)) elements.set(selector, {
-    value:'',innerHTML:'',textContent:'',dataset:{},children:[],open:false,classList:{toggle(){},add(){}},
-    setAttribute(){},addEventListener(){},insertAdjacentHTML(){},
-    closest(){return this;},appendChild(){},showModal(){this.open=true;},close(){this.open=false;},
-    querySelector:element,getBoundingClientRect(){return {left:0,width:850};},setPointerCapture(){},releasePointerCapture(){},
+    selector,value:'',innerHTML:'',textContent:'',dataset:{},children:[],open:false,checked:false,filterAll:false,classList:{toggle(){},add(){}},
+    setAttribute(){},hasAttribute(name){return name==='data-filter-all'&&this.filterAll===true;},addEventListener(){},
+    insertAdjacentHTML(position,markup){
+      if(!markup.includes('<label><input'))return;
+      this.labels=[];
+      this.checkboxes=[...markup.matchAll(/<input type="checkbox" value="([^"]*)">([^<]*)<\/label>/g)].map((match,index)=>{
+        const input=element(this.selector+' option '+match[2]);input.value=match[1];
+        const label=element(this.selector+' label '+index);label.textContent=match[2];label.hidden=false;label.input=input;this.labels.push(label);
+        return input;
+      });
+      const all=element(this.selector.replace('-options','')+' all');all.filterAll=true;all.checked=true;all.input=all;
+      this.checkboxes.unshift(all);
+    },
+    matches(selector){return selector==='[data-filter-all]'&&this.filterAll===true;},
+    closest(){return this;},appendChild(){},replaceChildren(){},focus(){},showModal(){this.open=true;},close(){this.open=false;},
+    querySelector(selector){return selector==='span'?element(this.selector+' span'):selector==='[data-filter-all]'?element(this.selector.replace('-options','')+' all'):selector==='input[type=checkbox]'&&this.input?this.input:element(selector);},
+    querySelectorAll(selector){const checkboxes=this.checkboxes||[];return selector==='input[type=checkbox]'?checkboxes:selector==='input[type=checkbox]:not([data-filter-all])'?checkboxes.filter(input=>!input.filterAll):selector==='label'?this.labels||[]:[];},
+    getBoundingClientRect(){return {left:0,width:850};},setPointerCapture(){},releasePointerCapture(){},
   });
   return elements.get(selector);
 }
@@ -22,17 +65,24 @@ const document = {
   querySelector: element,
   querySelectorAll(selector) {
     if(selector==='.k-value') return Array.from({length:6},(_,i)=>element('kpi'+i));
+    if(selector==='.k-sub') return Array.from({length:6},(_,i)=>element('kpisub'+i));
     if(selector==='#activity-controls button') return ['0','30','7'].map(days=>{const button=element('period'+days);button.dataset.days=days;return button;});
     if(selector==='#heatmap-controls button') return ['hours','calendar'].map(view=>{const button=element('heatmap'+view);button.dataset.view=view;return button;});
+    if(selector==='.date-presets button') return ['all','7','30','month'].map(range=>{const button=element('date'+range);button.dataset.dateRange=range;button.textContent={all:'全部','7':'近 7 天','30':'近 30 天',month:'数据当月'}[range];return button;});
     return [];
   },
+  addEventListener(){},
   createElement:()=>element('style'), head:element('head'),
 };
 // The obsolete chart has no container in the current template.
 const query = document.querySelector;
 document.querySelector = selector => selector==='#trend-chart' ? null : query(selector);
-const context = vm.createContext({document, console, setTimeout, clearTimeout, setInterval, clearInterval});
-vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],context);
+const storage=new Map();
+const sessionStorage={getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,String(value)),removeItem:key=>storage.delete(key)};
+let frameId=0;
+const requestAnimationFrame=callback=>{callback();return ++frameId;};
+const context = vm.createContext({document, console, sessionStorage, requestAnimationFrame, setTimeout, clearTimeout, setInterval, clearInterval});
+vm.runInContext(inlineScript,context);
 vm.runInContext(`
 const savedSync=DATA.sync, savedDevices=DATA.devices;
 DATA.sync={devices:{'device-a':{name:'device-a',exported_at:'2026-11-12T14:12:57.783123+00:00',received_at:'2026-11-13T05:23:14.309563+00:00',stale:false}}};
@@ -53,22 +103,91 @@ if(syncTime('invalid')!=='时间无效' || syncTime(null)!=='未提供') throw E
 DATA.sync=savedSync;DATA.devices=savedDevices;renderSync();
 applyGlobal();
 if (DATA.rows.length !== ORIGINAL.rows.length) throw Error('reset lost rows');
-document.querySelector('#gprovider').value='does-not-exist';applyGlobal();
+function checkFilter(id,value,checked=true){const options=document.querySelector('#'+id+'-options');const input=options.querySelectorAll('input[type=checkbox]').find(input=>input.value===value);if(!input)throw Error('missing '+id+' option '+value);input.checked=checked;options.onchange({target:input});}
+function setFilterMode(id,mode){const select=document.querySelector('#'+id+'-mode');select.value=mode;select.onchange();}
+document.querySelector('#gprovider').onclick();
+if(!document.querySelector('#gprovider-dialog').open)throw Error('provider filter dialog failed');
+document.querySelector('#gprovider-close').onclick();
+if(document.querySelector('#gprovider-dialog').open)throw Error('filter dialog close failed');
+if(document.querySelector('#gdate span').textContent!=='全部日期')throw Error('default date trigger label failed');
+document.querySelector('#gdate').onclick();
+if(!document.querySelector('#gdate-dialog').open)throw Error('date filter dialog failed');
+document.querySelector('#gdate-close').onclick();
+if(document.querySelector('#gdate-dialog').open)throw Error('date filter dialog close failed');
+document.querySelector('#gmodel-search').value='mod';updateFilterSearch('gmodel');
+if(!document.querySelector('#gmodel-result').textContent.includes('找到 1 个模型') || document.querySelector('#gmodel-options').querySelectorAll('label').filter(label=>!label.hidden).length!==1)throw Error('filter search failed');
+document.querySelector('#gmodel-search-clear').onclick();
+if(!document.querySelector('#gmodel-result').textContent.includes('共 2 个模型') || document.querySelector('#gmodel-options').querySelectorAll('label').some(label=>label.hidden))throw Error('filter search clear failed');
+checkFilter('gprovider','p');
+if (DATA.rows.length !== 1 || DATA.rows[0].prov !== 'p') throw Error('single provider filter failed');
+checkFilter('gprovider','q');
+if (DATA.rows.length !== 3 || !DATA.rows.some(r=>r.prov==='p') || !DATA.rows.some(r=>r.prov==='q')) throw Error('provider union filter failed');
+if (!document.querySelector('#gprovider span').textContent.includes('2 个供应商')) throw Error('provider selection count failed');
+checkFilter('gmodel','model');
+if (DATA.rows.length !== 2 || DATA.rows.some(r=>r.model!=='model')) throw Error('provider/model intersection failed');
+checkFilter('gmodel','other');
+if (DATA.rows.length !== 3) throw Error('model union filter failed');
+const allProviders=document.querySelector('#gprovider-options').querySelector('[data-filter-all]');allProviders.checked=true;document.querySelector('#gprovider-options').onchange({target:allProviders});
+if (selectedFilterValues('gprovider').length || DATA.rows.length !== 3) throw Error('all providers option failed');
+setFilterMode('gprovider','exclude');checkFilter('gprovider','p');
+if (DATA.rows.length !== 2 || DATA.rows.some(r=>r.prov==='p')) throw Error('single provider exclusion failed');
+if (!document.querySelector('#gprovider span').textContent.includes('排除 1 个供应商')) throw Error('exclusion label failed');
+setFilterMode('gmodel','exclude');checkFilter('gmodel','other',false);checkFilter('gmodel','model');
+if (DATA.rows.length !== 1 || DATA.rows[0].model!=='other') throw Error('provider/model exclusion failed');
+document.querySelector('#greset').onclick();
+if (document.querySelector('#gprovider-mode').value!=='include' || document.querySelector('#gmodel-mode').value!=='include') throw Error('filter mode reset failed');
+checkFilter('gprovider','p');checkFilter('gmodel','other');
 if (DATA.rows.length !== 0 || DATA.models.length !== 0) throw Error('empty filter failed');
+if (document.querySelector('#filter-empty').hidden || !document.querySelector('#filter-empty-title').textContent.includes('没有符合')) throw Error('empty state failed');
 if (document.querySelector('#activity-chart').innerHTML !== '') throw Error('stale chart');
-document.querySelector('#gprovider').value='';
+document.querySelector('#empty-reset').onclick();
+if (!document.querySelector('#filter-empty').hidden) throw Error('empty state reset failed');
+document.querySelector('#gdate').onclick();
+document.querySelectorAll('.date-presets button').find(button=>button.dataset.dateRange==='7').onclick();
+if (DATA.rows.length !== 3 || document.querySelector('#gfrom').value!=='1969-12-26' || document.querySelector('#gto').value!=='1970-01-01') throw Error('date preset failed');
+if(!document.querySelector('#gdate span').textContent.includes('近 7 天'))throw Error('date trigger label failed');
+document.querySelectorAll('.date-presets button').find(button=>button.dataset.dateRange==='month').onclick();
+if (document.querySelector('#gfrom').value!=='1970-01-01') throw Error('month preset failed');
+document.querySelector('#gdate-clear').onclick();
+if (DATA.rows.length!==3 || document.querySelector('#gfrom').value || document.querySelector('#gto').value) throw Error('date clear failed');
+document.querySelector('#gfrom').value='1970-01-02';document.querySelector('#gto').value='1970-01-01';applyGlobal();
+if (DATA.rows.length!==0 || document.querySelector('#date-error').hidden || !document.querySelector('#filter-empty-title').textContent.includes('日期范围无效')) throw Error('date validation failed');
+document.querySelector('#gdate-close').onclick();
+document.querySelector('#greset').onclick();
+if (DATA.rows.length !== 3 || selectedFilterValues('gprovider').length || selectedFilterValues('gmodel').length) throw Error('filter reset failed');
+const baseRows=ORIGINAL.rows;ORIGINAL.rows=[...baseRows,{...baseRows[0],model:'zero',tot:0,in:0,out:0,cr:0,cost:0}];applyGlobal();
+if(DATA.models.some(model=>model.model==='zero'))throw Error('zero-token model appeared after reset');
+ORIGINAL.rows=[{...baseRows[0],tot:0,in:0,out:0,cr:0,cost:0}];applyGlobal();
+if(DATA.daily.length || DATA.sessions.length || DATA.models.length || !document.querySelectorAll('.k-sub')[0].textContent.includes('0 个活跃日'))throw Error('zero-token active day/session semantics failed');
+ORIGINAL.rows=baseRows;applyGlobal();
+ORIGINAL.rows=baseRows.map(row=>row.prov==='p'?{...row,cost:0,cost_missing:true}:{...row,cost_missing:false});applyGlobal();
+if(DATA.models.find(model=>model.prov==='p').missing!==1 || DATA.sessions[0].missing!==1 || DATA.devices.find(device=>device.id==='device-a').missing!==1 || DATA.daily[0].missing!==1)throw Error('missing-price aggregates failed: '+JSON.stringify({models:DATA.models,sessions:DATA.sessions,devices:DATA.devices,daily:DATA.daily}));
+if(!document.querySelector('#mtab tbody').innerHTML.includes('缺价') || !document.querySelector('#model-cost-distribution').innerHTML.includes('缺价'))throw Error('missing-price rendering failed');
+document.querySelector('#model-cost-distribution').onclick({target:{closest:()=>({dataset:{modelIndex:'0'}})}});
+if(!document.querySelector('#model-dialog-rows').innerHTML.includes('缺价'))throw Error('missing-price model dialog failed');
+document.querySelector('#model-dialog-close').onclick();
+ORIGINAL.rows=baseRows;applyGlobal();
+checkFilter('gprovider','p');saveFilterState();const persisted=sessionStorage.getItem(filterStateKey);document.querySelector('#greset').onclick();sessionStorage.setItem(filterStateKey,persisted);restoreFilterState();applyGlobal();
+if(DATA.rows.length!==1 || DATA.rows[0].prov!=='p')throw Error('filter state restore failed');
+document.querySelector('#greset').onclick();
 document.querySelector('#gdevice').value='device-a';applyGlobal();
 if (DATA.rows.some(r=>!r.device_ids.includes('device-a'))) throw Error('device filter failed');
 document.querySelector('#gdevice').value='';applyGlobal();
 document.querySelector('#q').value='does-not-exist';render();
 if(filtered().length!==0) throw Error('detail search failed');
 document.querySelector('#q').value='';render();
+const beforeCsv=DATA;
+DATA={...DATA,rows:[{...ORIGINAL.rows[0],message_id:'=formula',title:'needle, "quoted"\\nline',cost:0,cost_missing:true}]};
+document.querySelector('#q').value='needle';
+const filteredCsv=buildFilteredCsv();
+if(!filteredCsv.startsWith('\uFEFF') || !filteredCsv.includes('消息ID') || !filteredCsv.includes("'=formula") || !filteredCsv.includes('"needle, ""quoted""\\nline"') || !filteredCsv.includes('缺价'))throw Error('filtered CSV BOM/escaping/status failed');
+DATA=beforeCsv;document.querySelector('#q').value='';render();
 const saved=DATA;
 DATA={...DATA,rows:[
   {d:'2026-01-02',sid:'s1',title:'<script>',tot:10,cost:1,cost_missing:false,cr:1,prov:'p',model:'m'},
   {d:'2026-01-02',sid:'s1',title:'<script>',tot:5,cost:0,cost_missing:true,cr:0,prov:'p',model:'m2'},
   {d:'2026-01-02',sid:'s2',title:'other',tot:3,cost:2,cost_missing:false,cr:0,prov:'p',model:'m'}
-],activity_daily:[{date:'2026-01-01',total:0,cost:0},{date:'2026-01-02',total:18,cost:3},{date:'2026-01-10',total:0,cost:0}],activity_hours:[]};
+],daily:[{date:'2026-01-01',total:0,cost:0},{date:'2026-01-02',total:18,cost:3},{date:'2026-01-10',total:0,cost:0}],activity_hours:[]};
 activitySpan=0;activityOffset=0;drawActivity();
 document.querySelectorAll('#heatmap-controls button')[1].onclick();
 let calendar=document.querySelector('#activity-heatmap').innerHTML;
@@ -82,19 +201,32 @@ let calendarPrevented=false;
 document.querySelector('#activity-heatmap').onkeydown({type:'keydown',key:'Enter',preventDefault:()=>{calendarPrevented=true;},target:{closest:()=>({dataset:{day:'2026-01-02'}})}});
 if(!calendarPrevented || !document.querySelector('#activity-dialog').open) throw Error('calendar keyboard selection failed');
 document.querySelector('#activity-dialog').close();
-DATA={...DATA,activity_daily:[{date:'2025-12-30',total:1,cost:1},{date:'2026-01-02',total:18,cost:3}]};activitySpan=0;activityOffset=0;drawActivity();
+DATA={...DATA,daily:[{date:'2025-12-30',total:1,cost:1},{date:'2026-01-02',total:18,cost:3}]};activitySpan=0;activityOffset=0;drawActivity();
 if(!document.querySelector('#calendar-year').innerHTML.includes('2025 年') || !document.querySelector('#calendar-year').innerHTML.includes('2026 年')) throw Error('calendar year options failed');
 document.querySelector('#calendar-year').onchange({target:{value:'2025'}});
 calendar=document.querySelector('#activity-heatmap').innerHTML;
 if(!calendar.includes('2025-12-30') || !calendar.includes('data-day="2025-01-01"') || document.querySelector('#calendar-year').value!=='2025' || (calendar.match(/data-day=/g)||[]).length!==365) throw Error('calendar year selection failed');
 document.querySelector('#calendar-year').onchange({target:{value:'2026'}});
 if(document.querySelector('#calendar-year').value!=='2026' || !document.querySelector('#activity-heatmap').innerHTML.includes('2026-12-31')) throw Error('calendar next year failed');
-DATA={...DATA,activity_daily:[{date:'2024-02-29',total:4,cost:1}]};activitySpan=0;drawActivity();
+DATA={...DATA,daily:[{date:'2024-02-29',total:4,cost:1}]};activitySpan=0;drawActivity();
 calendar=document.querySelector('#activity-heatmap').innerHTML;
 if((calendar.match(/data-day=/g)||[]).length!==366 || !calendar.includes('2024-02-29')) throw Error('leap year calendar failed');
-DATA={...DATA,activity_daily:[{date:'2026-01-01',total:0,cost:0},{date:'2026-01-02',total:18,cost:3},{date:'2026-01-10',total:0,cost:0}]};activitySpan=0;activityOffset=0;
+const gapBase=DATA;
+DATA={...DATA,rows:[
+  {d:'2024-01-02',sid:'gap-1',title:'gap',tot:1,cost:1,cost_missing:false,cr:0,prov:'p',model:'m'},
+  {d:'2026-01-02',sid:'gap-2',title:'gap',tot:1,cost:1,cost_missing:false,cr:0,prov:'p',model:'m'}
+],daily:[{date:'2024-01-02',total:1,cost:1},{date:'2026-01-02',total:1,cost:1}],activity_hours:[]};
+calendarYear=2025;activitySpan=0;activityOffset=0;drawActivity();
+if(!document.querySelector('#activity-heatmap').innerHTML.includes('2025 年每日 token 热力图') || !document.querySelector('#activity-summary').textContent.includes('总 token：0'))throw Error('gap year calendar failed');
+DATA=gapBase;activitySpan=0;activityOffset=0;drawActivity();
+DATA={...DATA,daily:[{date:'2026-01-01',total:0,cost:0},{date:'2026-01-02',total:18,cost:3},{date:'2026-01-10',total:0,cost:0}]};activitySpan=0;activityOffset=0;
 document.querySelectorAll('#heatmap-controls button')[0].onclick();
 if(!document.querySelector('#calendar-nav').hidden || !document.querySelector('#activity-heatmap').innerHTML.includes('热力图')) throw Error('hourly heatmap switch failed');
+const hourlyHeat=document.querySelector('#activity-heatmap').innerHTML;
+activitySpan=1;activityOffset=0;drawActivity();
+if(document.querySelector('#activity-heatmap').innerHTML!==hourlyHeat)throw Error('weekly heatmap changed with trend zoom');
+activitySpan=0;activityOffset=0;drawActivity();
+if((document.querySelector('#activity-chart').innerHTML.match(/tabindex="0"/g)||[]).length!==1)throw Error('chart has too many tab stops');
 const chartElement=document.querySelector('#activity-chart'), hit={closest:()=>({dataset:{day:'2026-01-02'}})};
 chartElement.onwheel({clientX:60,deltaY:-1,preventDefault(){}});
 if(activitySpan!==7) throw Error('wheel zoom failed');
@@ -111,9 +243,9 @@ let details=document.querySelector('#activity-day-detail').innerHTML;
 if(!details.includes('&lt;script&gt;') || details.includes('<script>') || !details.includes('15') || !details.includes('1 条缺价')) throw Error('daily session details failed');
 if(!details.includes('当日总用量</span><strong>18 Token') || !details.includes('当日总参考花费</span><strong>¥3.00') || !details.includes('1 条缺价，仅已知部分')) throw Error('daily totals failed');
 if(!details.includes('模型占比</th>') || details.includes('仅统计当前筛选和当日消息')) throw Error('daily detail hint not simplified');
-if(!details.includes('p / m · 用量 66.7% · 花费 100.0%') || !details.includes('p / m2 · 用量 33.3% · 花费 0.0%')) throw Error('daily model shares failed');
+if(!details.includes('p / m · 用量 66.7% · 花费 100.0%') || !details.includes('p / m2 · 用量 33.3% · 花费 缺价')) throw Error('daily model shares failed');
 if(details.indexOf('&lt;script&gt;')>details.indexOf('other')) throw Error('sessions not ranked by daily tokens');
-DATA={...DATA,rows:DATA.rows.filter(r=>r.sid==='s2'),activity_daily:[{date:'2026-01-02',total:3,cost:2}]};
+DATA={...DATA,rows:DATA.rows.filter(r=>r.sid==='s2'),daily:[{date:'2026-01-02',total:3,cost:2}]};
 drawActivity();details=document.querySelector('#activity-day-detail').innerHTML;
 if(details.includes('&lt;script&gt;') || !details.includes('other') || !details.includes('3 Token') || !details.includes('¥2.00')) throw Error('selected-day details ignored filter');
 let prevented=false;
@@ -123,10 +255,10 @@ showActivityDay('2026-01-03');
 if(!document.querySelector('#activity-day-detail').innerHTML.includes('当天没有匹配') || !document.querySelector('#activity-day-detail').innerHTML.includes('0 Token')) throw Error('empty day failed');
 DATA={...DATA,rows:[{d:'2026-01-03',sid:'s3',title:'zero',tot:0,cost:0,cost_missing:true,prov:'p',model:'zero'}]};
 showActivityDay('2026-01-03');
-if(!document.querySelector('#activity-day-detail').innerHTML.includes('用量 0.0% · 花费 —')) throw Error('zero-cost model share failed');
+if(!document.querySelector('#activity-day-detail').innerHTML.includes('用量 0.0% · 花费 缺价')) throw Error('zero-cost model share failed');
 document.querySelector('#activity-close').onclick();
 if(document.querySelector('#activity-dialog').open) throw Error('dialog did not close');
-DATA={...DATA,activity_daily:[{date:'2026-01-01',total:0,cost:0},{date:'2026-01-10',total:0,cost:0}]};activitySpan=0;activityOffset=0;drawActivity();
+DATA={...DATA,daily:[{date:'2026-01-01',total:0,cost:0},{date:'2026-01-10',total:0,cost:0}]};activitySpan=0;activityOffset=0;drawActivity();
 document.querySelectorAll('#activity-controls button')[2].onclick();
 if(activitySpan!==7 || activityOffset!==3) throw Error('week preset failed');
 document.querySelectorAll('#activity-controls button')[0].onclick();
@@ -149,13 +281,13 @@ chartElement.onpointerdown({button:0,clientX:205,shiftKey:true,pointerId:1,targe
 chartElement.onpointermove({clientX:220});chartElement.onpointerup({clientX:220,pointerId:1});
 if(hourSpan!==24 || activitySpan!==1) throw Error('single day box zoom failed');
 hourSpan=0;hourOffset=0;
-DATA={...DATA,rows:[],activity_daily:[],activity_hours:[]};drawActivity();
+DATA={...DATA,rows:[],daily:[],activity_hours:[]};drawActivity();
 if(document.querySelector('#activity-chart').innerHTML!=='') throw Error('empty filtered window failed');
 DATA=saved;activitySpan=0;activityOffset=0;activitySelected='';applyGlobal();
-DATA={...DATA,rows:[{d:'2026-01-02',h:5,tot:10,cost:2},{d:'2026-01-02',h:6,tot:20,cost:3}],activity_daily:[{date:'2026-01-02',total:30,cost:5}],activity_hours:[]};
+DATA={...DATA,rows:[{d:'2026-01-02',h:5,tot:10,cost:2},{d:'2026-01-02',h:6,tot:20,cost:3}],daily:[{date:'2026-01-02',total:30,cost:5}],activity_hours:[]};
 activitySpan=1;activityOffset=0;hourSpan=0;hourOffset=0;drawActivity();
 chartElement.onwheel({clientX:60,deltaY:-1,preventDefault(){}});
-if(hourSpan!==18 || !chartElement.innerHTML.includes('2026-01-02 05:00–06:00：10 token，¥2.00')) throw Error('hourly zoom and aggregation failed');
+if(hourSpan!==18 || !chartElement.innerHTML.includes('2026-01-02 05:00–06:00：10 token，¥2.00')) throw Error('hourly zoom and aggregation failed: '+hourSpan+' '+chartElement.innerHTML.slice(-1200));
 for(let i=0;i<20;i++) chartElement.onwheel({clientX:60,deltaY:-1,preventDefault(){}});
 if(hourSpan!==6 || (chartElement.innerHTML.match(/data-day=/g)||[]).length!==6) throw Error('hourly zoom limit failed');
 chartElement.onwheel({clientX:60,deltaY:1,preventDefault(){}});
@@ -169,7 +301,7 @@ chartElement.onpointerdown({button:0,clientX:205,shiftKey:true,pointerId:1,targe
 chartElement.onpointermove({clientX:220});chartElement.onpointerup({clientX:220,pointerId:1});
 if(hourSpan!==6) throw Error('hourly box zoom minimum failed');
 hourSpan=0;hourOffset=0;
-DATA={...DATA,rows:[{d:'2026-01-01',h:23,sid:'a',title:'previous',tot:7,cost:1,cost_missing:false,prov:'p',model:'m',cr:0},{d:'2026-01-02',h:0,sid:'b',title:'current',tot:9,cost:2,cost_missing:false,prov:'p',model:'m',cr:0},{d:'2026-01-02',h:1,sid:'b',title:'current',tot:30,cost:5,cost_missing:false,prov:'p',model:'m',cr:0}],activity_daily:[{date:'2026-01-01',total:7,cost:1},{date:'2026-01-02',total:39,cost:7}],activity_hours:[]};
+DATA={...DATA,rows:[{d:'2026-01-01',h:23,sid:'a',title:'previous',tot:7,cost:1,cost_missing:false,prov:'p',model:'m',cr:0},{d:'2026-01-02',h:0,sid:'b',title:'current',tot:9,cost:2,cost_missing:false,prov:'p',model:'m',cr:0},{d:'2026-01-02',h:1,sid:'b',title:'current',tot:30,cost:5,cost_missing:false,prov:'p',model:'m',cr:0}],daily:[{date:'2026-01-01',total:7,cost:1},{date:'2026-01-02',total:39,cost:7}],activity_hours:[]};
 activitySpan=1;activityOffset=1;hourSpan=6;hourOffset=0;drawActivity();
 moveActivity(-1);
 if(hourOffset!==-1 || !chartElement.innerHTML.includes('2026-01-01 23:00–24:00') || !chartElement.innerHTML.includes('2026-01-02 00:00–01:00') || !chartElement.innerHTML.includes('token · 2026-01-01 至 2026-01-02')) throw Error('hourly cross-day pan or date label failed');
@@ -208,14 +340,26 @@ DATA={...DATA,models:[{prov:'opencode',model:'deepseek-v4.1-flash-free',total:40
 if(modelDistributionGroups('total').length!==1 || modelDistributionGroups('total')[0].value!==100 || modelDistributionGroups('total')[0].rows.length!==2) throw Error('deepseek provider aggregation failed');
 DATA={...DATA,models};
  if(compactToken(999)!=='999' || compactToken(1500)!=='1.50 K' || compactToken(2000000)!=='2.00 M' || compactToken(3000000000)!=='3.00 B' || compactToken(1200000000000)!=='1.20 T' || compactToken(999999999)!=='1.00 B') throw Error('token unit formatting failed');
- DATA={...DATA,activity_daily:[{date:'2026-01-02',total:999000000000,cost:0}],activity_hours:[],rows:[]};activitySpan=0;activityOffset=0;drawActivity();
+ DATA={...DATA,daily:[{date:'2026-01-02',total:999000000000,cost:0}],activity_hours:[],rows:[]};activitySpan=0;activityOffset=0;drawActivity();
  if(activityLeft<84 || activityWidth!==850-activityLeft-65 || chartX({clientX:activityLeft})!==0 || chartX({clientX:activityLeft+activityWidth})!==1) throw Error('token axis margin or interaction geometry failed');
  DATA={...DATA,current_sessions:[{'会话ID':'ses_a','会话标题':'<title>','总token':2,'已记录花费CNY':0,'目录':'/a'},{'会话ID':'ses_other','总token':1,'已记录花费CNY':0}]};
  managedSessions=[{id:'ses_a',title:'a'}];manageReady=true;renderCurrent();
  const currentHTML=document.querySelector('#currenttab tbody').innerHTML;
  if(!currentHTML.includes('data-action="rename"') || !currentHTML.includes('data-action="open"') || !currentHTML.includes('未匹配') || !currentHTML.includes('&lt;title&gt;')) throw Error('inline session actions failed');
+ const shareModels=DATA.models;
+ DATA={...DATA,models:[{prov:'p',model:'a',total:60,input:0,output:0,cache:0,cost:0,missing:0,messages:1,share:60},{prov:'p',model:'b',total:40,input:0,output:0,cache:0,cost:0,missing:0,messages:1,share:40}]};renderSummaries();
+ if(!document.querySelector('#mtab tbody').innerHTML.includes('width:60.0%'))throw Error('model share bar is not actual share');
+ DATA={...DATA,models:shareModels};
+ setCurrentSessions([{'会话ID':'ses_a','会话标题':'old','总token':2,'已记录花费CNY':0},{'会话ID':'ses_other','会话标题':'delete','总token':1,'已记录花费CNY':0}]);
+ reconcileManagedSessions([{id:'ses_a',title:'renamed',location:{directory:'/new'}}]);
+ if(!ORIGINAL.current_sessions.some(row=>row['会话ID']==='ses_other'))throw Error('unmatched report session was silently discarded');
+ setCurrentSessions(DATA.current_sessions.filter(row=>row['会话ID']!=='ses_other'));applyGlobal();
+ if(ORIGINAL.current_sessions.some(row=>row['会话ID']==='ses_other') || DATA.current_sessions.some(row=>row['会话ID']==='ses_other'))throw Error('deleted local session resurrected after filtering');
+ reconcileManagedSessions([{id:'ses_a',title:'renamed again',location:{directory:'/newer'}}]);applyGlobal();
+ if(ORIGINAL.current_sessions.length!==1 || DATA.current_sessions[0]['会话标题']!=='renamed again' || ORIGINAL.current_sessions[0]['目录']!=='/newer')throw Error('managed session reconciliation failed');
+ DATA={...DATA,models:shareModels};
 summarySort.mtab={key:'cost',asc:false};tablePages.mtab=0;renderSummaries();
-if(!document.querySelector('#mtab tbody').innerHTML.includes('<td>1</td><td>1</td>') || !document.querySelector('#mtab tbody').innerHTML.includes('model105')) throw Error('model ranking sort or numbering failed');
+if(!document.querySelector('#mtab tbody').innerHTML.includes('<td>1</td><td>1</td>') || !document.querySelector('#mtab tbody').innerHTML.includes('model105')) throw Error('model ranking sort or numbering failed: '+document.querySelector('#mtab tbody').innerHTML.slice(0,500));
 `,context);
 assert.ok(elements.has('#page-label'));
 console.log('Dashboard script/filter smoke test passed');

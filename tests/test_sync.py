@@ -33,7 +33,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(estimate(row, {}, report_settings(self.home)), (0, True))
 
     def test_price_files_use_effective_dates_and_explicit_precedence(self):
-        from opencode_usage.reporting import report_settings, settings
+        from opencode_usage.reporting import price_rule_index, report_settings, settings
         from opencode_usage.dashboard import estimate
         price = dict(provider='opencode', model='big-pickle', effective_from='2026-11-17', input=3, output=4, reasoning=4, cache_read=1, cache_write=3)
         core.atomic_json(self.home/'model-prices.json', [price])
@@ -41,6 +41,7 @@ class SyncTests(unittest.TestCase):
         effective = report_settings(self.home)
         row = dict(zip(core.FIELDS, ('m', 's', 1794960000000, 'opencode', 'big-pickle', 1000000, 0, 0, 0, 0, 0)))
         self.assertEqual(estimate(row, {}, effective), (5, False))
+        self.assertEqual(estimate(row, {}, effective, price_index=price_rule_index(effective)), (5, False))
         self.assertEqual(len(settings(self.home)['prices']), 1)
         core.atomic_json(self.home/'report-settings.json', {'prices': []})
         self.assertEqual(estimate(row, {}, report_settings(self.home)), (3, False))
@@ -836,7 +837,9 @@ class SyncTests(unittest.TestCase):
         node = shutil.which('node')
         if not node:
             self.skipTest('Node.js is optional for dashboard smoke tests')
-        core.store([self.row], self.ledger, {'m': [{'id': 'device-a', 'name': '测试设备'}]})
+        core.store([self.row, dict(self.row, message_id='m2', provider='q', model='other'),
+                    dict(self.row, message_id='m3', provider='q', model='model')],
+                   self.ledger, {'m': [{'id': 'device-a', 'name': '测试设备'}]})
         page = self.home/'dashboard.html'
         render(self.ledger, page)
         import html
@@ -856,6 +859,177 @@ class SyncTests(unittest.TestCase):
             self.assertNotIn('<?xml', output.read_text(encoding='utf-8'))
         with self.assertRaises(ValueError):
             schedule(output)
+
+    def test_ledger_diff_uses_sql_and_respects_cumulative_high_water_marks(self):
+        from opencode_usage.interaction import LedgerDiff
+        core.store([self.row], self.ledger)
+        with patch('opencode_usage.interaction.state', side_effect=AssertionError('full Python state load')), LedgerDiff(self.ledger) as diff:
+            self.assertEqual(diff.changes(), (0, 0))
+            core.store([dict(self.row, input=3)], self.ledger)
+            self.assertEqual(diff.changes(), (0, 0))
+            core.store([dict(self.row, input=8), dict(self.row, message_id='m2')], self.ledger)
+            self.assertEqual(diff.changes(), (1, 1))
+            diff.checkpoint()
+            core.store([dict(self.row, input=2)], self.ledger)
+            self.assertEqual(diff.changes(), (0, 0))
+            self.assertEqual(diff.count(), 2)
+
+    def test_refresh_counts_are_sql_based_and_high_water_safe(self):
+        from opencode_usage.automation import refresh
+        core.store([self.row], self.ledger)
+        source = self.home / 'source.db'
+        payload = {'role': 'assistant', 'providerID': 'p', 'modelID': 'model',
+                   'tokens': {'input': 8, 'output': 2, 'cache': {}}, 'cost': 0,
+                   'time': {'created': 1000}}
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute('CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)')
+            db.executemany('INSERT INTO message VALUES (?,?,?,?)', [
+                ('m', 's', 1000, json.dumps(payload)),
+                ('m2', 's2', 2000, json.dumps(dict(payload, tokens={'input': 1}))),
+            ])
+        imports = self.home / 'imports'
+        imports.mkdir()
+        core.atomic_json(imports / 'remote.snapshot.json', {
+            'format': 'ocusage-snapshot', 'version': 2, 'device': 'remote',
+            'records': [dict(self.row, input=3), dict(self.row, message_id='m3')],
+        })
+        config = {'device_name': 'local', 'db': str(source)}
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), \
+             patch('opencode_usage.interaction.state', side_effect=AssertionError('full Python state load')), \
+             patch('opencode_usage.actions.show_report', return_value={}), \
+             patch('opencode_usage.reference_costs.refresh'), \
+             patch('opencode_usage.prices.missing_models', return_value=[]), \
+             patch('sys.stdout', io.StringIO()) as output:
+            result = refresh(config, 'local', self.home, open_report=False)
+        self.assertEqual((result['imported']['added'], result['imported']['updated']), (1, 0))
+        self.assertEqual(result['records'], 3)
+        text = output.getvalue()
+        self.assertIn('本机新增 1 条', text)
+        self.assertIn('本机用量更新 1 条', text)
+        self.assertIn('导入新增 1 条', text)
+        self.assertNotIn('导入用量更新', text)
+
+    def test_diagnostics_return_structured_corrupt_ledger_failure(self):
+        from opencode_usage.automation import diagnose, diagnostic_bundle
+        self.ledger.write_bytes(b'not a sqlite database')
+        (self.home / 'last-sync.json').write_text('{broken', encoding='utf-8')
+        result = diagnose(self.home, {'db': str(self.home / 'missing.db')})
+        ledger = next(check for check in result['checks'] if check['name'] == 'ledger')
+        self.assertFalse(ledger['ok'])
+        self.assertIn('error', ledger)
+        path = diagnostic_bundle(self.home, {'db': str(self.home / 'missing.db')})
+        self.assertTrue(path.is_file())
+
+    def test_diagnostics_reject_directory_named_ledger(self):
+        from opencode_usage.automation import diagnose
+        source = self.home / 'source.db'
+        core.store([self.row], source)
+        self.ledger.mkdir()
+        result = diagnose(self.home, {'db': str(source)})
+        ledger = next(check for check in result['checks'] if check['name'] == 'ledger')
+        self.assertFalse(result['ok'])
+        self.assertFalse(ledger['ok'])
+        self.assertIn('普通文件', ledger['error'])
+
+    def test_identity_rejects_malformed_identity_and_owner_state(self):
+        from opencode_usage.interaction import identity
+        work = self.home / 'work'
+        work.mkdir()
+        identity_file = self.home / '.config/ocusage/identity.json'
+        identity_file.parent.mkdir(parents=True)
+        with patch('pathlib.Path.home', return_value=self.home):
+            for content in ('[]', '{}', '{"id": ""}', '{broken'):
+                identity_file.write_text(content, encoding='utf-8')
+                with self.subTest(content=content), self.assertRaises(ValueError):
+                    identity({}, work, lambda _: False)
+            identity_file.write_text('{"id":"local"}', encoding='utf-8')
+            (work / 'workspace-owner.json').write_text('[]', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                identity({}, work, lambda _: False)
+            with self.assertRaises(ValueError):
+                identity({'device': 3}, work, lambda _: False)
+
+    def test_workspace_migration_excludes_reserved_names_only_at_root_and_streams_hashes(self):
+        from opencode_usage import workspace
+        source = self.home / 'source'
+        source.mkdir()
+        core.store([self.row], source / 'ledger.db')
+        nested = source / 'nested/ledger.db'
+        nested.parent.mkdir()
+        nested.write_bytes(b'nested user data')
+        nested_lock = source / 'nested/.ocusage.lock'
+        nested_lock.write_bytes(b'nested lock data')
+        destination = self.home / 'moved'
+        pointer = self.home / 'pointer.json'
+        with patch.object(workspace, 'pointer', return_value=pointer), \
+             patch.object(Path, 'read_bytes', side_effect=AssertionError('whole-file hash read')):
+            workspace.migrate(source, destination)
+        self.assertEqual((destination / 'nested/ledger.db').read_bytes(), b'nested user data')
+        self.assertEqual((destination / 'nested/.ocusage.lock').read_bytes(), b'nested lock data')
+        self.assertTrue((source / 'ledger.db').is_file())
+        self.assertTrue((destination / 'ledger.db').is_file())
+        self.assertEqual(json.loads(pointer.read_text(encoding='utf-8'))['workspace'], str(destination.resolve()))
+
+    def test_workspace_pointer_failure_rolls_back_new_destination(self):
+        from opencode_usage import workspace
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'report.md').write_text('report', encoding='utf-8')
+        destination = self.home / 'moved'
+        pointer = self.home / 'pointer.json'
+        pointer.write_text(json.dumps({'workspace': str(source)}), encoding='utf-8')
+        before = pointer.read_bytes()
+        with patch.object(workspace, 'pointer', return_value=pointer), \
+             patch.object(workspace.os, 'replace', side_effect=OSError('pointer failed')):
+            with self.assertRaises(OSError):
+                workspace.migrate(source, destination)
+        self.assertFalse(destination.exists())
+        self.assertEqual(pointer.read_bytes(), before)
+
+    def test_workspace_lock_rejects_symlink_and_non_regular_files(self):
+        from opencode_usage.locking import workspace_lock
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            lock = home / '.ocusage.lock'
+            lock.mkdir()
+            with self.assertRaises(ValueError):
+                with workspace_lock(home):
+                    pass
+            lock.rmdir()
+            target = home / 'target'
+            target.write_text('keep', encoding='utf-8')
+            try:
+                lock.symlink_to(target)
+            except OSError:
+                self.skipTest('symlinks unavailable')
+            with self.assertRaises(ValueError):
+                with workspace_lock(home):
+                    pass
+            self.assertEqual(target.read_text(encoding='utf-8'), 'keep')
+
+    def test_workspace_lock_busy_has_dedicated_exception(self):
+        from opencode_usage.locking import WorkspaceLockBusy, workspace_lock
+        with workspace_lock(self.home):
+            with self.assertRaises(WorkspaceLockBusy):
+                with workspace_lock(self.home):
+                    pass
+        with workspace_lock(self.home):
+            pass
+
+    def test_shared_source_and_provider_validation_helpers(self):
+        from opencode_usage.interaction import configured_providers, validate_source
+        config = self.home / '.config/opencode/opencode.json'
+        config.parent.mkdir(parents=True)
+        with patch('pathlib.Path.home', return_value=self.home):
+            config.write_text('[]', encoding='utf-8')
+            self.assertEqual(configured_providers(), {})
+            config.write_text('{"providers":{"p":{"name":"P"}}}', encoding='utf-8')
+            self.assertEqual(configured_providers(), {'p': {'name': 'P'}})
+        empty = self.home / 'empty.db'
+        empty.touch()
+        self.assertEqual(validate_source(empty, schema=False), empty.resolve())
+        with self.assertRaises(ValueError):
+            validate_source(empty)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

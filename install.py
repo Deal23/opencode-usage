@@ -3,9 +3,111 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import unicodedata
 import venv
+
+
+GITHUB_REPOSITORY = "https://github.com/Deal23/opencode-usage.git"
+MAIN_REF = "refs/heads/main"
+VERSION_PATTERN = re.compile(r'^version\s*=\s*["\'](\d+\.\d+\.\d+)["\']\s*$', re.M)
+
+
+def _validate_commit(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise RuntimeError("GitHub 返回的提交 ID 无效")
+    return value
+
+
+def _project_version(text):
+    match = VERSION_PATTERN.search(text)
+    if not match:
+        raise RuntimeError("无法识别 pyproject.toml 中的版本")
+    return tuple(map(int, match[1].split(".")))
+
+
+def resolve_main_commit(source):
+    """Resolve main once and reject ambiguous or malformed ls-remote output."""
+    output = subprocess.check_output(
+        ["git", "ls-remote", "--exit-code", "--refs", GITHUB_REPOSITORY, MAIN_REF],
+        cwd=source, text=True)
+    lines = output.splitlines()
+    if len(lines) != 1:
+        raise RuntimeError("GitHub 未返回唯一的 main 提交")
+    fields = lines[0].split()
+    if len(fields) != 2 or fields[1] != MAIN_REF:
+        raise RuntimeError("GitHub 返回的 main 引用格式无效")
+    return _validate_commit(fields[0])
+
+
+def installed_version(python):
+    """Best-effort version lookup in the actual app environment, not the checkout."""
+    if not python.exists():
+        return None
+    environment = dict(os.environ)
+    environment.pop("PYTHONPATH", None)
+    try:
+        output = subprocess.check_output(
+            [str(python), "-m", "opencode_usage", "--version"],
+            cwd=python.parent, env=environment, text=True,
+            stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"(?:^|\s)(\d+\.\d+\.\d+)$", output)
+    return tuple(map(int, match[1].split("."))) if match else None
+
+
+def _ignored_collisions(source, commit):
+    """Find ignored local paths that the incoming commit would start tracking."""
+    target = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", "-z", commit],
+        cwd=source, encoding="utf-8", errors="surrogateescape")
+    ignored = subprocess.check_output(
+        ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+        cwd=source, encoding="utf-8", errors="surrogateescape")
+    target_paths = {path for path in target.split("\0") if path}
+    ignored_paths = {path.rstrip("/") for path in ignored.split("\0") if path}
+    # Compare case-insensitively as a conservative guard for default macOS and
+    # Windows filesystems, and in both directions so a tracked file cannot
+    # replace an ignored directory full of local files.
+    target_keys = {unicodedata.normalize("NFC", path).casefold(): path for path in target_paths}
+    ignored_keys = {unicodedata.normalize("NFC", path).casefold(): path for path in ignored_paths}
+    collisions = []
+    for target_key, target_path in target_keys.items():
+        for ignored_key in ignored_keys:
+            if (target_key == ignored_key or target_key.startswith(ignored_key + "/")
+                    or ignored_key.startswith(target_key + "/")):
+                collisions.append(target_path)
+                break
+    return sorted(collisions)
+
+
+def update_checkout(source, installed=None):
+    """Fetch and fast-forward only to the exact commit resolved before fetching."""
+    commit = resolve_main_commit(source)
+    subprocess.run(["git", "fetch", "--no-tags", GITHUB_REPOSITORY, commit],
+                   cwd=source, check=True)
+    fetched = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+        cwd=source, text=True).strip()
+    if _validate_commit(fetched) != commit:
+        raise RuntimeError("Git 获取的提交与锁定提交不一致")
+    target_text = subprocess.check_output(
+        ["git", "show", f"{commit}:pyproject.toml"], cwd=source, text=True)
+    local_text = (source / "pyproject.toml").read_text(encoding="utf-8")
+    target_version = _project_version(target_text)
+    if target_version < max(_project_version(local_text), installed or (0, 0, 0)):
+        raise RuntimeError("远端版本低于当前版本，拒绝降级")
+    collisions = _ignored_collisions(source, commit)
+    if collisions:
+        raise RuntimeError("更新目标会覆盖被忽略的本地文件，未执行更新：" + "、".join(collisions))
+    subprocess.run(["git", "merge", "--ff-only", commit], cwd=source, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    if _validate_commit(head) != commit:
+        raise RuntimeError("更新后的 HEAD 与锁定提交不一致")
+    return commit
 
 
 def windows_launcher(target, executable, name):
@@ -28,25 +130,26 @@ def write_windows_launcher(target, executable, name):
 
 def main():
     parser = argparse.ArgumentParser(description="一键安装/更新 OCU（不清空台账）")
-    parser.add_argument("--update", action="store_true", help="先通过 HTTPS 拉取 main 最新代码；需要 Git 和仓库访问权限")
+    parser.add_argument("--update", action="store_true", help="将 main 解析为提交后按固定 SHA 快进更新；需要 Git 和仓库访问权限")
     args = parser.parse_args()
     if sys.version_info < (3, 9):
         parser.error("需要 Python 3.9 或更高版本")
     source = Path(__file__).resolve().parent
+    windows = os.name == "nt"
+    app = Path.home() / ".local/share/ocusage-app"
+    bindir = app / ("Scripts" if windows else "bin")
+    python = bindir / ("python.exe" if windows else "python")
+    commands = Path.home() / '.local/bin'
+    # Validate both commands before Git, venv or pip can change anything.
+    validate_launchers(commands, bindir, windows)
     if args.update:
         if not (source / ".git").exists():
             parser.error("ZIP 源码无法自动拉取；请下载新版 ZIP 后运行安装脚本。")
         # Refuse to silently overwrite local source modifications.
         if subprocess.check_output(["git", "status", "--porcelain"], cwd=source, text=True).strip():
             parser.error("源码目录存在未提交修改，请先处理；未执行更新。")
-        subprocess.run(["git", "-c", "http.version=HTTP/1.1", "pull", "--ff-only", "https://github.com/Deal23/opencode-usage.git", "main"], cwd=source, check=True)
-    windows = os.name == "nt"
-    app = Path.home() / ".local/share/ocusage-app"
-    bindir = app / ("Scripts" if windows else "bin")
-    python = bindir / ("python.exe" if windows else "python")
-    commands = Path.home() / '.local/bin'
-    # Validate both commands before venv/pip can replace the installed program.
-    validate_launchers(commands, bindir, windows)
+        commit = update_checkout(source, installed_version(python))
+        print(f"已锁定更新提交：{commit}")
     if not python.exists():
         venv.EnvBuilder(with_pip=True).create(app)
     subprocess.run([str(python), "-m", "pip", "install", "--upgrade", "--force-reinstall", str(source)], check=True)
@@ -74,7 +177,6 @@ def main():
             if str(commands).casefold() not in [p.casefold() for p in value.split(";")]:
                 winreg.SetValueEx(key, "Path", 0, kind, str(commands) + ";" + value)
         print("安装完成。重新登录或打开刷新了环境变量的终端后运行 ocu。")
-        subprocess.run([str(python), '-m', 'opencode_usage', '--version'], check=True)
         import ctypes
         from ctypes import wintypes
         send = ctypes.windll.user32.SendMessageTimeoutW
@@ -84,19 +186,29 @@ def main():
         print(f'PowerShell 立即启动：& "{bindir / "ocu.exe"}"')
     else:
         shell = Path(os.environ.get("SHELL", "/bin/bash")).name
-        if shell not in ("bash", "zsh"):
+        rc = shell_rc_path()
+        if rc is None:
             print(f"安装完成。请自行将 {commands} 加入 PATH。")
         else:
-            rc = Path.home() / (".zshrc" if shell == "zsh" else ".bashrc")
             line = 'export PATH="$HOME/.local/bin:$PATH"'
             text = rc.read_text(encoding='utf-8') if rc.exists() else ""
             if line not in text.splitlines():
                 with rc.open("a", encoding='utf-8') as f:
                     f.write("\n# OCU command entry\n" + line + "\n")
             print(f"安装完成。新终端运行 ocu；当前终端执行：source {rc}")
+    subprocess.run([str(python), '-m', 'opencode_usage', '--version'], check=True)
     print(f"立即启动：{commands / ('ocu.cmd' if windows else 'ocu')}")
     print(f'程序位置：{app}')
     print('现有台账、工作目录指针及设备身份保持不变。')
+
+
+def shell_rc_path():
+    shell = Path(os.environ.get("SHELL", "/bin/bash")).name
+    if shell == "zsh":
+        return Path(os.environ.get("ZDOTDIR") or Path.home()) / ".zshrc"
+    if shell == "bash":
+        return Path.home() / ".bashrc"
+    return None
 
 
 def validate_launchers(commands, bindir, windows):

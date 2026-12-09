@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opencode-usage"
-version = "0.2.2"
+version = "0.2.6"
 description = "Local-first OpenCode usage tracking and snapshot visualization"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -32,4 +32,4 @@ ocusage = "opencode_usage.core:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-opencode_usage = ["dashboard.html"]
+opencode_usage = ["dashboard.html", "dashboard.css", "dashboard.js"]

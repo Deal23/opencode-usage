@@ -9,9 +9,11 @@
 | `core.py` | 源库读取、累计台账、快照和命令行接口 |
 | `menu.py`、`interaction.py` | 菜单、配置和设备身份 |
 | `sync.py`、`automation.py` | 快照合并、同步状态和自动化流程 |
-| `dashboard.py`、`dashboard.html`、`markdown.py`、`textboard.py` | 共享数据聚合、网页/Markdown 报告与终端文档看板 |
+| `dashboard.py`、`dashboard.html`、`dashboard.css`、`dashboard.js`、`markdown.py`、`textboard.py` | 共享数据聚合、网页/Markdown 报告与终端文档看板；CSS/JS 源码资源在生成时内联，保持离线单文件 |
 | `report_server.py` | 本机交互式看板、会话操作与报告刷新入口 |
-| `safety.py`、`locking.py`、`files.py` | 备份、进程锁和原子写入 |
+| `web_actions.py` | 交互式看板的设置与维护动作，显式接收上下文和回调 |
+| `profiling.py` | 刷新与诊断的分段计时 |
+| `safety.py`、`locking.py`、`files.py` | 备份校验、恢复演练、进程锁和原子写入 |
 | `paths.py`、`wsl_sqlite.py` | Windows / WSL 路径与数据库兼容 |
 | `install.py`、`update.py` | 安装与程序更新 |
 
@@ -46,7 +48,7 @@ Windows 编码兼容性可使用 `py -3 -X utf8=0` 运行测试。CI 覆盖多�
 - 修改数据格式、同步或报表时补充回归测试；跨平台行为应区分自动测试结果与人工验收范围。
 - 每日图表日期缩放、滑动与会话弹窗共用全局筛选后的消息，日期按报表时区和日历日计算，缺价须标明；避免真实浏览器或网络依赖的自动测试之外，另做交互与无障碍手工验收。
 - 网页 token 缩写和费用精度须同时覆盖服务端首屏与浏览器筛选后的显示；每日趋势图的动态左边距须与缩放、平移及框选坐标一致。
-- 每次更新版本必须同步 `pyproject.toml`、`src/opencode_usage/__init__.py` 和 README 的版本号与更新说明；检查快速入门、安装、帮助及受影响的配置/数据文档是否需要更新，确保菜单路径和兼容性说明与实际行为一致。版本一致性由自动测试检查，文档内容仍须人工核对。
+- 每次更新版本必须同步 `pyproject.toml`、`src/opencode_usage/__init__.py`、README 的版本号与更新说明，以及 `CHANGELOG.md`；检查快速入门、安装、帮助及受影响的配置/数据文档是否需要更新，确保菜单路径和兼容性说明与实际行为一致。版本一致性由自动测试检查，文档内容仍须人工核对。
 - 不在源码、文档、测试或示例中写入真实凭据、个人路径或设备信息。
 
-安装、报表配置及备份流程分别见[安装说明](INSTALLATION.md)、[自动化说明](AUTOMATION.md)和[数据说明](DATA_FLOW.md)。当前待办见[开发路线](ROADMAP.md)，临时交接见 [HANDOFF](HANDOFF.md)。
+安装、报表配置及备份流程分别见[安装说明](INSTALLATION.md)、[自动化说明](AUTOMATION.md)和[数据说明](DATA_FLOW.md)。大规模台账的演进原则见[台账增长与扩展](SCALABILITY.md)。当前待办见[开发路线](ROADMAP.md)，临时交接见 [HANDOFF](HANDOFF.md)。

@@ -49,6 +49,15 @@ class ReferenceCostsTests(unittest.TestCase):
         row['input'] = 200000
         self.assertAlmostEqual(reference_costs.reverix_price(row, {'models': {'model': price}}), 0.4)
 
+    def test_null_unused_rates_are_allowed(self):
+        price = {'input': 1, 'output': None, 'cache_read': None, 'cache_write': None}
+        self.assertEqual(reference_costs.reverix_price(self.row('input-only'), {'models': {'model': price}}), 1)
+        row = self.row('uses-output')
+        row['output'] = 1
+        self.assertIsNone(reference_costs.reverix_price(row, {'models': {'model': price}}))
+        malformed = dict(price, output='bad')
+        self.assertIsNone(reference_costs.reverix_price(self.row('input-only'), {'models': {'model': malformed}}))
+
     def test_partial_price_is_not_frozen(self):
         row = self.row('partial')
         row['cache_write'] = 1

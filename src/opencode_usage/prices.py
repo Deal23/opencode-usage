@@ -5,9 +5,26 @@ import json
 from pathlib import Path
 
 from . import core
-from .dashboard import estimate
-from .reporting import report_settings
+from .reporting import (migration_marker_path, opencode_providers,
+                        reference_estimate, report_settings)
 from .workspace import price_path, active_price_path
+
+
+def _validate_rules(rules):
+    from .reporting import DEFAULTS, validate
+    if not isinstance(rules, list):
+        raise ValueError('价格同步文件必须是规则数组')
+    validate(dict(DEFAULTS, prices=rules))
+    keys = [tuple(rule[k] for k in ('provider', 'model', 'effective_from')) for rule in rules]
+    if len(set(keys)) != len(keys):
+        raise ValueError('价格文件包含重复规则，请先手动核对')
+    return rules
+
+
+def _local_bytes(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError('本地价格文件必须是普通文件')
+    return path.read_bytes() if path.exists() else None
 
 
 def sync_file(home, filename, mode='append'):
@@ -24,26 +41,28 @@ def sync_file(home, filename, mode='append'):
         raise ValueError('价格同步文件不能是符号链接')
     if shared.resolve() == local.resolve():
         raise ValueError('价格同步文件不能与本地价格文件相同')
-    remote_text = shared.read_text(encoding='utf-8')
-    local_text = local.read_text(encoding='utf-8') if local.exists() else None
-    remote_rules = json.loads(remote_text)
-    local_rules = json.loads(local_text) if local_text is not None else []
-    if not isinstance(remote_rules, list) or not isinstance(local_rules, list):
-        raise ValueError('价格同步文件必须是规则数组')
-    validate(dict(DEFAULTS, prices=local_rules + remote_rules))
-    for rules in (local_rules, remote_rules):
-        keys = [tuple(rule[k] for k in ('provider', 'model', 'effective_from')) for rule in rules]
-        if len(set(keys)) != len(keys):
-            raise ValueError('价格文件包含重复规则，请先手动核对')
     if mode == 'replace':
-        if local_rules != remote_rules:
-            if local.exists():
+        # Replace is also the recovery path for a malformed local file. Validate
+        # only the remote rules, retain the exact old bytes, then recheck both
+        # files before publishing the replacement atomically.
+        remote_bytes = shared.read_bytes()
+        remote_rules = _validate_rules(json.loads(remote_bytes.decode('utf-8')))
+        local_bytes = _local_bytes(local)
+        if local_bytes != remote_bytes:
+            if local_bytes is not None:
                 from uuid import uuid4
-                core.atomic_json(Path(home)/'backups'/f'model-prices-before-sync-{uuid4().hex}.json', local_rules)
-            if shared.read_text(encoding='utf-8') != remote_text or (local.read_text(encoding='utf-8') if local.exists() else None) != local_text:
+                core.atomic_bytes(Path(home)/'backups'/f'model-prices-before-sync-{uuid4().hex}.json', local_bytes)
+            if shared.read_bytes() != remote_bytes or _local_bytes(local) != local_bytes:
                 raise ValueError('价格文件在同步期间发生变化，请重试')
-            core.atomic_json(local, remote_rules)
+            core.atomic_bytes(local, remote_bytes)
+        elif shared.read_bytes() != remote_bytes or _local_bytes(local) != local_bytes:
+            raise ValueError('价格文件在同步期间发生变化，请重试')
         return len(remote_rules)
+    remote_text = shared.read_text(encoding='utf-8')
+    remote_rules = _validate_rules(json.loads(remote_text))
+    local_text = local.read_text(encoding='utf-8') if local.exists() else None
+    local_rules = _validate_rules(json.loads(local_text) if local_text is not None else [])
+    validate(dict(DEFAULTS, prices=local_rules + remote_rules))
     merged = []
     seen = {}
     for rule in local_rules + remote_rules:
@@ -131,7 +150,7 @@ def preview_rule(home, rule):
         date = datetime.fromtimestamp(row['created_ms']/1000, settings['tz']).date().isoformat()
         applicable = [p for p in candidate['prices'] if p['provider'] == row['provider'] and p['model'] == row['model'] and p['effective_from'] <= date]
         selected = max(applicable, key=lambda p: p['effective_from']) if applicable else None
-        if selected is rule and any(row[k] for k in core.COUNTS) and not estimate(row, {}, candidate)[1]:
+        if selected is rule and any(row[k] for k in core.COUNTS) and not reference_estimate(row, {}, candidate)[1]:
             count += 1
     return count
 
@@ -150,11 +169,11 @@ def overview(home, device, width=76):
         return header + ['暂无台账，请先刷新或导入快照。']
     settings = report_settings(home)
     snapshot_path = price_path(home, 'reverix-prices.json')
-    migrated = (home/'.state'/'reverix-price-migration.json').exists()
+    migrated = migration_marker_path(home, 'reverix-price-migration.json').exists()
     snapshot = json.loads(snapshot_path.read_text(encoding='utf-8')) if snapshot_path.exists() and not migrated else {'models': {}}
     try:
-        providers = json.loads((Path.home()/'.config/opencode/opencode.json').read_text(encoding='utf-8')).get('providers', {})
-    except (OSError, ValueError, AttributeError):
+        providers = opencode_providers()
+    except (OSError, ValueError):
         providers = {}
     with closing(core.readonly(ledger)) as db:
         sql = 'SELECT ' + ','.join('u.' + field for field in core.FIELDS) + ' FROM usage u ORDER BY u.created_ms DESC'
@@ -227,7 +246,7 @@ def overview(home, device, width=76):
         else:
             source(provider, '消息原始费用')
             lines += ['  单价未配置 · 使用原始费用']
-        missing = missing_by_model.get((provider, model), 0) if missing_by_model is not None else sum(estimate(r, providers, settings)[1] for r in records)
+        missing = missing_by_model.get((provider, model), 0) if missing_by_model is not None else sum(reference_estimate(r, providers, settings)[1] for r in records)
         if missing:
             lines += [f'  缺价 {missing:,} 条']
     result = header + [f"单位：人民币元 / 百万 Token  ·  美元汇率 {settings['usd_to_cny']:g}",

@@ -1,12 +1,110 @@
 """Validated, portable report settings; no credentials belong here."""
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import json
-import math
 from pathlib import Path
+from .core import finite_number
 from .workspace import price_path, active_price_path
 
 DEFAULTS = dict(timezone_offset=8, usd_to_cny=6.666,
                 free_providers=['relay-ai', 'intern', 'paratera'], prices=[])
+PRICE_MIGRATION_MARKERS = ('opencode-price-migration.json',
+                           'deepseek-price-migration.json',
+                           'reverix-price-migration.json')
+
+
+def migration_marker_path(home, name):
+    """Resolve current or legacy marker locations without hiding conflicts."""
+    if name not in PRICE_MIGRATION_MARKERS:
+        raise ValueError('未知价格迁移标记')
+    home = Path(home)
+    folder = home/'.state'
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        raise ValueError('内部状态目录 .state 不可用')
+    legacy, current = home/name, folder/name
+    if legacy.is_symlink() or current.is_symlink():
+        raise ValueError('价格迁移标记不能是符号链接')
+    if legacy.exists() and current.exists():
+        raise ValueError(f'价格迁移标记位置冲突：{name}')
+    if current.exists():
+        return current
+    if legacy.exists():
+        return legacy
+    return current
+
+
+def opencode_providers():
+    """Load and validate the provider mapping used for current OpenCode prices."""
+    path = Path.home()/'.config/opencode/opencode.json'
+    if not path.exists():
+        return {}
+    config = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(config, dict):
+        raise ValueError('OpenCode 配置必须是 JSON 对象')
+    providers = config.get('providers', {})
+    if not isinstance(providers, dict):
+        raise ValueError('OpenCode providers 必须是对象')
+    for provider, info in providers.items():
+        if not isinstance(provider, str) or not isinstance(info, dict):
+            raise ValueError('OpenCode 供应商配置无效')
+        models = info.get('models', {})
+        if not isinstance(models, dict):
+            raise ValueError(f'OpenCode 模型配置无效：{provider}')
+        for model, model_config in models.items():
+            if not isinstance(model, str) or not isinstance(model_config, dict):
+                raise ValueError(f'OpenCode 模型配置无效：{provider}/{model}')
+    return providers
+
+
+def stage_report_settings(home, target):
+    """Materialize the effective interactive pricing inputs in an isolated folder."""
+    from . import core
+    home, target = Path(home), Path(target)
+    base = settings(home)
+    active = active_price_path(home)
+    active_bytes = active.read_bytes() if active.exists() else None
+    core.atomic_json(target/'report-settings.json',
+                     {key: base[key] for key in DEFAULTS})
+    if active_bytes is not None:
+        core.atomic_bytes(target/'prices/model-prices.json', active_bytes)
+    for name in PRICE_MIGRATION_MARKERS:
+        source = migration_marker_path(home, name)
+        if source.exists():
+            core.atomic_bytes(target/'.state'/name, source.read_bytes())
+    return report_settings(target)
+
+
+def price_rule_index(settings):
+    """Group rules once so per-message estimation does not scan the full file."""
+    index = {}
+    for rule in (settings or {}).get('prices', []):
+        index.setdefault((rule['provider'], rule['model']), []).append(rule)
+    for rules in index.values():
+        rules.sort(key=lambda rule: rule['effective_from'])
+    return index
+
+
+def reference_estimate(row, providers, settings=None, price_index=None):
+    """Estimate without silently dropping separately reported DeepSeek reasoning tokens.
+
+    The historical DeepSeek tariffs define input, cache-read and output rates only.
+    There is no local evidence that reasoning is billed at the output rate, so those
+    records stay missing instead of being undercounted.
+    """
+    from .dashboard import configured_estimate, estimate, select_price_rule
+    amount, missing = estimate(row, providers, settings, price_index=price_index)
+    if missing or row['provider'] != 'deepseek' or not row['reasoning']:
+        return amount, missing
+    if settings and row['provider'] in settings['free_providers']:
+        return amount, missing
+    if configured_estimate(row, providers, settings) is not None:
+        return amount, missing
+    if row['cache_write']:
+        return amount, missing
+    selected = select_price_rule(row, settings, price_index)
+    legacy = selected is not None and selected.get('pricing_type') == 'deepseek_legacy'
+    builtin = (selected is None and row['model'] in ('deepseek-flash', 'deepseek-v4-pro')
+               and not (settings and settings.get('deepseek_prices_migrated')))
+    return (0.0, True) if legacy or builtin else (amount, missing)
 
 
 def settings(home):
@@ -28,8 +126,8 @@ def report_settings(home):
         raise ValueError('价格文件必须是数组')
     # On identical dates explicit report settings take precedence.
     data['prices'] = data['prices'] + extra
-    data['opencode_prices_migrated'] = (Path(home)/'.state'/'opencode-price-migration.json').exists()
-    data['deepseek_prices_migrated'] = (Path(home)/'.state'/'deepseek-price-migration.json').exists()
+    data['opencode_prices_migrated'] = migration_marker_path(home, 'opencode-price-migration.json').exists()
+    data['deepseek_prices_migrated'] = migration_marker_path(home, 'deepseek-price-migration.json').exists()
     return validate(data)
 
 
@@ -50,7 +148,7 @@ def migrate_price_rules(home):
     validate(dict(DEFAULTS, prices=old + existing))
     old_keys = {(p['provider'], p['model'], p['effective_from']) for p in old}
     merged = list(old) + [rule for rule in existing if (rule['provider'], rule['model'], rule['effective_from']) not in old_keys]
-    builtin_marker = home/'.state'/'deepseek-price-migration.json'
+    builtin_marker = migration_marker_path(home, 'deepseek-price-migration.json')
     builtin = []
     if not builtin_marker.exists():
         from .price_migration import deepseek_rules
@@ -58,7 +156,7 @@ def migrate_price_rules(home):
         builtin = [p for p in deepseek_rules() if (p['provider'], p['model'], p['effective_from']) not in keys]
         merged.extend(builtin)
     reverix = price_path(home, 'reverix-prices.json')
-    marker = home/'.state'/'reverix-price-migration.json'
+    marker = migration_marker_path(home, 'reverix-price-migration.json')
     converted = []
     reverix_original = None
     legacy_converted = []
@@ -80,18 +178,14 @@ def migrate_price_rules(home):
         converted += [p for p in legacy_converted if (p['provider'], p['model'], p['effective_from']) not in existing_keys]
         merged.extend(p for p in converted if (p['provider'], p['model'], p['effective_from']) not in existing_keys)
     opencode_file = Path.home()/'.config/opencode/opencode.json'
-    opencode_marker = home/'.state'/'opencode-price-migration.json'
+    opencode_marker = migration_marker_path(home, 'opencode-price-migration.json')
     imported = []
     opencode_ready = False
     if opencode_file.is_file() and not opencode_marker.exists():
-        from datetime import datetime
         from .price_migration import convert_opencode
         try:
-            config = json.loads(opencode_file.read_text(encoding='utf-8'))
-            if not isinstance(config, dict) or not isinstance(config.get('providers', {}), dict):
-                raise ValueError('供应商配置无效')
             # The old fallback only used OpenCode prices for Reverix providers.
-            providers = {k: v for k, v in config.get('providers', {}).items() if k.startswith('reverix')}
+            providers = {k: v for k, v in opencode_providers().items() if k.startswith('reverix')}
             candidates = convert_opencode(providers, datetime.now(settings(home)['tz']).date().isoformat())
             existing_models = {(p.get('provider'), p.get('model')) for p in merged}
             imported = [p for p in candidates if (p['provider'], p['model']) not in existing_models]
@@ -148,7 +242,7 @@ def validate(data):
     """Validate a candidate before writing it, without changing caller data."""
     data = dict(data)
     for key, low, high in [('timezone_offset', -12, 14), ('usd_to_cny', 0.000001, 10000)]:
-        if type(data[key]) not in (int, float) or not math.isfinite(data[key]) or not low <= data[key] <= high:
+        if not finite_number(data[key]) or not low <= data[key] <= high:
             raise ValueError(f'报表设置 {key} 无效')
     if not isinstance(data['free_providers'], list) or any(not isinstance(v, str) for v in data['free_providers']):
         raise ValueError('free_providers 必须是字符串数组')
@@ -165,28 +259,42 @@ def validate(data):
             from .price_migration import validate_legacy_rule
             if price.get('currency', 'CNY') != 'CNY':
                 raise ValueError('旧版 Reverix 规则必须使用 CNY')
-            validate_legacy_rule(price)
+            try:
+                validate_legacy_rule(price)
+            except OverflowError as exc:
+                raise ValueError('旧版 Reverix 价格数值超出支持范围') from exc
         elif price.get('pricing_type') == 'deepseek_legacy':
             from datetime import date
             if price.get('currency') != 'CNY' or not isinstance(price.get('peak'), dict):
                 raise ValueError('DeepSeek 峰谷价格无效')
-            for key in ('window_start', 'window_end'):
-                date.fromisoformat(price[key])
-            if price['window_start'] > price['window_end'] or not isinstance(price.get('holidays'), list):
+            try:
+                start, end = price.get('window_start'), price.get('window_end')
+                holidays = price.get('holidays')
+                if (not isinstance(start, str) or not isinstance(end, str)
+                        or not isinstance(holidays, list)
+                        or any(not isinstance(day, str) for day in holidays)):
+                    raise ValueError('日期字段必须是字符串')
+                start_day, end_day = date.fromisoformat(start), date.fromisoformat(end)
+                for day in holidays:
+                    date.fromisoformat(day)
+            except (TypeError, ValueError) as exc:
+                raise ValueError('DeepSeek 峰谷日期无效') from exc
+            if start_day > end_day:
                 raise ValueError('DeepSeek 峰谷日期无效')
-            for day in price['holidays']:
-                date.fromisoformat(day)
             for key in ('input', 'cache_read', 'output'):
                 for rates in (price, price['peak']):
                     rate = rates.get(key)
-                    if type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0:
+                    if not finite_number(rate) or rate < 0:
                         raise ValueError('DeepSeek 峰谷单价无效')
         elif price.get('pricing_type') == 'opencode_context':
             from .price_migration import validate_legacy_rule
             import re
             if price.get('currency') != 'USD':
                 raise ValueError('OpenCode 价格规则必须使用 USD')
-            validate_legacy_rule(price)
+            try:
+                validate_legacy_rule(price)
+            except OverflowError as exc:
+                raise ValueError('OpenCode 价格数值超出支持范围') from exc
             if any(not re.fullmatch(r'上下文\s*>\s*\d+', t['condition']) for t in price.get('tiers', [])):
                 raise ValueError('OpenCode 价格分档条件无效')
         elif 'pricing_type' in price or 'tiers' in price:
@@ -195,7 +303,7 @@ def validate(data):
             rate = price.get(key)
             if rate is None:
                 continue
-            if type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0:
+            if not finite_number(rate) or rate < 0:
                 raise ValueError(f'价格规则 {key} 无效')
     data['tz'] = timezone(timedelta(hours=data['timezone_offset']))
     data['label'] = f"UTC{data['timezone_offset']:+g}"

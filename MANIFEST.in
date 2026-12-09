@@ -1,3 +1,7 @@
 include ocusage.py
 include install.py
+include CHANGELOG.md
 recursive-include docs *.md
+recursive-include docs/images *
+recursive-include tests *.cjs
+recursive-include scripts *.py

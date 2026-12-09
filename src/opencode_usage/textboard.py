@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import unicodedata
 
 from .files import atomic_output
-from .markdown import compact
+from .markdown import compact, cost_text
 
 
 def wrap(text, width):
@@ -49,7 +49,7 @@ def render(payload, now=None, width=10000):
     lines = [f"OCU  /  用量报告    {now:%Y-%m-%d %H:%M}  {payload.get('timezone', 'UTC+8')}",
              f"统计区间  {days[0]} — {days[-1]}" if days else '统计区间  暂无记录']
     lines += ['', '── 累计总览 ──',
-              f"总 Token  {total:,}    参考费用  ¥{sum(r['cost'] for r in rows):,.4f}",
+              f"总 Token  {total:,}    参考费用  {cost_text(sum(r['cost'] for r in rows), missing)}",
               f"消息  {len(rows):,}    会话  {len({r['sid'] for r in rows}):,}    活跃  {len(days):,} 天",
               f"输入  {compact(sum(r['in'] for r in rows))}    输出  {compact(sum(r['out'] for r in rows))}    推理  {compact(sum(r['reason'] for r in rows))}",
               f"缓存读  {compact(sum(r['cr'] for r in rows))}    缓存写  {compact(sum(r['cw'] for r in rows))}"]
@@ -60,7 +60,7 @@ def render(payload, now=None, width=10000):
     for label, span in (('今日', 1), ('近 7 天', 7), ('近 30 天', 30)):
         start = (today - timedelta(days=span-1)).isoformat()
         subset = [r for r in rows if start <= r['d'] <= today.isoformat()]
-        periods.append((label, compact(sum(r['tot'] for r in subset)), f'{len(subset):,}', f"¥{sum(r['cost'] for r in subset):,.4f}"))
+        periods.append((label, compact(sum(r['tot'] for r in subset)), f'{len(subset):,}', cost_text(sum(r['cost'] for r in subset), sum(bool(r.get('cost_missing')) for r in subset))))
     lines += ['', '── 近期用量 ──', *columns(periods, (1, 2, 3))]
 
     daily = {d['date']: d for d in payload['activity_daily']}
@@ -80,7 +80,7 @@ def render(payload, now=None, width=10000):
     model_rows = [('#', 'Token', '占比', '参考费用', '模型')]
     for i, model in enumerate(sorted(payload['models'], key=lambda m: -m['total'])[:5], 1):
         model_rows.append((f'{i}.', compact(model['total']), f"{model['total']/max(1, total):.1%}",
-                           f"¥{model['cost']:,.4f}", f"{model['prov']}/{model['model']}"))
+                           cost_text(model['cost'], model.get('missing', 0)), f"{model['prov']}/{model['model']}"))
     if payload['models']:
         lines += columns(model_rows, (1, 2, 3))
     if not payload['models']:
@@ -89,7 +89,7 @@ def render(payload, now=None, width=10000):
     lines += ['', '── 最近会话 · Top 5 ──']
     recent = sorted(payload['sessions'], key=lambda s: s['last'], reverse=True)[:5]
     for i, session in enumerate(recent, 1):
-        lines += [f"{i}. {session['last']}  {compact(session['total']):>8}  ¥{session['cost']:,.4f}  {session['title']}"]
+        lines += [f"{i}. {session['last']}  {compact(session['total']):>8}  {cost_text(session['cost'], session.get('missing', 0))}  {session['title']}"]
     if not recent:
         lines += ['暂无有用量的会话。']
 

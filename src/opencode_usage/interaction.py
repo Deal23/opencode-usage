@@ -22,19 +22,34 @@ def configuration(home):
     return data
 
 
+def _identity_value(path):
+    """Read a non-empty identity without letting corrupt state escape as KeyError/TypeError."""
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'设备身份文件无效：{path}') from exc
+    value = data.get('id') if isinstance(data, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'设备身份文件无效：{path}')
+    return value
+
+
 def identity(config, home, confirm):
     path = Path.home() / '.config/ocusage/identity.json'
+    configured = config.get('device')
+    if configured is not None and (not isinstance(configured, str) or not configured.strip()):
+        raise ValueError('工作目录设备身份无效，已阻止写入')
     if path.exists():
-        local = json.loads(path.read_text(encoding='utf-8'))['id']
+        local = _identity_value(path)
     else:
-        if config.get('device') and not confirm('首次绑定：确认此工作目录属于当前机器？[y/N]：'):
+        if configured and not confirm('首次绑定：确认此工作目录属于当前机器？[y/N]：'):
             raise ValueError('未绑定。请使用独立工作目录，不要接管其他设备台账。')
-        local = config.get('device') or str(uuid.uuid4())
+        local = configured or str(uuid.uuid4())
         core.atomic_json(path, {'id': local})
     owner = home / 'workspace-owner.json'
-    if owner.exists() and json.loads(owner.read_text(encoding='utf-8'))['id'] != local:
+    if owner.exists() and _identity_value(owner) != local:
         raise ValueError('此工作目录属于其他设备，已阻止写入。请在 ~/.config/ocusage/workspace.json 指向本机独立目录；其他设备数据通过快照导入。')
-    if config.get('device') and config['device'] != local:
+    if configured and configured != local:
         raise ValueError('工作目录设备身份与本机不符，已阻止写入。请使用本机独立工作目录。')
     core.atomic_json(owner, {'id': local})
     return local
@@ -63,6 +78,44 @@ def discover(config):
     return None
 
 
+def validate_device_name(name):
+    """Validate and normalize a user-visible device name in one place."""
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80 or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise ValueError('设备名应不超过 80 字，且不含控制字符')
+    return name.strip()
+
+
+def validate_source(path, schema=True):
+    """Validate an explicitly selected source; terminal setup may defer schema checks."""
+    db = local_path(path)
+    if not db.is_file():
+        raise ValueError('文件不存在，配置未修改')
+    if schema:
+        with core.source_connection(db) as source:
+            core.source_rows(source)
+    return db.resolve()
+
+
+def configured_providers():
+    """Read optional OpenCode provider configuration without trusting its shape."""
+    try:
+        data = json.loads((Path.home()/'.config/opencode/opencode.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    providers = data.get('providers', {}) if isinstance(data, dict) else {}
+    return providers if isinstance(providers, dict) else {}
+
+
+def update_device_name(ledger, config, device, name):
+    """Update provenance and in-memory config together; callers persist the config."""
+    name = validate_device_name(name)
+    with closing(core.connect(ledger)) as c, c:
+        c.execute('UPDATE message_sources SET device_name=? WHERE device_id=?', (name, device))
+    config['device_name'] = name
+    config.setdefault('device_aliases', {})[device] = name
+    return name
+
+
 def state(ledger):
     if not ledger.exists():
         return {}
@@ -72,3 +125,100 @@ def state(ledger):
 
 def changes(before, after):
     return len(after.keys()-before.keys()), sum(before[k] != after[k] for k in before.keys() & after.keys())
+
+
+class LedgerDiff:
+    """Reusable SQL snapshot/diff for refresh stages without full Python row loads.
+
+    Normal ledgers keep one read-only connection and a temporary SQLite snapshot.
+    WSL snapshot connections cannot observe later writes, so they deliberately use
+    the compatible state() fallback rather than returning stale counts.
+    """
+
+    def __init__(self, ledger):
+        self.ledger = Path(ledger)
+        self._db = None
+        self._before = None
+        self._ready = False
+        self._use_state = False
+        if self.ledger.is_file():
+            try:
+                self._open()
+                self._snapshot()
+            except Exception:
+                self.close()
+                raise
+
+    def _open(self):
+        from .wsl_sqlite import SnapshotConnection
+        self._db = core.readonly(self.ledger)
+        if isinstance(self._db, SnapshotConnection):
+            self._db.close()
+            self._db = None
+            self._use_state = True
+
+    def _snapshot(self):
+        if self._use_state:
+            self._before = state(self.ledger)
+            self._ready = True
+            return
+        if self._db is None:
+            if not self.ledger.is_file():
+                self._ready = False
+                return
+            self._open()
+            if self._use_state:
+                self._before = state(self.ledger)
+                self._ready = True
+                return
+        self._db.execute('DROP TABLE IF EXISTS temp.ocu_usage_before')
+        self._db.execute('CREATE TEMP TABLE ocu_usage_before AS SELECT ' + ','.join(core.FIELDS) + ' FROM main.usage')
+        self._db.commit()
+        self._ready = True
+
+    def checkpoint(self):
+        """Start a new diff after the previous stage's counts were consumed."""
+        if not self.ledger.is_file():
+            self.close()
+            self._ready = False
+            self._before = None
+            return
+        self._snapshot()
+
+    def changes(self):
+        if not self.ledger.is_file():
+            return 0, 0
+        if not self._ready:
+            return self.count(), 0
+        if self._use_state:
+            return changes(self._before, state(self.ledger))
+        fields = core.FIELDS[1:]
+        comparison = ' OR '.join(f'a.{field} <> b.{field}' for field in fields)
+        added = self._db.execute(
+            'SELECT COUNT(*) FROM main.usage AS a LEFT JOIN temp.ocu_usage_before AS b '
+            'ON b.message_id=a.message_id WHERE b.message_id IS NULL').fetchone()[0]
+        changed = self._db.execute(
+            'SELECT COUNT(*) FROM main.usage AS a JOIN temp.ocu_usage_before AS b '
+            'ON b.message_id=a.message_id WHERE ' + comparison).fetchone()[0]
+        return added, changed
+
+    def count(self):
+        if not self.ledger.is_file():
+            return 0
+        if self._use_state or self._db is None:
+            with closing(core.readonly(self.ledger)) as db:
+                return db.execute('SELECT COUNT(*) FROM usage').fetchone()[0]
+        return self._db.execute('SELECT COUNT(*) FROM main.usage').fetchone()[0]
+
+    def close(self):
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+        self._ready = False
+        self._before = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()

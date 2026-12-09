@@ -88,6 +88,15 @@ class TextboardTests(unittest.TestCase):
         self.assertIn('1 台设备超过 24 小时', text)
         self.assertIn('1 台设备最近一次采集失败', text)
 
+    def test_aggregate_missing_prices_are_not_shown_as_free(self):
+        row = dict(zip(core.FIELDS, ('missing', 's', 1000, 'unknown', 'model', 100, 20, 0, 0, 0, 0)))
+        core.store([row], self.ledger)
+        payload = dashboard.render(self.ledger, self.page)
+        text = textboard.render(payload)
+        self.assertIn('参考费用  缺价', text)
+        self.assertIn('缺价', text.split('模型 Top 5')[1].split('最近会话')[0])
+        self.assertIn('缺价', text.split('最近会话')[1].split('设备来源')[0])
+
     def test_narrow_width_and_untrusted_metadata(self):
         payload = self.payload()
         payload['sessions'][0]['title'] = '中e\u0301' * 40 + '\x1b[31m\n伪造标题'

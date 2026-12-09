@@ -52,7 +52,7 @@ Windows 后台更新结果会在下一次启动显示。设置 → 高级 → �
 
 ### 价格读取优先级
 
-已保存的每条参考费用保持不变，不因配置或价格更新而重算。尚未定价的消息按以下顺序处理：
+已保存的每条参考费用不因配置或价格更新而重算；但消息用量实际增加时，会按当前有效规则重新计算该消息。尚未定价的消息按以下顺序处理：
 
 1. 对报表时区中的**当天及以后**的消息，优先读取 `~/.config/opencode/opencode.json` 中对应供应商和模型的 `cost`。配置价格使用美元，支持基础价与上下文分档；必须覆盖该消息实际使用的全部 token 类别。
 2. 配置不存在、格式不受支持或价格不完整时，使用当前价格 JSON 中对应供应商、模型和消息日期最新生效的规则。旧版 `reverix-prices.json` 在迁移前作为兼容来源。
@@ -94,7 +94,7 @@ python -m pip install . pyinstaller==6.16.0
 python -m PyInstaller --onefile --name ocu --collect-all opencode_usage src/opencode_usage/standalone.py
 ```
 
-无参数启动菜单，带参数进入 CLI，例如 `ocu sync --no-open --json`。固定版本发布、代码签名和分发仍需维护者单独审核；当前更新下载源仍是 main，不能视为经过签名的稳定发布渠道。
+无参数启动菜单，带参数进入 CLI，例如 `ocu sync --no-open --json`。Python 程序内更新会把 `main` 一次性解析为提交 SHA，随后锁定版本、文件树和压缩包地址，逐文件核对 Git blob 并记录 ZIP SHA256；不通过时失败关闭。该通道仍不是代码签名的固定版本发布，正式 Release、标签、签名和分发需维护者单独授权。
 
 ## 验证边界
 

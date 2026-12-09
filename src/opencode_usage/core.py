@@ -3,6 +3,8 @@ import argparse
 from contextlib import closing, nullcontext
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -10,6 +12,10 @@ from datetime import datetime, timezone
 
 FIELDS = ("message_id", "session_id", "created_ms", "provider", "model", "input", "output", "reasoning", "cache_read", "cache_write", "cost")
 COUNTS = ("input", "output", "reasoning", "cache_read", "cache_write")
+SQLITE_MAX_INT = (1 << 63) - 1
+# Leave headroom for the largest supported report timezone (UTC+14) so
+# datetime.fromtimestamp() cannot overflow at the upper boundary.
+MAX_TIMESTAMP_MS = 253402250399999  # 9999-12-31 09:59:59.999 UTC
 DEFAULT_DB = Path.home() / ".local/share/opencode/opencode.db"
 from .workspace import current
 DEFAULT_LEDGER = current() / "ledger.db"
@@ -55,6 +61,16 @@ def readonly(path):
         raise
 
 
+def finite_number(value):
+    """Return whether value is a finite built-in number without leaking OverflowError."""
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError):
+        return False
+
+
 def validate(row):
     if not isinstance(row, dict) or set(row) != set(FIELDS):
         raise ValueError("记录字段不符合快照格式")
@@ -64,8 +80,11 @@ def validate(row):
     for field in ("created_ms", *COUNTS):
         if type(row[field]) is not int or row[field] < 0:
             raise ValueError(f"无效字段: {field}")
-    import math
-    if type(row["cost"]) not in (int, float) or not math.isfinite(row["cost"]) or row["cost"] < 0:
+    if row["created_ms"] > MAX_TIMESTAMP_MS:
+        raise ValueError("无效字段: created_ms")
+    if any(row[field] > SQLITE_MAX_INT for field in COUNTS):
+        raise ValueError("token 计数超出支持范围")
+    if not finite_number(row["cost"]) or row["cost"] < 0 or (type(row["cost"]) is int and row["cost"] > SQLITE_MAX_INT):
         raise ValueError("无效费用")
     return row
 
@@ -104,6 +123,7 @@ def source_connection(source):
 def store(rows, ledger, sources=None, connection=None):
     with (nullcontext(connection) if connection is not None else closing(connect(ledger))) as c, (nullcontext() if connection is not None else c):
         existing = {r[0]: r for r in c.execute("SELECT " + ",".join(FIELDS) + " FROM usage")}
+        has_reference_costs = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reference_costs'").fetchone() is not None
         for row in rows:
             validate(row)
             old = existing.get(row["message_id"])
@@ -113,7 +133,11 @@ def store(rows, ledger, sources=None, connection=None):
             if old:
                 # Cumulative high-water marks: never reduce a token category or cost.
                 values = values[:5] + tuple(max(values[i], old[i]) for i in range(5, 11))
-            c.execute("INSERT OR REPLACE INTO usage VALUES (" + ",".join("?" for _ in FIELDS) + ")", values)
+            if old is None or values != old:
+                if old is not None and has_reference_costs:
+                    # The frozen estimate described the previous usage values.
+                    c.execute("DELETE FROM reference_costs WHERE message_id=?", (row["message_id"],))
+                c.execute("INSERT OR REPLACE INTO usage VALUES (" + ",".join("?" for _ in FIELDS) + ")", values)
             existing[row["message_id"]] = values
         for mid, devices in (sources or {}).items():
             if mid not in existing:
@@ -141,6 +165,22 @@ def atomic_json(path, data):
     from .files import atomic_output
     with atomic_output(Path(path).expanduser()) as f:
         json.dump(data, f, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def atomic_bytes(path, data):
+    """Atomically replace a file with exact bytes, preserving the original on failure."""
+    path = Path(path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def content_hash(data):
@@ -206,7 +246,9 @@ def read_snapshot(path):
     sessions = data.get('sessions', [])
     if not isinstance(sessions, list) or any(not isinstance(s, dict) or not isinstance(s.get('session_id'), str) or not all(isinstance(s.get(k), (str, type(None))) for k in ('title', 'project')) for s in sessions):
         raise ValueError('会话信息格式无效')
-    if any(s.get('time_updated') is not None and (type(s['time_updated']) is not int or s['time_updated'] < 0) for s in sessions):
+    if any(s.get('time_updated') is not None and
+           (type(s['time_updated']) is not int or not 0 <= s['time_updated'] <= MAX_TIMESTAMP_MS)
+           for s in sessions):
         raise ValueError('会话更新时间无效')
     return data
 
@@ -229,12 +271,14 @@ def aggregate_snapshots(snapshots):
 
 
 def report(paths, dest, include_csv=False):
-    """Use the same report engine as the interactive workflow."""
+    """Use the same report engine and effective pricing inputs as the interactive workflow."""
     from . import dashboard
-    import shutil
+    from .reference_costs import refresh as refresh_costs
+    from .reporting import opencode_providers, stage_report_settings
     snapshots = [read_snapshot(path) for path in paths]
     rows, conflicts = aggregate_snapshots(snapshots)
     valid = {r['message_id'] for r in rows}
+    workspace = Path(DEFAULT_LEDGER).parent
     with tempfile.TemporaryDirectory(prefix='ocu-report-') as folder:
         ledger = Path(folder)/'ledger.db'
         from .sync import merge_snapshot
@@ -246,9 +290,12 @@ def report(paths, dest, include_csv=False):
                 sources={mid: ds for mid, ds in data.get('sources', {}).items() if mid in valid},
                 sessions=[s for s in data.get('sessions', []) if s['session_id'] in sids])
             merge_snapshot(filtered, ledger, data.get('device_name'))
-        settings = DEFAULT_LEDGER.parent/'report-settings.json'
-        if settings.is_file():
-            shutil.copy2(settings, Path(folder)/settings.name)
+        settings = stage_report_settings(workspace, Path(folder))
+        try:
+            providers = opencode_providers()
+        except (OSError, ValueError):
+            providers = {}
+        refresh_costs(ledger, workspace, settings, providers)
         dashboard.render(ledger, dest, include_csv=include_csv, warnings=[f'存在 {len(conflicts)} 条消息冲突，已从本报告排除；请核对源快照。'] if conflicts else [])
     return len(rows), conflicts
 
@@ -286,16 +333,85 @@ def main():
     r.add_argument("snapshots", nargs="+", type=Path)
     r.add_argument("--output", type=Path, default=Path("report.html"))
     r.add_argument('--csv', action='store_true', help='额外导出用量及参考费用 CSV')
+    b = sub.add_parser("backup", help="列出、校验备份或在临时目录执行恢复演练")
+    backup_commands = b.add_subparsers(dest="backup_command", required=True)
+    for name, help_text in (
+            ('list', '列出工作目录中的自动备份'),
+            ('verify', '校验备份SHA256、完整性、结构和记录数量'),
+            ('drill', '在临时工作目录中验证并恢复备份，不修改真实台账')):
+        command = backup_commands.add_parser(name, help=help_text)
+        command.add_argument('--workspace', type=Path, default=DEFAULT_LEDGER.parent,
+                             help='工作目录（默认当前OCU工作目录）')
+        command.add_argument('--json', action='store_true', help='输出 JSON，适合脚本')
+        if name in ('verify', 'drill'):
+            command.add_argument('selected', nargs='?', type=Path,
+                                 help='备份路径；默认校验全部或演练最新备份')
     a = p.parse_args()
     if a.command in {'sync', 'status', 'doctor', 'init', 'schedule'}:
         from .automation import run
-        return run(a)
+        run(a)
+        return None
     try:
         from .locking import workspace_lock
         with workspace_lock(a.ledger.parent) if hasattr(a, 'ledger') else nullcontext():
-            return _run_command(a)
+            _run_command(a)
+        return None
     except (ValueError, OSError, sqlite3.Error, json.JSONDecodeError) as exc:
         p.exit(1, f"错误: {exc}\n")
+
+
+def _run_backup_command(a):
+    from . import safety
+    workspace = a.workspace.expanduser()
+    if a.backup_command == 'list':
+        entries = safety.backups(workspace)
+        result = dict(ok=True, workspace=str(workspace), backups=[
+            dict(name=path.name, path=str(path), size=path.stat().st_size)
+            for path in entries])
+    elif a.backup_command == 'verify':
+        if a.selected is None:
+            reports = safety.verify_all(workspace)
+            if not reports:
+                reports = []
+                result = dict(ok=False, workspace=str(workspace), backups=reports,
+                              error='没有可校验的自动备份')
+            else:
+                result = dict(ok=all(item['ok'] for item in reports),
+                              workspace=str(workspace), backups=reports)
+        else:
+            reports = [safety.verify_backup(a.selected)]
+            result = dict(ok=reports[0]['ok'], workspace=str(workspace), backups=reports)
+    else:
+        try:
+            result = safety.drill(workspace, a.selected)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            result = dict(ok=False, error=str(exc))
+
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False))
+    elif a.backup_command == 'list':
+        print(f'自动备份 {len(result["backups"])} 份 · {workspace}')
+        for index, item in enumerate(result['backups'], 1):
+            print(f'[{index}] {item["name"]} · {item["size"]:,} 字节')
+    elif a.backup_command == 'verify':
+        for item in result['backups']:
+            if item['ok']:
+                counts = ', '.join(f'{table}={count}' for table, count in item['counts'].items())
+                kind = 'SHA256' if item['format'] == 'sha256' else '旧版（无校验和）'
+                print(f'校验通过 {item["path"]} · {kind} · {counts}')
+            else:
+                print(f'校验失败 {item["path"]} · {item["error"]}')
+        if result.get('error'):
+            print(result['error'])
+    else:
+        if result['ok']:
+            counts = ', '.join(f'{table}={count}' for table, count in result['counts'].items())
+            print(f'恢复演练成功 {result["backup"]} · {counts}')
+        else:
+            print(f'恢复演练失败 {result["error"]}')
+    if not result['ok']:
+        raise SystemExit(1)
+    return result
 
 
 def _run_command(a):
@@ -312,6 +428,8 @@ def _run_command(a):
         print(f'快照 {a.output}')
     elif a.command == "import-legacy":
         print(f"导入 {import_legacy(a.source, a.ledger)} 条；台账 {a.ledger}")
+    elif a.command == "backup":
+        return _run_backup_command(a)
     else:
         count, conflicts = report(a.snapshots, a.output, include_csv=a.csv)
         print(f"报表 {a.output}：{count} 条；冲突 {len(conflicts)} 条")

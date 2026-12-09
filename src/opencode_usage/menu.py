@@ -4,16 +4,15 @@ import json
 import sqlite3
 import socket
 import sys
-from contextlib import closing
 
 from . import core
 from . import __version__, update
 from .shell import ensure_linux_path
 from .terminal import menu, notice, prompt, paint
-from .interaction import configuration, identity, discover, state
-from .sync import import_snapshot, archive_snapshot
+from .interaction import configuration, configured_providers, discover, identity, state, update_device_name, validate_source
+from .sync import import_snapshot
 from .actions import show_report
-from . import actions, safety
+from . import actions, safety, web_actions
 from .paths import local_path
 from .workspace import state_path, organize_state, inbox
 
@@ -247,12 +246,7 @@ def settings_action(home, config, device, setting):
                 notice(f"当前设备：{config['device_name']}")
                 name = prompt('新名称（回车保留）：').strip()
                 if name:
-                    if len(name) > 80 or any(ord(c) < 32 or ord(c) == 127 for c in name):
-                        raise ValueError('设备名应不超过 80 字，且不含控制字符')
-                    with closing(core.connect(core.DEFAULT_LEDGER)) as c, c:
-                        c.execute('UPDATE message_sources SET device_name=? WHERE device_id=?', (name, device))
-                    config['device_name'] = name
-                    config.setdefault('device_aliases', {})[device] = name
+                    update_device_name(core.DEFAULT_LEDGER, config, device, name)
                     notice('设备名已修改；刷新后更新报告。', 'ok')
             elif setting == '2':
                 from .workspace import migrate
@@ -273,9 +267,7 @@ def settings_action(home, config, device, setting):
                         return True
             elif setting == '5':
                 db = ask_path('本机 OpenCode 数据库', config.get('db', core.DEFAULT_DB))
-                if not db.is_file():
-                    raise ValueError('文件不存在，配置未修改')
-                config['db'] = str(db.resolve())
+                config['db'] = str(validate_source(db, schema=False))
             elif setting == '7':
                 files = safety.backups(home)
                 notice(f"自动备份 {len(files)} 份 · {sum(p.stat().st_size for p in files)/1048576:.1f} MiB · 保留最近 {config.get('backup_keep', 5)} 份")
@@ -530,29 +522,12 @@ def session_menu():
         if prompt(f'共 {len(affected)} 个会话，输入 DELETE 确认：').strip() != 'DELETE':
             notice('已取消。')
             continue
-        current = sessions.list_sessions()
-        if sessions.descendants(current, selected) != affected or not selected <= {s['id'] for s in current}:
-            notice('会话列表已变化，请重新选择。', 'warn')
-            continue
-        if affected & sessions.active_ids():
-            notice('会话已开始运行，未执行删除。', 'warn')
-            continue
-        parents = {s['id']: s.get('parentID') for s in current}
-        roots = []
-        for sid in selected:
-            ancestor, seen = parents.get(sid), set()
-            while ancestor and ancestor not in seen and ancestor not in selected:
-                seen.add(ancestor)
-                ancestor = parents.get(ancestor)
-            if ancestor not in selected:
-                roots.append(sid)
-        for sid in sorted(roots):
-            try:
-                sessions.api('delete', sessions.path(sid))
-                notice(f'已删除 {sid} 及其子会话。', 'ok')
-            except ValueError as exc:
-                notice(f'{sid} 删除未确认：{exc}；请重新查看列表。', 'warn')
-                break
+        from .report_server import delete_sessions
+        try:
+            delete_sessions(items, selected, affected, recheck_each=False,
+                            on_delete=lambda sid: notice(f'已删除 {sid} 及其子会话。', 'ok'))
+        except ValueError as exc:
+            notice(f'删除未确认：{exc}；请重新查看列表。', 'warn')
         notice('刷新报告后更新看板；已采集的历史用量保留。')
 
 
@@ -606,10 +581,7 @@ def price_entry(home, device):
     if prompt('确认保存并补算？[y/N]：').strip().lower() != 'y':
         return
     prices.save_rule(home, rule)
-    try:
-        providers = json.loads((Path.home()/'.config/opencode/opencode.json').read_text(encoding='utf-8')).get('providers', {})
-    except (OSError, ValueError, AttributeError):
-        providers = {}
+    providers = configured_providers()
     before = sum(g['messages'] for g in prices.missing_models(home))
     refresh_costs(Path(home)/'ledger.db', home, report_settings(home), providers)
     after = sum(g['messages'] for g in prices.missing_models(home))
@@ -743,263 +715,19 @@ def _main():
                 return sessions.list_sessions() if action == 'list' else report_server.perform(action, data)
             finally:
                 operation_lock.release()
+        browser_settings = web_actions.BrowserSettingsContext(
+            home=home,
+            config=config,
+            device=device,
+            operation_lock=operation_lock,
+            restart_required=restart_required,
+            manual_export=manual_export,
+            configured_providers=configured_providers,
+            validate_source=validate_source,
+            update_device_name=update_device_name,
+        )
         def settings_from_browser(action, data):
-            from .reporting import settings as report_settings, validate
-            if not operation_lock.acquire(blocking=False):
-                raise ValueError('OCU 正在执行其他操作，请稍后再试。')
-            try:
-                if restart_required.is_set():
-                    raise ValueError('请退出并重新运行 OCU。')
-                if action == 'install-update':
-                    if data.get('confirm') is not True:
-                        raise ValueError('更新需要确认。')
-                    mode = data.get('mode')
-                    if mode not in ('overwrite', 'archive'):
-                        raise ValueError('请选择覆盖或归档旧文件。')
-                    safety.backup(home, 'upgrade')
-                    cleanup_result = []
-                    if not update.install(home, mode, cleanup_result):
-                        raise ValueError('更新未完成，请检查终端输出。')
-                    restart_required.set()
-                    detail = cleanup_result[0] if cleanup_result else None
-                    message = f'旧文件已移至 {detail}，请自行清理。' if isinstance(detail, Path) else str(detail or '更新已完成或准备就绪。')
-                    return {'message': message + '请在终端退出 OCU 后重新运行。'}
-                if action == 'migrate-workspace':
-                    from .workspace import migrate
-                    destination = data.get('path')
-                    if data.get('confirm') is not True or not isinstance(destination, str) or not destination.strip():
-                        raise ValueError('请输入新工作目录并确认迁移。')
-                    safety.backup(home, 'migration')
-                    target = migrate(home, local_path(destination.strip()))
-                    restart_required.set()
-                    return {'message': f'已切换至 {target}，旧目录保留。请在终端退出 OCU 后重新运行。'}
-                if action == 'open-workspace':
-                    if not actions.open_directory(home):
-                        raise ValueError('无法打开工作目录。')
-                    return {'message': '已打开工作目录。'}
-                if action == 'export-csv':
-                    actions.export_csv(home)
-                    return {'message': f'CSV 已导出至 {home / "reports"}。'}
-                if action == 'export-snapshot':
-                    path, metadata = data.get('path'), data.get('include_metadata')
-                    if not isinstance(path, str) or type(metadata) is not bool:
-                        raise ValueError('导出路径或选项无效。')
-                    dest = manual_export(home, device, config, path.strip(), metadata)
-                    return {'message': f'快照已导出：{dest}。' + actions.export_summary(dest, metadata)}
-                if action == 'export-dir-save':
-                    value = data.get('path')
-                    if not isinstance(value, str):
-                        raise ValueError('导出目录无效。')
-                    if value.strip():
-                        folder = local_path(value.strip())
-                        if not folder.is_dir():
-                            raise ValueError('目录不存在或不可用，设置未修改。')
-                        config['export_dir'] = str(folder.resolve())
-                    else:
-                        config.pop('export_dir', None)
-                    core.atomic_json(home/'menu-config.json', config)
-                    return {'message': '默认快照导出目录已保存。'}
-                if action in ('prices-get', 'prices-preview', 'prices-save'):
-                    from . import prices
-                    from .workspace import active_price_path
-                    from .reporting import report_settings as pricing_settings, validate as validate_prices
-                    if action == 'prices-get':
-                        groups = prices.missing_models(home)
-                        for group in groups:
-                            group['fields'] = sorted(group['fields'])
-                        path = active_price_path(home)
-                        rules = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
-                        return {'path': str(path.resolve()), 'missing': groups, 'rules': rules}
-                    rule = data.get('rule')
-                    if not isinstance(rule, dict) or any(not isinstance(rule.get(k), str) or not rule[k].strip() for k in ('provider', 'model', 'effective_from', 'currency')):
-                        raise ValueError('请输入供应商、模型、日期和币种。')
-                    allowed = {'provider', 'model', 'effective_from', 'currency', 'source', *core.COUNTS}
-                    if set(rule) - allowed or ('source' in rule and not isinstance(rule['source'], str)):
-                        raise ValueError('价格规则包含无效字段。')
-                    current = pricing_settings(home)
-                    validate_prices(dict(current, prices=[*current['prices'], rule]))
-                    count = prices.preview_rule(home, rule)
-                    if action == 'prices-preview':
-                        return {'count': count}
-                    if data.get('confirm') is not True:
-                        raise ValueError('保存价格需要确认。')
-                    from datetime import datetime, timezone
-                    rule = dict(rule, updated_at=datetime.now(timezone.utc).isoformat())
-                    prices.save_rule(home, rule)
-                    before = sum(g['messages'] for g in prices.missing_models(home))
-                    from .reference_costs import refresh as refresh_costs
-                    try:
-                        providers = json.loads((Path.home()/'.config/opencode/opencode.json').read_text(encoding='utf-8')).get('providers', {})
-                    except (OSError, ValueError, AttributeError):
-                        providers = {}
-                    refresh_costs(core.DEFAULT_LEDGER, home, pricing_settings(home), providers)
-                    after = sum(g['messages'] for g in prices.missing_models(home))
-                    rendered = actions.show_report(device, open_report=False)
-                    return {'message': f'价格已保存；补算 {before-after} 条，仍有 {after} 条缺价。' + ('报告已更新，请刷新页面。' if rendered is not None else '报告更新失败，请稍后刷新。')}
-                if action == 'backup-create':
-                    from .safety import backup
-                    path = backup(home, 'manual')
-                    return {'message': f'备份已保存：{path}' if path else '暂无台账可备份。'}
-                if action == 'backup-list':
-                    from .safety import backups
-                    return {'backups': [p.name for p in backups(home)]}
-                if action == 'backup-restore':
-                    from .safety import backups, restore
-                    name = data.get('name')
-                    if data.get('confirm') != 'RESTORE' or not isinstance(name, str):
-                        raise ValueError('恢复需要输入 RESTORE 确认。')
-                    selected = next((p for p in backups(home) if p.name == name), None)
-                    if selected is None:
-                        raise ValueError('备份不存在，请重新选择。')
-                    restore(home, selected)
-                    config.pop('processed_snapshots', None)
-                    core.atomic_json(state_path(home, 'sync-state.json'), {'devices': {}})
-                    if actions.show_report(device, open_report=False) is None:
-                        return {'message': '台账已恢复，但报告生成失败；请在终端检查。'}
-                    return {'message': '台账已恢复，刷新页面查看报告。'}
-                if action == 'diagnose':
-                    from .automation import diagnose
-                    result = diagnose(home, config)
-                    labels = {'source': '本机数据库', 'ledger': '历史台账', 'exchange': '交换目录'}
-                    return {'message': '；'.join(f"{labels.get(c['name'], c['name'])}：{'正常' if c['ok'] else '异常'}" for c in result['checks'])}
-                if action == 'device-save':
-                    name = data.get('name')
-                    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80 or any(ord(c) < 32 or ord(c) == 127 for c in name):
-                        raise ValueError('设备名应不超过 80 字，且不含控制字符。')
-                    name = name.strip()
-                    with closing(core.connect(core.DEFAULT_LEDGER)) as c, c:
-                        c.execute('UPDATE message_sources SET device_name=? WHERE device_id=?', (name, device))
-                    config['device_name'] = name
-                    config.setdefault('device_aliases', {})[device] = name
-                    core.atomic_json(home/'menu-config.json', config)
-                    return {'message': '设备名称已保存，刷新报告后生效。'}
-                if action == 'source-save':
-                    value = data.get('path')
-                    if not isinstance(value, str) or not value.strip():
-                        raise ValueError('请输入数据库路径。')
-                    db = local_path(value.strip())
-                    if not db.is_file():
-                        raise ValueError('文件不存在，配置未修改。')
-                    with core.source_connection(db) as source:
-                        core.source_rows(source)
-                    config['db'] = str(db.resolve())
-                    core.atomic_json(home/'menu-config.json', config)
-                    return {'message': '数据源已保存，刷新报告后生效。'}
-                if action in ('import-preview', 'import-confirm'):
-                    value = data.get('path')
-                    if not isinstance(value, str) or not value.strip():
-                        raise ValueError('请输入快照路径。')
-                    source = local_path(value.strip())
-                    snapshot = core.read_snapshot(source)
-                    info = actions.preview(snapshot, core.DEFAULT_LEDGER)
-                    digest = core.content_hash(snapshot)
-                    if info['conflicts']:
-                        raise ValueError('快照存在身份冲突，未写入。')
-                    if action == 'import-preview':
-                        return {'preview': info, 'digest': digest, 'legacy': snapshot['version'] == 1}
-                    if data.get('digest') != digest:
-                        raise ValueError('快照已变化，请重新预览。')
-                    alias = data.get('alias')
-                    if snapshot['version'] == 1:
-                        if not isinstance(alias, str) or not alias.strip() or len(alias) > 80:
-                            raise ValueError('请输入旧版快照来源名称。')
-                        alias = alias.strip()
-                    else:
-                        alias = None
-                    from .sync import accept
-                    safety.backup(home, 'import')
-                    result = accept(home, source, snapshot, core.DEFAULT_LEDGER, alias)
-                    if alias:
-                        config.setdefault('device_aliases', {})[snapshot['device']] = alias
-                    config['last_import'] = str(source.resolve())
-                    core.atomic_json(home/'menu-config.json', config)
-                    return {'message': f"导入完成：新增 {result['added']}，更新 {result['updated']}，重复 {result['same']}。请刷新报告。"}
-                if action == 'sync-save':
-                    from .sync import validate_exchange
-                    exchange = data.get('exchange')
-                    metadata, relay = data.get('sync_metadata'), data.get('relay_history')
-                    price_file = data.get('price_sync_file', config.get('price_sync_file', ''))
-                    price_mode = data.get('price_sync_mode', config.get('price_sync_mode', 'append'))
-                    if not isinstance(exchange, str) or type(metadata) is not bool or type(relay) is not bool:
-                        raise ValueError('同步设置无效。')
-                    if not isinstance(price_file, str):
-                        raise ValueError('价格同步文件路径无效。')
-                    if price_file.strip() and config.get('active_price_file'):
-                        raise ValueError('请先恢复本地价格文件，再启用旧版价格同步。')
-                    if price_mode not in ('append', 'overwrite', 'replace'):
-                        raise ValueError('价格同步模式无效。')
-                    if price_mode in ('overwrite', 'replace') and data.get('confirm_price_overwrite') is not True:
-                        raise ValueError('覆盖价格规则需要确认。')
-                    if metadata and data.get('confirm_metadata') is not True:
-                        raise ValueError('共享标题和路径需要确认。')
-                    if price_file.strip():
-                        from .prices import sync_file
-                        price_path_value = local_path(price_file.strip())
-                        sync_file(home, price_path_value, price_mode)
-                        config['price_sync_file'] = str(price_path_value.resolve())
-                    else:
-                        config.pop('price_sync_file', None)
-                    config['price_sync_mode'] = price_mode
-                    if exchange.strip():
-                        folder = validate_exchange(home, local_path(exchange.strip()))
-                        folder.mkdir(parents=True, exist_ok=True)
-                        config['exchange'] = str(folder)
-                    else:
-                        config.pop('exchange', None)
-                    config['sync_metadata'], config['relay_history'] = metadata, relay
-                    core.atomic_json(home/'menu-config.json', config)
-                    return {'message': '同步设置已保存。'}
-                if action == 'price-file-save':
-                    value = data.get('path')
-                    if not isinstance(value, str):
-                        raise ValueError('价格文件路径无效。')
-                    if value.strip():
-                        from .prices import sync_file
-                        path = local_path(value.strip())
-                        if config.get('active_price_file') and local_path(config['active_price_file']).resolve() == path.resolve():
-                            if not path.is_file():
-                                raise ValueError(f'价格文件不可用：{path}')
-                            return {'message': '价格文件设置未改变。'}
-                        if config.get('active_price_file') and local_path(config['active_price_file']).resolve() != path.resolve():
-                            sync_file(home, config['active_price_file'], 'append')
-                        sync_file(home, path, 'append')
-                        config['active_price_file'] = str(path.resolve())
-                        config.pop('price_sync_file', None)
-                    else:
-                        if config.get('active_price_file'):
-                            from .prices import sync_file
-                            try:
-                                sync_file(home, config['active_price_file'], 'append')
-                            except (ValueError, OSError) as exc:
-                                if data.get('confirm_local') != 'LOCAL':
-                                    raise ValueError(f'无法合并共享价格：{exc}；本地价格可能过期，需确认切回。') from exc
-                        config.pop('active_price_file', None)
-                    core.atomic_json(home/'menu-config.json', config)
-                    return {'message': '价格文件设置已保存。'}
-                current = report_settings(home)
-                if action == 'settings-save':
-                    candidate = {k: v for k, v in current.items() if k not in ('tz', 'label')}
-                    for key in ('timezone_offset', 'usd_to_cny'):
-                        value = data.get(key)
-                        if type(value) not in (int, float):
-                            raise ValueError('请输入有效的时区和汇率。')
-                        candidate[key] = value
-                    validate(candidate)
-                    check_updates = data.get('check_updates')
-                    if type(check_updates) is not bool:
-                        raise ValueError('更新检查设置无效。')
-                    core.atomic_json(home/'report-settings.json', candidate)
-                    config['check_updates'] = check_updates
-                    core.atomic_json(home/'menu-config.json', config)
-                    current = report_settings(home)
-                from .workspace import price_path
-                return {'timezone_offset': current['timezone_offset'], 'usd_to_cny': current['usd_to_cny'],
-                        'check_updates': config.get('check_updates', True), 'exchange': config.get('exchange', ''), 'price_sync_file': config.get('price_sync_file', ''), 'price_sync_mode': config.get('price_sync_mode', 'append'),
-                        'sync_metadata': config.get('sync_metadata', False), 'relay_history': config.get('relay_history', False),
-                        'device_name': config.get('device_name', ''), 'db': config.get('db', ''),
-                        'workspace': str(home.resolve()), 'price_path': config.get('active_price_file') or str(price_path(home, 'model-prices.json').resolve()), 'active_price_file': config.get('active_price_file', ''), 'export_dir': config.get('export_dir', '')}
-            finally:
-                operation_lock.release()
+            return web_actions.settings_from_browser(browser_settings, action, data)
         while True:
             summary = actions.summary(home)
             pending = len(list(inbox(home).glob('*.snapshot.json')))

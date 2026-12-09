@@ -1,5 +1,7 @@
 import json
+import re
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import sqlite3
 import tempfile
 import unittest
@@ -300,41 +302,72 @@ class UsageTests(unittest.TestCase):
     def test_archive_download_retry_and_traversal_rejection(self):
         from opencode_usage import update
         from unittest.mock import MagicMock
+        import hashlib
         import io
         import zipfile
+        commit = 'a' * 40
+        resolution = update.UpdateResolution(commit, 'b' * 40)
+        files = {
+            'pyproject.toml': f'version = "{__version__}"\n',
+            'src/opencode_usage/__init__.py': f'__version__ = "{__version__}"\n',
+        }
+        tree = {name: hashlib.sha1(b'blob ' + str(len(value.encode())).encode() + b'\0' + value.encode()).hexdigest()
+                for name, value in files.items()}
         data = io.BytesIO()
         with zipfile.ZipFile(data, 'w') as z:
-            z.writestr('repo/pyproject.toml', f'version = "{__version__}"\n')
+            for name, value in files.items():
+                z.writestr(f'opencode-usage-{commit}/{name}', value)
         response = MagicMock()
+        response.__enter__.return_value.headers = {}
         response.__enter__.return_value.read.side_effect = [data.getvalue(), b'']
-        with patch.object(update, "urlopen", side_effect=[OSError('offline'), response]):
+        with patch.object(update, 'resolve_update', return_value=resolution), \
+             patch.object(update, 'fetch_update_tree', return_value=tree), \
+             patch.object(update, "urlopen", side_effect=[OSError('offline'), response]):
             self.assertTrue((update.download_source(self.dir) / 'pyproject.toml').is_file())
         data = io.BytesIO()
         with zipfile.ZipFile(data, 'w') as z:
-            z.writestr('../escape.txt', 'bad')
+            z.writestr(f'opencode-usage-{commit}/../escape.txt', 'bad')
         def bad_response(*args, **kwargs):
             r = MagicMock()
+            r.__enter__.return_value.headers = {}
             r.__enter__.return_value.read.side_effect = [data.getvalue(), b'']
             return r
-        with patch.object(update, 'urlopen', side_effect=bad_response):
+        bad_dir = self.dir / 'bad-archive'
+        bad_dir.mkdir()
+        with patch.object(update, 'resolve_update', return_value=resolution), \
+             patch.object(update, 'fetch_update_tree', return_value=tree), \
+             patch.object(update, 'urlopen', side_effect=bad_response):
             with self.assertRaises(OSError):
-                update.download_source(self.dir)
-        self.assertFalse((self.dir.parent / 'escape.txt').exists())
+                update.download_source(bad_dir)
+        self.assertFalse((bad_dir.parent / 'escape.txt').exists())
 
     def test_zero_token_sessions_excluded_from_ranking(self):
         ocusage.collect(self.db, self.ledger)
         with closing(sqlite3.connect(self.ledger)) as c, c:
             c.execute("UPDATE usage SET input=0, output=0")
-        payload = render(self.ledger, self.dir / "zero.html")
+        page = self.dir / "zero.html"
+        payload = render(self.ledger, page)
         self.assertEqual(payload["sessions"], [])
+        self.assertEqual(payload["models"], [])
+        self.assertEqual(payload["days"], [])
+        self.assertEqual(payload["daily"], [])
+        self.assertEqual(payload["activity_daily"], [])
+        self.assertEqual(payload["activity_hours"], [])
         self.assertEqual(len(payload["rows"]), 1)
+        self.assertIn("0 个会话", page.read_text(encoding="utf-8"))
+        self.assertIn("0 个活跃日", page.read_text(encoding="utf-8"))
 
     def test_version_check_and_failed_network(self):
         from opencode_usage import update
-        with patch.object(update, "urlopen") as fetch:
-            fetch.return_value.__enter__.return_value.read.return_value = b'version = "99.0.0"\n'
+        from unittest.mock import MagicMock
+        resolution = update.UpdateResolution('a' * 40, 'b' * 40)
+        response = MagicMock()
+        response.__enter__.return_value.headers = {}
+        response.__enter__.return_value.read.side_effect = [b'version = "99.0.0"\n', b'']
+        with patch.object(update, 'resolve_update', return_value=resolution), \
+             patch.object(update, "urlopen", return_value=response):
             self.assertIn("发现新版本 99.0.0", update.check(force=True))
-        with patch.object(update, "urlopen", side_effect=OSError("offline")):
+        with patch.object(update, 'resolve_update', side_effect=OSError("offline")):
             self.assertIn("暂无法检查", update.check(force=True))
 
     def test_update_failure_does_not_claim_success(self):
@@ -346,24 +379,35 @@ class UsageTests(unittest.TestCase):
 
     def test_failed_update_check_retries_after_five_minutes(self):
         from opencode_usage import update
-        with patch.object(update.time, 'time', return_value=1000), patch.object(update, 'urlopen', side_effect=OSError('offline')):
+        from unittest.mock import MagicMock
+        resolution = update.UpdateResolution('a' * 40, 'b' * 40)
+        with patch.object(update.time, 'time', return_value=1000), \
+             patch.object(update, 'resolve_update', side_effect=OSError('offline')):
             self.assertIn('暂无法检查', update.check(force=True))
         with patch.object(update.time, 'time', return_value=1299), patch.object(update, 'urlopen') as fetch:
             self.assertIn('暂无法检查', update.check())
             fetch.assert_not_called()
-        with patch.object(update.time, 'time', return_value=1300), patch.object(update, 'urlopen') as fetch:
-            fetch.return_value.__enter__.return_value.read.return_value = b'version = "99.0.0"\n'
+        response = MagicMock()
+        response.__enter__.return_value.headers = {}
+        response.__enter__.return_value.read.side_effect = [b'version = "99.0.0"\n', b'']
+        with patch.object(update.time, 'time', return_value=1300), \
+             patch.object(update, 'resolve_update', return_value=resolution), \
+             patch.object(update, 'urlopen', return_value=response):
             self.assertIn('发现新版本', update.check())
 
     def test_version_check_falls_back_to_api(self):
         from opencode_usage import update
         from unittest.mock import MagicMock
+        resolution = update.UpdateResolution('a' * 40, 'b' * 40)
         response = MagicMock()
-        response.__enter__.return_value.read.return_value = b'version = "99.0.0"\n'
-        with patch.object(update, "urlopen", side_effect=[OSError("DNS failure"), response]) as fetch:
+        response.__enter__.return_value.headers = {}
+        response.__enter__.return_value.read.side_effect = [b'version = "99.0.0"\n', b'']
+        with patch.object(update, 'resolve_update', return_value=resolution), \
+             patch.object(update, "urlopen", side_effect=[OSError("DNS failure"), response]) as fetch:
             self.assertIn("发现新版本", update.check(force=True))
             self.assertEqual(fetch.call_count, 2)
-            self.assertEqual(fetch.call_args.args[0].full_url, update.API_VERSION_URL)
+            self.assertEqual(fetch.call_args.args[0].full_url,
+                             update.API_VERSION_URL.format(commit=resolution.commit))
 
     def test_device_provenance_survives_reexport(self):
         ocusage.collect(self.db, self.ledger, "linux-id", "Linux Server")
@@ -411,8 +455,34 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(sessions[0]["状态"], "未归档")
         self.assertEqual(current_sessions(None), [])
         ocusage.collect(self.db, self.ledger)
+        ocusage.atomic_json(self.dir/'report-settings.json', {'usd_to_cny': 7.25})
         payload = render(self.ledger, self.dir / "local-device.html", db=self.db, device_name="K100")
         self.assertEqual(payload["current_sessions"][0]["设备"], "K100")
+        self.assertAlmostEqual(payload["current_sessions"][0]["已记录花费CNY"], 7.25)
+
+    def test_normal_refresh_uses_configured_fx_for_current_sessions(self):
+        import io
+        from opencode_usage import menu
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("CREATE TABLE session_v2 (id,title,directory,time_created,model,parent_id,time_archived,time_suspended,time_updated,cost,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write)")
+            c.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ("s", "local session", "/project", 1000, '{"providerID":"p","id":"m"}', None, None, None, 1000, 1, 5, 2, 0, 0, 0))
+        ocusage.atomic_json(self.dir / 'report-settings.json', {'usd_to_cny': 7.25})
+        with patch('opencode_usage.actions.show_report', return_value={}) as show, patch('sys.stdout', io.StringIO()):
+            menu.refresh({'device_name': 'local', 'db': str(self.db)}, 'local', self.dir, interactive=False)
+        local_sessions = show.call_args.args[1]
+        self.assertAlmostEqual(local_sessions[0]['已记录花费CNY'], 7.25)
+
+    def test_extreme_current_session_cost_is_not_serialized_as_infinity(self):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("CREATE TABLE session_v2 (id,title,directory,model,parent_id,time_archived,time_suspended,time_updated,cost,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write)")
+            c.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ("s", "local session", "/project", '{"providerID":"p","id":"m"}', None, None, None, 1000, 1e308, 5, 2, 0, 0, 0))
+        ocusage.collect(self.db, self.ledger)
+        ocusage.atomic_json(self.dir / 'report-settings.json', {'usd_to_cny': 10000})
+        self.assertIsNone(current_sessions(self.db, {'usd_to_cny': 10000})[0]['已记录花费CNY'])
+        page = self.dir / 'extreme-cost.html'
+        payload = render(self.ledger, page, db=self.db)
+        self.assertIsNone(payload['current_sessions'][0]['已记录花费CNY'])
+        self.assertIn('—', page.read_text(encoding='utf-8'))
 
     def test_original_dashboard_payload_and_costs(self):
         ocusage.collect(self.db, self.ledger)
@@ -426,8 +496,63 @@ class UsageTests(unittest.TestCase):
         self.assertIn("## 活跃时段", md)
         self.assertIn("## 本机现存会话", md)
         self.assertIn("近 30 天", md)
+        text = page.read_text(encoding='utf-8')
+        embedded = json.loads(re.search(r'let DATA = (.*);\nconst ORIGINAL = DATA;', text).group(1))
+        self.assertNotIn('message_sources', embedded)
+        self.assertNotIn('activity_daily', embedded)
+        self.assertIn('daily', embedded)
+        self.assertEqual(embedded['rows'][0]['message_id'], 'm')
+        self.assertIn('message_sources', payload)
+        self.assertIn('activity_daily', payload)
         row = dict(zip(ocusage.FIELDS, ("m", "s", 1000, "intern", "model", 5, 2, 0, 0, 0, 2)))
         self.assertEqual(estimate(row, {}), (0.0, False))
+
+    def test_generated_timestamp_uses_report_timezone(self):
+        ocusage.collect(self.db, self.ledger)
+        ocusage.atomic_json(self.dir/'report-settings.json', {'timezone_offset': -5})
+        fixed = datetime(2026, 1, 2, 3, 4, tzinfo=timezone(timedelta(hours=-5)))
+        with patch('opencode_usage.dashboard.datetime', wraps=datetime) as clock:
+            clock.now.return_value = fixed
+            page = self.dir/'timezone.html'
+            render(self.ledger, page)
+        self.assertEqual(clock.now.call_args.args[0].utcoffset(None), timedelta(hours=-5))
+        self.assertIn('2026-01-02 03:04', page.read_text(encoding='utf-8'))
+
+    def test_missing_prices_survive_aggregates(self):
+        rows = [
+            dict(zip(ocusage.FIELDS, ('priced', 's', 1000, 'p', 'known', 5, 2, 0, 0, 0, 0))),
+            dict(zip(ocusage.FIELDS, ('missing', 's', 1000, 'p', 'unknown', 5, 2, 0, 0, 0, 0))),
+        ]
+        ocusage.atomic_json(self.dir/'report-settings.json', {'prices': [
+            {'provider': 'p', 'model': 'known', 'effective_from': '1960-01-01', 'currency': 'CNY',
+             'input': 1, 'output': 2, 'reasoning': 0, 'cache_read': 0, 'cache_write': 0}]})
+        sources = {mid: [{'id': 'device-a', 'name': 'Device A'}] for mid in ('priced', 'missing')}
+        ocusage.store(rows, self.ledger, sources)
+        page = self.dir/'missing.html'
+        payload = render(self.ledger, page)
+        models = {model['model']: model for model in payload['models']}
+        self.assertEqual(models['unknown']['missing'], 1)
+        self.assertEqual(models['known']['missing'], 0)
+        self.assertEqual(payload['sessions'][0]['missing'], 1)
+        self.assertEqual(payload['devices'][0]['missing'], 1)
+        self.assertEqual(payload['daily'][0]['missing'], 1)
+        self.assertIn('缺价', page.with_suffix('.md').read_text(encoding='utf-8'))
+
+    def test_direct_render_keeps_deepseek_reasoning_missing(self):
+        row = dict(zip(ocusage.FIELDS, ('deep', 's', 1000, 'deepseek', 'deepseek-flash', 5, 2, 3, 0, 0, 0)))
+        ocusage.store([row], self.ledger)
+        payload = render(self.ledger, self.dir/'deepseek.html')
+        self.assertTrue(payload['rows'][0]['cost_missing'])
+        self.assertEqual(payload['models'][0]['missing'], 1)
+
+    def test_direct_render_tolerates_malformed_opencode_config(self):
+        ocusage.collect(self.db, self.ledger)
+        config = self.dir/'.config/opencode/opencode.json'
+        config.parent.mkdir(parents=True)
+        config.write_text('[]', encoding='utf-8')
+        with patch('pathlib.Path.home', return_value=self.dir):
+            payload = render(self.ledger, self.dir/'malformed-config.html')
+        self.assertEqual(payload['rows'][0]['tot'], 7)
 
     def test_archived_import_and_total_report(self):
         ocusage.collect(self.db, self.ledger)

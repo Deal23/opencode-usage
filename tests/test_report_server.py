@@ -1,7 +1,7 @@
 import json
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -130,6 +130,40 @@ class ReportServerTests(unittest.TestCase):
                 request = Request(origin + '/' + action, data=b'{}', headers={'Origin': origin, 'X-OCU-Token': token})
                 self.assertIn('model-prices.json', json.load(urlopen(request))['data']['path'])
             self.assertEqual([c[0] for c in calls], ['prices-get', 'prices-preview', 'prices-save'])
+
+    def test_handle_is_url_compatible_and_stops_previous_server(self):
+        with TemporaryDirectory() as folder:
+            page = Path(folder) / 'report.html'
+            page.write_text('report', encoding='utf-8')
+            first = report_server.start(page)
+            self.addCleanup(first.stop)
+            second = report_server.start(page)
+            self.addCleanup(second.stop)
+            self.assertIsInstance(first, str)
+            self.assertEqual(second.url, str(second))
+            with self.assertRaises(URLError):
+                urlopen(first.split('/#')[0] + '/')
+            self.assertEqual(urlopen(second.split('/#')[0] + '/').read(), b'report')
+            second.stop()
+            second.stop()
+            with self.assertRaises(URLError):
+                urlopen(second.split('/#')[0] + '/')
+
+    def test_report_get_can_require_query_token_without_changing_bootstrap_url(self):
+        with TemporaryDirectory() as folder:
+            page = Path(folder) / 'report.html'
+            page.write_text('report', encoding='utf-8')
+            handle = report_server.start(page)
+            self.addCleanup(handle.stop)
+            origin, token = handle.split('/#')
+            self.assertEqual(urlopen(origin + '/').read(), b'report')
+            with self.assertRaises(HTTPError) as error:
+                urlopen(origin + '/report.html')
+            self.assertEqual(error.exception.code, 403)
+            with self.assertRaises(HTTPError) as error:
+                urlopen(origin + '/report.html?token=wrong')
+            self.assertEqual(error.exception.code, 403)
+            self.assertEqual(urlopen(origin + '/report.html?token=' + token).read(), b'report')
 
 
 if __name__ == '__main__':

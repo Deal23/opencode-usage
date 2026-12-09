@@ -16,6 +16,26 @@ STATE_FILES = ('collection-status.json', 'last-sync.json', 'report-status.json',
 
 PRICE_FILES = ('model-prices.json', 'reverix-prices.json')
 
+LEDGER_ARTIFACTS = {'ledger.db', 'ledger.db-wal', 'ledger.db-shm', 'ledger.db-journal', '.ocusage.lock'}
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _files_equal(first, second):
+    with Path(first).open('rb') as left, Path(second).open('rb') as right:
+        while True:
+            a, b = left.read(1024 * 1024), right.read(1024 * 1024)
+            if a != b:
+                return False
+            if not a:
+                return True
+
 
 def archive_identical_legacy(home, source, target):
     """Archive a known duplicate, never overwrite or delete either copy."""
@@ -23,7 +43,7 @@ def archive_identical_legacy(home, source, target):
     home, source, target = Path(home), Path(source), Path(target)
     if source.is_symlink() or target.is_symlink() or not source.is_file() or not target.is_file():
         raise ValueError(f'旧文件迁移冲突，未修改：{source.name}')
-    if source.read_bytes() != target.read_bytes():
+    if not _files_equal(source, target):
         raise ValueError(f'旧文件内容冲突，保留两份：{source.name}')
     folder = home/'backups'/'legacy-files'
     if folder.is_symlink() or (folder.exists() and not folder.is_dir()) or (home/'backups').is_symlink():
@@ -75,7 +95,7 @@ def organize_prices(home):
     for name in PRICE_FILES:
         source, target = home/name, home/'prices'/name
         if source.exists() and target.exists():
-            if source.is_symlink() or target.is_symlink() or not source.is_file() or not target.is_file() or source.read_bytes() != target.read_bytes():
+            if source.is_symlink() or target.is_symlink() or not source.is_file() or not target.is_file() or not _files_equal(source, target):
                 raise ValueError(f'价格文件位置冲突，请保留两份并检查：{name}')
             duplicates.append((source, target))
         else:
@@ -123,7 +143,7 @@ def organize_state(home):
         if source.is_symlink() or not source.is_file() or target.is_symlink():
             raise ValueError(f'状态文件迁移冲突，未覆盖：{source.name}')
         if target.exists():
-            if not target.is_file() or source.read_bytes() != target.read_bytes():
+            if not target.is_file() or not _files_equal(source, target):
                 raise ValueError(f'状态文件迁移冲突，未覆盖：{source.name}')
             duplicates.append(source)
     for source in duplicates:
@@ -177,7 +197,9 @@ def current():
     p = pointer()
     if p.exists():
         data = json.loads(p.read_text(encoding="utf-8"))
-        path = local_path(data["workspace"])
+        if not isinstance(data, dict) or not isinstance(data.get('workspace'), str) or not data['workspace'].strip():
+            raise ValueError(f'工作目录指针格式无效：{p}')
+        path = local_path(data['workspace'])
         if not path.is_absolute() or not path.is_dir():
             raise ValueError(f"工作目录不可用，请检查云盘挂载或 {p}")
         return path
@@ -193,34 +215,51 @@ def migrate(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".ocu-migrate-", dir=destination.parent))
     try:
-        # Do not copy SQLite live sidecars or traverse user symlinks.
+        # Do not copy root SQLite live sidecars or traverse user symlinks.
         for p in source.rglob("*"):
             if p.is_symlink():
                 raise ValueError(f"工作目录含符号链接，停止迁移：{p}")
-        shutil.copytree(source, stage, dirs_exist_ok=True, ignore=shutil.ignore_patterns("ledger.db", "ledger.db-wal", "ledger.db-shm", "ledger.db-journal", ".ocusage.lock"))
+
+        def ignore_root_artifacts(directory, names):
+            if Path(directory) == source:
+                return set(names) & LEDGER_ARTIFACTS
+            return set()
+
+        shutil.copytree(source, stage, dirs_exist_ok=True, ignore=ignore_root_artifacts)
         for p in source.rglob("*"):
-            if p.is_file() and p.name not in {"ledger.db", "ledger.db-wal", "ledger.db-shm", "ledger.db-journal", ".ocusage.lock"}:
+            if p.is_file() and not (p.parent == source and p.name in LEDGER_ARTIFACTS):
                 copied = stage / p.relative_to(source)
-                if hashlib.sha256(p.read_bytes()).digest() != hashlib.sha256(copied.read_bytes()).digest():
+                if _sha256(p) != _sha256(copied):
                     raise ValueError(f"文件校验失败：{p}")
         ledger = source / "ledger.db"
         if ledger.exists():
-            with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as src, closing(sqlite3.connect(stage / "ledger.db")) as dst:
+            from . import core
+            if ledger.is_symlink() or not ledger.is_file():
+                raise ValueError('迁移台账不是普通文件')
+            with closing(core.readonly(ledger)) as src, closing(sqlite3.connect(stage / "ledger.db")) as dst:
                 src.backup(dst)
                 if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise ValueError("迁移台账完整性检查失败")
         stage.rename(destination)
         config = pointer()
-        config.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp = tempfile.mkstemp(prefix=".workspace-", dir=config.parent)
+        temp = None
         try:
+            config.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp = tempfile.mkstemp(prefix=".workspace-", dir=config.parent)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"workspace": str(destination)}, f, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp, config)
+        except (OSError, ValueError, TypeError):
+            # A failed pointer switch must not leave a destination that blocks retry.
+            try:
+                destination.rename(stage)
+            except OSError:
+                pass
+            raise
         finally:
-            if os.path.exists(temp):
+            if temp is not None and os.path.exists(temp):
                 os.unlink(temp)
     finally:
         if stage.exists():

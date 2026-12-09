@@ -62,17 +62,29 @@ def configured_estimate(row, providers, settings):
     return None
 
 
-def estimate(row, providers, settings=None):
+def select_price_rule(row, settings, price_index=None):
+    """Select the latest effective rule, preserving report-settings precedence."""
+    if not settings:
+        return None
+    date = datetime.fromtimestamp(row['created_ms']/1000, settings['tz']).date().isoformat()
+    rules = price_index.get((row['provider'], row['model']), []) if price_index is not None else settings['prices']
+    applicable = [price for price in rules
+                  if price['provider'] == row['provider'] and price['model'] == row['model']
+                  and price['effective_from'] <= date]
+    # max() returns the first rule on ties. report_settings() appends active-file
+    # rules after explicit report rules, so this keeps the documented precedence.
+    return max(applicable, key=lambda price: price['effective_from']) if applicable else None
+
+
+def _estimate(row, providers, settings=None, price_index=None):
     """Port the local report's reference pricing, without changing stored cost."""
     fx = settings['usd_to_cny'] if settings else FX
     configured = configured_estimate(row, providers, settings)
     if configured is not None:
         return configured, False
     if settings:
-        date = datetime.fromtimestamp(row['created_ms']/1000, settings['tz']).date().isoformat()
-        prices = [p for p in settings['prices'] if p['provider'] == row['provider'] and p['model'] == row['model'] and p['effective_from'] <= date]
-        if prices:
-            price = max(prices, key=lambda p: p['effective_from'])
+        price = select_price_rule(row, settings, price_index)
+        if price is not None:
             if price.get('pricing_type') == 'deepseek_legacy' and row['provider'] in settings['free_providers']:
                 return 0.0, False
             if price.get('pricing_type') == 'reverix_legacy':
@@ -133,7 +145,15 @@ def estimate(row, providers, settings=None):
     return row["cost"] * fx, row['cost'] == 0 and any(row[k] for k in core.COUNTS)
 
 
-def current_sessions(db):
+def estimate(row, providers, settings=None, price_index=None):
+    """Return a finite estimate, marking overflowed amounts as missing."""
+    amount, missing = _estimate(row, providers, settings, price_index=price_index)
+    if not missing and not core.finite_number(amount):
+        return 0.0, True
+    return amount, missing
+
+
+def current_sessions(db, settings=None):
     """Read current local sessions from the live source, never the historical ledger."""
     if db is None or (not isinstance(db, sqlite3.Connection) and not Path(db).is_file()):
         return []
@@ -152,24 +172,38 @@ def current_sessions(db):
         status = "已归档" if archived is not None else "已暂停" if suspended is not None else "未归档"
         if parent:
             status += " · 子会话"
-        result.append({"会话ID": sid, "会话标题": title or "", "目录": directory or "", "模型": name, "总token": total or 0, "已记录花费CNY": (cost or 0) * FX, "状态": status, "最近更新北京时间": datetime.fromtimestamp(updated / 1000, BEIJING).strftime("%Y-%m-%d %H:%M") if updated else ""})
+        fx = settings['usd_to_cny'] if settings else FX
+        try:
+            amount = (cost or 0) * fx
+        except (TypeError, ValueError, OverflowError):
+            amount = None
+        if not core.finite_number(amount) or amount < 0:
+            amount = None
+        result.append({"会话ID": sid, "会话标题": title or "", "目录": directory or "", "模型": name, "总token": total or 0, "已记录花费CNY": amount, "状态": status, "最近更新北京时间": datetime.fromtimestamp(updated / 1000, BEIJING).strftime("%Y-%m-%d %H:%M") if updated else ""})
     return result
 
 
+def _dashboard_asset(name):
+    """Read a packaged dashboard source asset from the installed module."""
+    return Path(__file__).with_name(name).read_text(encoding="utf-8")
+
+
 def render(ledger, dest, db=None, device_name="本机", local_sessions=None, warnings=None, include_csv=False, csv_only=False):
-    from .reporting import report_settings as read_settings
+    from .reporting import price_rule_index, report_settings as read_settings, reference_estimate, opencode_providers
     settings = read_settings(Path(ledger).parent)
+    price_index = price_rule_index(settings)
     with closing(core.readonly(ledger)) as c:
         rows = [dict(zip(core.FIELDS, r)) for r in c.execute("SELECT " + ",".join(core.FIELDS) + " FROM usage ORDER BY created_ms DESC")]
         tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        frozen = dict(c.execute('SELECT message_id,cost_cny FROM reference_costs')) if 'reference_costs' in tables else {}
+        frozen = {mid: cost for mid, cost in c.execute('SELECT message_id,cost_cny FROM reference_costs')
+                  if core.finite_number(cost) and cost >= 0} if 'reference_costs' in tables else {}
         meta = {r[0]: r[1:] for r in c.execute("SELECT session_id,title,project FROM session_meta")} if "session_meta" in tables else {}
         sources = {}
         if "message_sources" in tables:
             for mid, did, name in c.execute("SELECT message_id,device_id,device_name FROM message_sources"):
                 sources.setdefault(mid, []).append((did, name))
     try:
-        providers = json.loads((Path.home() / ".config/opencode/opencode.json").read_text(encoding='utf-8')).get("providers", {})
+        providers = opencode_providers()
     except (OSError, ValueError):
         providers = {}
     records, models, sessions, projects, daily, hours = [], {}, {}, {}, {}, defaultdict(int)
@@ -183,11 +217,11 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
         elif 'reference_costs' in tables and total:
             cost, uncovered = 0.0, True
         else:
-            cost, uncovered = estimate(r, providers, settings)
+            cost, uncovered = reference_estimate(r, providers, settings, price_index=price_index)
         missing += uncovered
         title, project = meta.get(r["session_id"], ("", ""))
         title, project = title or "", project or ""
-        rec = dict(t=local.strftime("%Y-%m-%d %H:%M"), d=date, h=hour, sid=r["session_id"], title=title, proj=project, prov=r["provider"], model=r["model"], agent="", reason=r["reasoning"], cr=r["cache_read"], cw=r["cache_write"], tot=total, cost=cost, dur=None)
+        rec = dict(t=local.strftime("%Y-%m-%d %H:%M"), d=date, h=hour, message_id=r["message_id"], sid=r["session_id"], title=title, proj=project, prov=r["provider"], model=r["model"], agent="", reason=r["reasoning"], cr=r["cache_read"], cw=r["cache_write"], tot=total, cost=cost, dur=None)
         rec.update({"in": r["input"], "out": r["output"]})
         rec['original_cost'] = r['cost']
         rec['cost_missing'] = bool(uncovered)
@@ -195,25 +229,27 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
         records.append(rec)
         rec["devices"] = ", ".join(name for _, name in sources.get(r["message_id"], [])) or "来源未知"
         if total:
-            m = models.setdefault((r["provider"], r["model"]), dict(prov=r["provider"], model=r["model"], total=0, input=0, output=0, cache=0, messages=0, cost=0, est=None, share=0))
-            for field, value in (("total", total), ("input", r["input"]), ("output", r["output"]), ("cache", r["cache_read"]), ("messages", 1), ("cost", cost)):
+            m = models.setdefault((r["provider"], r["model"]), dict(prov=r["provider"], model=r["model"], total=0, input=0, output=0, cache=0, messages=0, cost=0, missing=0, est=None, share=0))
+            for field, value in (("total", total), ("input", r["input"]), ("output", r["output"]), ("cache", r["cache_read"]), ("messages", 1), ("cost", cost), ("missing", int(uncovered))):
                 m[field] += value
-        s = sessions.setdefault(r["session_id"], dict(id=r["session_id"], title=title or "未命名会话", project=project or "未知目录", models=set(), messages=0, total=0, input=0, output=0, cache=0, cost=0, last=rec["t"]))
+        s = sessions.setdefault(r["session_id"], dict(id=r["session_id"], title=title or "未命名会话", project=project or "未知目录", models=set(), messages=0, total=0, input=0, output=0, cache=0, cost=0, missing=0, last=rec["t"]))
         s["models"].add(r["provider"] + "/" + r["model"])
         s.setdefault("device_names", set()).update(name for _, name in sources.get(r["message_id"], [("unknown", "来源未知")]))
-        for field, value in (("total", total), ("input", r["input"]), ("output", r["output"]), ("cache", r["cache_read"]), ("messages", 1), ("cost", cost)):
+        for field, value in (("total", total), ("input", r["input"]), ("output", r["output"]), ("cache", r["cache_read"]), ("messages", 1), ("cost", cost), ("missing", int(uncovered))):
             s[field] += value
         p = projects.setdefault(project or "未知目录", dict(name=project or "未知目录", total=0, messages=0, sessions=set()))
         p["total"] += total
         p["messages"] += 1
         p["sessions"].add(r["session_id"])
         p.setdefault("device_names", set()).update(name for _, name in sources.get(r["message_id"], [("unknown", "来源未知")]))
-        d = daily.setdefault(date, dict(date=date, total=0, cost=0, **{k: 0 for k in core.COUNTS}))
-        d["total"] += total
-        d["cost"] += cost
-        for k in core.COUNTS:
-            d[k] += r[k]
-        hours[(date, local.weekday(), hour)] += total
+        if total:
+            d = daily.setdefault(date, dict(date=date, total=0, cost=0, missing=0, **{k: 0 for k in core.COUNTS}))
+            d["total"] += total
+            d["cost"] += cost
+            d["missing"] += int(uncovered)
+            for k in core.COUNTS:
+                d[k] += r[k]
+            hours[(date, local.weekday(), hour)] += total
     for s in sessions.values():
         s["models"] = ", ".join(sorted(s["models"]))
         s["devices"] = ", ".join(sorted(s.pop("device_names")))
@@ -223,14 +259,15 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     model_total = sum(m["total"] for m in models.values())
     for m in models.values():
         m["share"] = m["total"] / max(1, model_total) * 100
-    payload = dict(rows=records, current_sessions=current_sessions(db) if local_sessions is None else local_sessions, models=sorted(models.values(), key=lambda m: -m["total"]), projects=list(projects.values()), sessions=sorted(sessions.values(), key=lambda s: -s["total"]), days=sorted(daily), daily=[daily[d] for d in sorted(daily)], activity_daily=[daily[d] for d in sorted(daily)], activity_hours=[dict(date=d, weekday=w, hour=h, total=n) for (d, w, h), n in hours.items()])
+    payload = dict(rows=records, current_sessions=current_sessions(db, settings) if local_sessions is None else local_sessions, models=sorted(models.values(), key=lambda m: -m["total"]), projects=list(projects.values()), sessions=sorted(sessions.values(), key=lambda s: -s["total"]), days=sorted(daily), daily=[daily[d] for d in sorted(daily)], activity_daily=[daily[d] for d in sorted(daily)], activity_hours=[dict(date=d, weekday=w, hour=h, total=n) for (d, w, h), n in hours.items()])
     devices = {}
     for r, rec in zip(rows, records):
         for did, name in sources.get(r["message_id"], [("unknown", "来源未知")]):
-            d = devices.setdefault(did, dict(id=did, name=name, messages=0, total=0, cost=0))
+            d = devices.setdefault(did, dict(id=did, name=name, messages=0, total=0, cost=0, missing=0))
             d["messages"] += 1
             d["total"] += rec["tot"]
             d["cost"] += rec["cost"]
+            d["missing"] += int(rec["cost_missing"])
     payload["sessions"] = [s for s in payload["sessions"] if s["total"] > 0]
     for session in payload["current_sessions"]:
         session["设备"] = device_name
@@ -277,9 +314,16 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
             unit += 1
         return f"{number:.2f} {units[unit]}"
 
-    kpis = [("总 token", token_display(total), f"{len(daily)} 个活跃日"), ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"), ("缓存读", token_display(cache), f"占总 token {cache/max(1,total)*100:.0f}%"), ("消息数", f"{len(rows):,}", f"{len(sessions)} 个会话"), ("参考花费", f"¥{cost:,.2f}", f"{missing} 条缺价，仅包含已知部分" if missing else "参考估算"), ("原记录费用", f"${sum(r['cost'] for r in rows):,.2f}", "原始美元值")]
-    values = dict(START=min(daily, default="无数据"), END=max(daily, default="无数据"), GENERATED=datetime.now().strftime("%Y-%m-%d %H:%M"), FX=str(FX), MISSING=str(missing), DATA=json.dumps(payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c"), KPIS="".join(f'<div class="kpi"><div class="k-label">{html.escape(k)}</div><div class="k-value">{html.escape(v)}</div><div class="k-sub">{html.escape(note)}</div></div>' for k, v, note in kpis))
-    template = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
+    reference_cost = "缺价" if missing and cost == 0 else f"¥{cost:,.2f}"
+    kpis = [("总 token", token_display(total), f"{len(daily)} 个活跃日"), ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"), ("缓存读", token_display(cache), f"占总 token {cache/max(1,total)*100:.0f}%"), ("消息数", f"{len(rows):,}", f"{sum(1 for session in sessions.values() if session['total'] > 0)} 个会话"), ("参考花费", reference_cost, f"{missing} 条缺价，仅包含已知部分" if missing else "参考估算"), ("原记录费用", f"${sum(r['cost'] for r in rows):,.2f}", "原始美元值")]
+    # The public payload keeps companion-report fields; the browser only needs one daily series.
+    browser_payload = {key: value for key, value in payload.items() if key not in ('message_sources', 'activity_daily', 'pricing_version')}
+    values = dict(START=min(daily, default="无数据"), END=max(daily, default="无数据"), GENERATED=datetime.now(settings['tz']).strftime("%Y-%m-%d %H:%M"), FX=str(FX), MISSING=str(missing), DATA=json.dumps(browser_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c"), KPIS="".join(f'<div class="kpi"><div class="k-label">{html.escape(k)}</div><div class="k-value">{html.escape(v)}</div><div class="k-sub">{html.escape(note)}</div></div>' for k, v, note in kpis))
+    template = _dashboard_asset("dashboard.html")
+    # Keep the generated report self-contained while maintaining the browser
+    # logic and styles as separate source assets.
+    template = template.replace("@@CSS@@", _dashboard_asset("dashboard.css").rstrip("\n"))
+    template = template.replace("@@SCRIPT@@", _dashboard_asset("dashboard.js").rstrip("\n"))
     # Source session timestamps remain explicitly labelled Beijing time.
     template = template.replace('·　北京时间', '·　' + settings['label'])
     template = template.replace('时间（北京时间）', '时间（' + settings['label'] + '）')

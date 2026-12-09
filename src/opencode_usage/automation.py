@@ -9,34 +9,104 @@ import sqlite3
 import sys
 from xml.sax.saxutils import escape
 
-from . import core
-from .interaction import configuration, discover, identity
-from .locking import workspace_lock
+from . import core, profiling
+from .interaction import LedgerDiff, configuration, configured_providers, discover, identity, validate_device_name, validate_source
+from .locking import WorkspaceLockBusy, workspace_lock
 from .workspace import state_path, organize_state, inbox
+
+
+REFRESH_TIMING_STAGES = ('backup', 'setup', 'collect', 'local_diff', 'import',
+                         'publish', 'reference_costs', 'report', 'total')
+DIAGNOSE_TIMING_STAGES = ('source', 'ledger', 'exchange', 'backup', 'report', 'total')
+SCALE_METRIC_FIELDS = ('ledger_exists', 'ledger_bytes', 'ledger_rows',
+                       'report_exists', 'report_html_bytes', 'backup_count', 'backup_bytes')
+
+
+def _path_exists(path):
+    """Best-effort existence check that treats symlinks as present."""
+    try:
+        return path.exists() or path.is_symlink()
+    except Exception:
+        return False
+
+
+def _regular_file_bytes(path):
+    """Return bytes only for a readable regular-file candidate, never a symlink."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path.stat().st_size
+    except Exception:
+        return None
+
+
+def _backup_scale(home):
+    """Return validated backup count/bytes without letting metrics fail doctor."""
+    try:
+        from . import safety
+        paths = safety.backups(home)
+        return len(paths), sum(path.stat().st_size for path in paths)
+    except Exception:
+        return None, None
 
 
 def diagnose(home, config):
     checks = []
-    try:
-        db = discover(config)
-        if db is None:
-            raise ValueError('未找到数据库；请用 init --db PATH 设置')
-        with core.source_connection(db) as source:
-            core.source_rows(source)
-        checks.append(dict(name='source', ok=True, path=str(db)))
-    except (OSError, ValueError, sqlite3.Error) as exc:
-        checks.append(dict(name='source', ok=False, error=str(exc)))
+    timings = profiling.StageTimer(DIAGNOSE_TIMING_STAGES)
+    scale = {field: None for field in SCALE_METRIC_FIELDS}
+    with timings.stage('source'):
+        try:
+            db = discover(config)
+            if db is None:
+                raise ValueError('未找到数据库；请用 init --db PATH 设置')
+            with core.source_connection(db) as source:
+                core.source_rows(source)
+            checks.append(dict(name='source', ok=True, path=str(db)))
+        except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+            checks.append(dict(name='source', ok=False, error=str(exc)))
     ledger = home/'ledger.db'
-    if ledger.exists():
-        with core.source_connection(ledger) as db:
-            checks.append(dict(name='ledger', ok=db.execute('PRAGMA quick_check').fetchone()[0] == 'ok'))
+    scale['ledger_exists'] = _path_exists(ledger)
+    scale['ledger_bytes'] = _regular_file_bytes(ledger)
+    if ledger.exists() or ledger.is_symlink():
+        with timings.stage('ledger'):
+            if not ledger.is_file():
+                checks.append(dict(name='ledger', ok=False, error='台账路径不是普通文件'))
+            else:
+                try:
+                    with core.source_connection(ledger) as db:
+                        result = db.execute('PRAGMA quick_check').fetchone()
+                        try:
+                            rows = db.execute('SELECT COUNT(*) FROM usage').fetchone()[0]
+                            if type(rows) is int and rows >= 0:
+                                scale['ledger_rows'] = rows
+                        except Exception:
+                            pass
+                    ok = bool(result) and result[0] == 'ok'
+                    check = dict(name='ledger', ok=ok)
+                    if not ok:
+                        check['error'] = '完整性检查失败'
+                    checks.append(check)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    checks.append(dict(name='ledger', ok=False, error=str(exc)))
     if config.get('exchange'):
-        folder = Path(config['exchange'])
-        checks.append(dict(name='exchange', ok=folder.is_dir() and os.access(folder, os.W_OK),
-                           path=str(folder), transport='unknown'))
+        with timings.stage('exchange'):
+            try:
+                folder = Path(config['exchange'])
+                checks.append(dict(name='exchange', ok=folder.is_dir() and os.access(folder, os.W_OK),
+                                   path=str(folder), transport='unknown'))
+            except (OSError, ValueError, TypeError) as exc:
+                checks.append(dict(name='exchange', ok=False, error=str(exc), transport='unknown'))
+    with timings.stage('backup'):
+        scale['backup_count'], scale['backup_bytes'] = _backup_scale(home)
+    report = home/'reports'/'report.html'
+    with timings.stage('report'):
+        scale['report_exists'] = _path_exists(report)
+        scale['report_html_bytes'] = _regular_file_bytes(report)
+    timings.finish()
     return dict(ok=all(c['ok'] for c in checks), checks=checks,
                 python=sys.version.split()[0], platform=sys.platform,
-                workspace=str(home), encoding=sys.stdout.encoding)
+                workspace=str(home), encoding=sys.stdout.encoding,
+                timings_ms=timings.as_dict(), scale=scale)
 
 
 def diagnostic_bundle(home, config):
@@ -44,12 +114,20 @@ def diagnostic_bundle(home, config):
     from . import __version__
     data = diagnose(home, config)
     safe = dict(version=__version__, python=data['python'], platform=data['platform'],
-        encoding=data['encoding'], checks=[{'name': c['name'], 'ok': c['ok']} for c in data['checks']])
+        encoding=data['encoding'], checks=[{'name': c['name'], 'ok': c['ok']} for c in data['checks']],
+        timings_ms=data.get('timings_ms', {}), scale=data.get('scale', {}))
     last = state_path(home, 'last-sync.json')
     if last.exists():
-        value = json.loads(last.read_text(encoding='utf-8'))
-        safe['last_sync'] = {key: value.get(key) for key in ('ok', 'records', 'at')}
-        safe['last_sync']['failed_stages'] = sorted({str(e).split(':', 1)[0].split(' ', 1)[0] for e in value.get('errors', [])} & {'collect', 'import', 'export', 'report'})
+        try:
+            value = json.loads(last.read_text(encoding='utf-8'))
+            if isinstance(value, dict):
+                safe['last_sync'] = {key: value.get(key) for key in ('ok', 'records', 'at')}
+                errors = value.get('errors', [])
+                if not isinstance(errors, list):
+                    errors = []
+                safe['last_sync']['failed_stages'] = sorted({str(e).split(':', 1)[0].split(' ', 1)[0] for e in errors} & {'collect', 'import', 'export', 'report'})
+        except (OSError, ValueError, TypeError):
+            pass
     path = state_path(home, 'diagnostics.json')
     core.atomic_json(path, safe)
     return path
@@ -104,16 +182,9 @@ def run(args):
                 organize_state(home)
                 import socket
                 config['device'] = device
-                config['device_name'] = args.device_name or config.get('device_name') or socket.gethostname()
-                if len(config['device_name']) > 80 or any(ord(c) < 32 for c in config['device_name']):
-                    raise ValueError('设备名无效')
+                config['device_name'] = validate_device_name(args.device_name or config.get('device_name') or socket.gethostname())
                 if args.db:
-                    from .paths import local_path
-                    db = local_path(args.db).resolve()
-                    discover({'db': str(db)})
-                    with core.source_connection(db) as source:
-                        core.source_rows(source)
-                    config['db'] = str(db)
+                    config['db'] = str(validate_source(args.db))
                 if args.exchange:
                     from .paths import local_path
                     from .sync import validate_exchange
@@ -149,7 +220,7 @@ def run(args):
                     result['last_run'] = json.loads(path.read_text(encoding='utf-8'))
     except (ValueError, OSError, sqlite3.Error) as exc:
         result = dict(ok=False, error=str(exc), at=datetime.now(timezone.utc).isoformat())
-        code = 3 if '其他 OCU 进程' in str(exc) else 1
+        code = 3 if isinstance(exc, WorkspaceLockBusy) else 1
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
@@ -162,107 +233,128 @@ def run(args):
 
 def refresh(config, device, home, request_input=None, open_report=None):
     """Shared refresh workflow; optional callbacks keep terminal input in the menu."""
+    timings = profiling.StageTimer(REFRESH_TIMING_STAGES)
+    with LedgerDiff(core.DEFAULT_LEDGER) as ledger_diff:
+        return _refresh(config, device, home, ledger_diff, request_input=request_input,
+                        open_report=open_report, timings=timings)
+
+
+def _finish_refresh(result, home, timings):
+    timings.finish()
+    result['timings_ms'] = timings.as_dict()
+    core.atomic_json(state_path(home, 'last-sync.json'), result)
+    return result
+
+
+def _refresh(config, device, home, ledger_diff, request_input=None, open_report=None, timings=None):
     from . import actions, dashboard, safety, sync
-    from .interaction import state, changes
+    if timings is None:
+        timings = profiling.StageTimer(REFRESH_TIMING_STAGES)
     ledger = core.DEFAULT_LEDGER
     config_path = home/'menu-config.json'
-    safety.backup(home, 'refresh')
-    before = state(ledger)
+    with timings.stage('backup'):
+        safety.backup(home, 'refresh')
     errors = []
-    if config.get('price_sync_file') and not config.get('active_price_file'):
-        try:
-            from .prices import sync_file
-            count = sync_file(home, config['price_sync_file'], config.get('price_sync_mode', 'append'))
-            actions.notice(f'价格规则已同步：{count} 条。', 'ok')
-        except (ValueError, OSError) as exc:
-            errors.append(f'pricing: {exc}')
-            actions.notice(f'价格同步未完成：{exc}；保留原有价格。', 'warn')
-    legacy = Path.home()/'.local/share/opencode/reports/ocstats-ledger.db'
-    if legacy.is_file() and not config.get('legacy_migrated'):
-        count = dashboard.migrate_legacy(legacy, ledger, device, config['device_name'])
-        config['legacy_migrated'] = True
-        actions.notice(f'旧台账已合入 {count} 条，原文件保持不变。', 'ok')
-    db, collected, local_sessions = None, False, []
-    try:
-        db = discover(config)
-        if db is None and request_input:
-            db = request_input('source', core.DEFAULT_DB)
-        if db is None:
-            raise ValueError('未找到本机数据库，请运行 ocusage init --db PATH')
-        with core.source_connection(db) as source:
-            source.execute('BEGIN')
-            core.collect(source, ledger, device, config['device_name'])
-            collected = True
+    with timings.stage('setup'):
+        if config.get('price_sync_file') and not config.get('active_price_file'):
             try:
-                dashboard.refresh_metadata(source, ledger)
-                local_sessions = dashboard.current_sessions(source)
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                errors.append(f'collect: 会话信息更新失败：{exc}')
-                actions.notice(f'用量已保存，但会话信息更新失败：{exc}', 'warn')
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        errors.append(f'collect: {exc}')
-        actions.notice(f'采集未完成：{exc}；仍展示已保存历史。', 'warn')
-        if db is not None:
-            actions.notice(f'本次源数据库：{db.resolve()}')
-    if db is not None and db.is_file():
-        config['db'] = str(db.resolve())
-    core.atomic_json(config_path, config)
-    local_after = state(ledger)
-    collection_path = state_path(home, 'collection-status.json')
-    previous = json.loads(collection_path.read_text(encoding='utf-8')) if collection_path.exists() else {}
-    now = datetime.now(timezone.utc).isoformat()
-    core.atomic_json(collection_path, dict(ok=collected, checked_at=now,
-        last_success=now if collected else previous.get('last_success')))
-    local_added, local_changed = changes(before, local_after)
-    paths = list(inbox(home).glob('*.snapshot.json')) + list((home/'imports').glob('*.snapshot.json'))
-    if config.get('exchange'):
-        paths += [p for p in Path(config['exchange']).glob('*.snapshot.json') if p.name != f'{device}.snapshot.json']
-    skipped = failures = metadata_updated = 0
-    unique = {}
-    for path in paths:
-        unique.setdefault(path.resolve(), path)
-    for saved in sorted(unique.values()):
+                from .prices import sync_file
+                count = sync_file(home, config['price_sync_file'], config.get('price_sync_mode', 'append'))
+                actions.notice(f'价格规则已同步：{count} 条。', 'ok')
+            except (ValueError, OSError) as exc:
+                errors.append(f'pricing: {exc}')
+                actions.notice(f'价格同步未完成：{exc}；保留原有价格。', 'warn')
+        legacy = Path.home()/'.local/share/opencode/reports/ocstats-ledger.db'
+        if legacy.is_file() and not config.get('legacy_migrated'):
+            count = dashboard.migrate_legacy(legacy, ledger, device, config['device_name'])
+            config['legacy_migrated'] = True
+            actions.notice(f'旧台账已合入 {count} 条，原文件保持不变。', 'ok')
+    db, collected, local_sessions = None, False, []
+    with timings.stage('collect'):
         try:
-            data = core.read_snapshot(saved)
-            if config.get('exchange') and saved.resolve().parent == Path(config['exchange']).resolve() and data['device'] == device:
-                skipped += 1
-                continue
-            if sync.receive(home, data, saved, check_only=True):
-                skipped += 1
-                sync.consume(home, saved)
-                continue
-            aliases = config.setdefault('device_aliases', {})
-            if data['version'] == 1 and data['device'] not in aliases:
-                aliases[data['device']] = request_input('legacy', data) if request_input else data['device']
-            merged = sync.accept(home, saved, data, ledger, aliases.get(data['device']) if data['version'] == 1 else None)
-            metadata_updated += merged['metadata_updated']
-            config.pop('processed_snapshots', None)
-            core.atomic_json(config_path, config)
+            db = discover(config)
+            if db is None and request_input:
+                db = request_input('source', core.DEFAULT_DB)
+            if db is None:
+                raise ValueError('未找到本机数据库，请运行 ocusage init --db PATH')
+            with core.source_connection(db) as source:
+                source.execute('BEGIN')
+                core.collect(source, ledger, device, config['device_name'])
+                collected = True
+                try:
+                    dashboard.refresh_metadata(source, ledger)
+                    from .reporting import report_settings
+                    local_sessions = dashboard.current_sessions(source, report_settings(home))
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    errors.append(f'collect: 会话信息更新失败：{exc}')
+                    actions.notice(f'用量已保存，但会话信息更新失败：{exc}', 'warn')
         except (ValueError, OSError, sqlite3.Error) as exc:
-            failures += 1
-            errors.append(f'import {saved.name}: {exc}')
-            actions.notice(f'快照未合入：{saved.name} · {exc}；请保留源文件后重试。', 'warn')
-    added, changed = changes(local_after, state(ledger))
-    if config.get('exchange'):
-        try:
-            sync.read_heartbeats(home, config['exchange'])
-        except (OSError, ValueError) as exc:
-            errors.append(f'import: 设备状态读取失败：{exc}')
-            actions.notice(f'设备状态读取失败：{exc}；已合并用量保留。', 'warn')
+            errors.append(f'collect: {exc}')
+            actions.notice(f'采集未完成：{exc}；仍展示已保存历史。', 'warn')
+            if db is not None:
+                actions.notice(f'本次源数据库：{db.resolve()}')
+        if db is not None and db.is_file():
+            config['db'] = str(db.resolve())
+        core.atomic_json(config_path, config)
+        collection_path = state_path(home, 'collection-status.json')
+        previous = json.loads(collection_path.read_text(encoding='utf-8')) if collection_path.exists() else {}
+        now = datetime.now(timezone.utc).isoformat()
+        core.atomic_json(collection_path, dict(ok=collected, checked_at=now,
+            last_success=now if collected else previous.get('last_success')))
+    with timings.stage('local_diff'):
+        local_added, local_changed = ledger_diff.changes()
+        ledger_diff.checkpoint()
+    with timings.stage('import'):
+        paths = list(inbox(home).glob('*.snapshot.json')) + list((home/'imports').glob('*.snapshot.json'))
+        if config.get('exchange'):
+            paths += [p for p in Path(config['exchange']).glob('*.snapshot.json') if p.name != f'{device}.snapshot.json']
+        skipped = failures = metadata_updated = 0
+        unique = {}
+        for path in paths:
+            unique.setdefault(path.resolve(), path)
+        for saved in sorted(unique.values()):
+            try:
+                data = core.read_snapshot(saved)
+                if config.get('exchange') and saved.resolve().parent == Path(config['exchange']).resolve() and data['device'] == device:
+                    skipped += 1
+                    continue
+                if sync.receive(home, data, saved, check_only=True):
+                    skipped += 1
+                    sync.consume(home, saved)
+                    continue
+                aliases = config.setdefault('device_aliases', {})
+                if data['version'] == 1 and data['device'] not in aliases:
+                    aliases[data['device']] = request_input('legacy', data) if request_input else data['device']
+                merged = sync.accept(home, saved, data, ledger, aliases.get(data['device']) if data['version'] == 1 else None)
+                metadata_updated += merged['metadata_updated']
+                config.pop('processed_snapshots', None)
+                core.atomic_json(config_path, config)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                failures += 1
+                errors.append(f'import {saved.name}: {exc}')
+                actions.notice(f'快照未合入：{saved.name} · {exc}；请保留源文件后重试。', 'warn')
+        added, changed = ledger_diff.changes()
+    with timings.stage('publish'):
+        if config.get('exchange'):
+            try:
+                sync.read_heartbeats(home, config['exchange'])
+            except (OSError, ValueError) as exc:
+                errors.append(f'import: 设备状态读取失败：{exc}')
+                actions.notice(f'设备状态读取失败：{exc}；已合并用量保留。', 'warn')
     config['pending_snapshots'] = config['last_failures'] = failures
     core.atomic_json(config_path, config)
     if not ledger.is_file():
         actions.notice('尚无可用台账，本次不生成报告或导出。请修复源数据库读取问题后重新刷新。', 'warn')
         result = dict(ok=False, errors=errors, records=0, at=datetime.now(timezone.utc).isoformat())
-        core.atomic_json(state_path(home, 'last-sync.json'), result)
-        return result
+        return _finish_refresh(result, home, timings)
     if config.get('exchange'):
-        try:
-            sync.publish(home, ledger, device, config)
-            actions.notice(f"已发布{'全部历史' if config.get('relay_history') else '本机来源'}快照 · {'含标题/路径，请仅用于可信设备' if config.get('sync_metadata') else '仅用量'}；云盘传输待同步工具确认。", 'ok')
-        except (ValueError, OSError, sqlite3.Error) as exc:
-            errors.append(f'export: {exc}')
-            actions.notice(f'发布失败：{exc}；继续生成本地报告。', 'warn')
+        with timings.stage('publish'):
+            try:
+                sync.publish(home, ledger, device, config)
+                actions.notice(f"已发布{'全部历史' if config.get('relay_history') else '本机来源'}快照 · {'含标题/路径，请仅用于可信设备' if config.get('sync_metadata') else '仅用量'}；云盘传输待同步工具确认。", 'ok')
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                errors.append(f'export: {exc}')
+                actions.notice(f'发布失败：{exc}；继续生成本地报告。', 'warn')
     summary = [f'本机新增 {local_added} 条' if local_added else '本机无新增']
     for label, value in (('本机用量更新', local_changed), ('导入新增', added), ('导入用量更新', changed)):
         if value:
@@ -272,25 +364,22 @@ def refresh(config, device, home, request_input=None, open_report=None):
     if failures:
         summary.append(f'{failures} 份导入失败')
     actions.notice(' · '.join(summary), 'warn' if errors else 'ok')
-    try:
-        from .reference_costs import refresh as refresh_costs
-        from .reporting import report_settings
+    with timings.stage('reference_costs'):
         try:
-            providers = json.loads((Path.home()/'.config/opencode/opencode.json').read_text(encoding='utf-8')).get('providers', {})
-        except (OSError, ValueError):
-            providers = {}
-        refresh_costs(ledger, home, report_settings(home), providers)
-        from .prices import missing_models
-        missing = missing_models(home)
-        if missing:
-            actions.notice(f"参考费用缺价：{len(missing)} 个模型、{sum(g['messages'] for g in missing):,} 条消息、{sum(g['tokens'] for g in missing):,} token；合计仅包含已知费用。数据 → 模型参考价格 → p 补价。", 'warn')
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        errors.append(f'pricing: {exc}')
-        actions.notice(f'参考费用更新失败：{exc}', 'warn')
-    if actions.show_report(device, local_sessions, open_report=open_report) is None:
-        errors.append('report: 报告生成失败')
-    result = dict(ok=not errors, errors=errors, records=len(state(ledger)),
+            from .reference_costs import refresh as refresh_costs
+            from .reporting import report_settings
+            refresh_costs(ledger, home, report_settings(home), configured_providers())
+            from .prices import missing_models
+            missing = missing_models(home)
+            if missing:
+                actions.notice(f"参考费用缺价：{len(missing)} 个模型、{sum(g['messages'] for g in missing):,} 条消息、{sum(g['tokens'] for g in missing):,} token；合计仅包含已知费用。数据 → 模型参考价格 → p 补价。", 'warn')
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            errors.append(f'pricing: {exc}')
+            actions.notice(f'参考费用更新失败：{exc}', 'warn')
+    with timings.stage('report'):
+        if actions.show_report(device, local_sessions, open_report=open_report) is None:
+            errors.append('report: 报告生成失败')
+    result = dict(ok=not errors, errors=errors, records=ledger_diff.count(),
         imported=dict(added=added, updated=changed, metadata_updated=metadata_updated, skipped=skipped, failed=failures),
         at=datetime.now(timezone.utc).isoformat())
-    core.atomic_json(state_path(home, 'last-sync.json'), result)
-    return result
+    return _finish_refresh(result, home, timings)

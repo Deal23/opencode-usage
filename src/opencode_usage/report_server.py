@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 from . import sessions
 
@@ -66,6 +67,40 @@ def launch_session(item):
         subprocess.Popen([terminal, '-e', *command], start_new_session=True)
 
 
+def deletion_roots(items, selected):
+    """Collapse a selection to top-level branches without deleting a child twice."""
+    parents = {s['id']: s.get('parentID') for s in items}
+    roots = []
+    for selected_id in selected:
+        ancestor, seen = parents.get(selected_id), set()
+        while ancestor and ancestor not in seen and ancestor not in selected:
+            seen.add(ancestor)
+            ancestor = parents.get(ancestor)
+        if ancestor not in selected:
+            roots.append(selected_id)
+    return sorted(roots)
+
+
+def delete_sessions(items, selected, affected, recheck_each=True, on_delete=None):
+    """Shared prompt-free deletion workflow for terminal and browser callers."""
+    current = sessions.list_sessions()
+    if not selected <= {s['id'] for s in current} or sessions.descendants(current, selected) != affected:
+        raise ValueError('会话列表已变化，请重新选择。')
+    if affected & sessions.active_ids():
+        raise ValueError('会话已开始运行，未执行删除。')
+    roots = deletion_roots(current, selected)
+    for root in roots:
+        if recheck_each:
+            latest = sessions.list_sessions()
+            branch = sessions.descendants(current, {root})
+            if root not in {s['id'] for s in latest} or sessions.descendants(latest, {root}) != branch or branch & sessions.active_ids():
+                raise ValueError('会话状态已变化')
+        sessions.api('delete', sessions.path(root))
+        if on_delete is not None:
+            on_delete(root)
+    return roots
+
+
 def perform(action, data):
     items = sessions.list_sessions()
     if action in ('preview-batch-delete', 'batch-delete'):
@@ -83,29 +118,11 @@ def perform(action, data):
         expected = data.get('affected')
         if not isinstance(expected, list) or any(not isinstance(value, str) for value in expected) or set(expected) != affected:
             raise ValueError('会话列表已变化，请重新确认删除。')
-        current = sessions.list_sessions()
-        if not selected <= {s['id'] for s in current} or sessions.descendants(current, selected) != affected or affected & sessions.active_ids():
-            raise ValueError('会话状态已变化，请重新确认删除。')
-        parents = {s['id']: s.get('parentID') for s in current}
-        roots = []
-        for selected_id in selected:
-            ancestor, seen = parents.get(selected_id), set()
-            while ancestor and ancestor not in seen and ancestor not in selected:
-                seen.add(ancestor)
-                ancestor = parents.get(ancestor)
-            if ancestor not in selected:
-                roots.append(selected_id)
         done = []
-        for root in sorted(roots):
-            try:
-                latest = sessions.list_sessions()
-                branch = sessions.descendants(current, {root})
-                if root not in {s['id'] for s in latest} or sessions.descendants(latest, {root}) != branch or branch & sessions.active_ids():
-                    raise ValueError('会话状态已变化')
-                sessions.api('delete', sessions.path(root))
-                done.append(root)
-            except ValueError as exc:
-                raise ValueError(f'批量删除中止：{exc}。已完成 {len(done)} 项，请刷新会话后检查。') from exc
+        try:
+            delete_sessions(items, selected, affected, on_delete=done.append)
+        except ValueError as exc:
+            raise ValueError(f'批量删除中止：{exc}。已完成 {len(done)} 项，请刷新会话后检查。') from exc
         return None
     sid = data.get('id')
     item = next((s for s in items if s['id'] == sid), None)
@@ -132,13 +149,52 @@ def perform(action, data):
         expected = data.get('affected')
         if not isinstance(expected, list) or any(not isinstance(value, str) for value in expected) or set(expected) != affected:
             raise ValueError('会话列表已变化，请重新确认删除。')
-        current = sessions.list_sessions()
-        if sid not in {s['id'] for s in current} or sessions.descendants(current, {sid}) != affected or affected & sessions.active_ids():
-            raise ValueError('会话状态已变化，请重新确认删除。')
-        sessions.api('delete', sessions.path(sid))
+        delete_sessions(items, {sid}, affected, recheck_each=False)
     else:
         raise ValueError('未知操作。')
     return None
+
+
+_active_server = None
+_active_server_lock = threading.RLock()
+
+
+class ReportServerHandle(str):
+    """URL-compatible handle whose lifetime can be explicitly ended."""
+
+    def __new__(cls, url, server, thread):
+        handle = super().__new__(cls, url)
+        handle._server = server
+        handle._thread = thread
+        handle._stopped = False
+        return handle
+
+    @property
+    def url(self):
+        return str(self)
+
+    def stop(self):
+        with _active_server_lock:
+            global _active_server
+            if self._stopped:
+                return
+            self._stopped = True
+            if _active_server is self:
+                _active_server = None
+            if threading.current_thread() is self._thread:
+                threading.Thread(target=self._server.shutdown, daemon=True).start()
+            else:
+                self._server.shutdown()
+                self._server.server_close()
+                self._thread.join(timeout=2)
+
+    close = stop
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.stop()
 
 
 def start(report, refresh=None, settings=None, active=None, session_action=None):
@@ -164,8 +220,15 @@ def start(report, refresh=None, settings=None, active=None, session_action=None)
             return self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}'
 
         def do_GET(self):
-            if not self.valid_host() or self.path != '/':
+            parsed = urlsplit(self.path)
+            if not self.valid_host() or parsed.path not in ('/', '/report.html'):
                 return self.send(404, b'Not found')
+            # Keep the fragment-based bootstrap URL compatible. A query-token
+            # endpoint is available for callers that need authenticated GETs.
+            if parsed.path == '/report.html':
+                supplied = parse_qs(parsed.query).get('token', [''])[0]
+                if not supplied or not secrets.compare_digest(supplied, token):
+                    return self.send(403, b'Forbidden')
             try:
                 self.send(200, report.read_bytes(), 'text/html; charset=utf-8')
             except OSError:
@@ -211,5 +274,16 @@ def start(report, refresh=None, settings=None, active=None, session_action=None)
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return f'http://127.0.0.1:{server.server_port}/#{token}'
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    handle = ReportServerHandle(f'http://127.0.0.1:{server.server_port}/#{token}', server, thread)
+    with _active_server_lock:
+        global _active_server
+        if _active_server is not None:
+            _active_server.stop()
+        try:
+            thread.start()
+        except Exception:
+            server.server_close()
+            raise
+        _active_server = handle
+    return handle

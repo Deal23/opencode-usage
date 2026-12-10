@@ -51,6 +51,7 @@ jobs:
           (workspace / 'menu-config.json').write_text(json.dumps({'device': 'ci-device', 'device_name': 'CI', 'check_updates': False}), encoding='utf-8')
           PY
       - name: Smoke interactive entry point without network checks
+        shell: bash
         run: |
           python - <<'PY'
           import os

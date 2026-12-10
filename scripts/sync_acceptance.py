@@ -384,6 +384,10 @@ def run_acceptance():
 
 
 def main(argv=None):
+    # JSON diagnostics contain Chinese text; do not depend on the console code page.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Run the OCU 0.2.6 sync acceptance harness")
     parser.add_argument("--json", action="store_true", help="print the machine-readable report")
     args = parser.parse_args(argv)

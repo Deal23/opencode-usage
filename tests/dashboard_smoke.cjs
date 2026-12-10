@@ -2,7 +2,8 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const html = fs.readFileSync(process.argv[2], 'utf8');
+// Windows text streams may use CRLF; HTML semantics are identical.
+const html = fs.readFileSync(process.argv[2], 'utf8').replace(/\r\n/g, '\n');
 const inlineScript = html.match(/<script>\n([\s\S]*?)\n<\/script>/)?.[1];
 assert.ok(inlineScript, 'dashboard should contain one inline script');
 assert.equal((html.match(/<style>/g)||[]).length, 1, 'dashboard should contain one inline stylesheet');

@@ -10,6 +10,10 @@ from tempfile import TemporaryDirectory
 
 
 def main(argv=None):
+    # Keep JSON and diagnostics readable under Windows non-UTF-8 code pages.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--json', action='store_true', help='输出 JSON，适合脚本')
     args = parser.parse_args(argv)

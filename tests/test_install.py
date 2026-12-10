@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -152,6 +153,7 @@ class InstallerTests(unittest.TestCase):
                 (wheels / 'opencode_usage-1.2.3-py3-none-any.whl').write_bytes(b'wheel')
                 return tmp
             with patch.object(update, 'download_source', side_effect=download), \
+                 patch.object(update, 'os', SimpleNamespace(name='posix', environ=os.environ)), \
                  patch.object(update.subprocess, 'run') as run, \
                  patch.object(update, 'verify_installation', side_effect=OSError('version mismatch')), \
                  patch.object(update, 'clean_workspace') as clean, \
@@ -172,6 +174,7 @@ class InstallerTests(unittest.TestCase):
             def verify(wheel):
                 seen.append(wheel.is_file())
             with patch.object(update, 'download_source', side_effect=download), \
+                 patch.object(update, 'os', SimpleNamespace(name='posix', environ=os.environ)), \
                  patch.object(update.subprocess, 'run') as run, \
                  patch.object(update, 'verify_installation', side_effect=verify), \
                  patch.object(update, 'clean_workspace', return_value=None), \

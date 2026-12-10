@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -57,18 +58,25 @@ class SyncAcceptanceTests(unittest.TestCase):
         self.assertTrue(identity["ledger_unchanged"])
 
     def test_acceptance_script_runs_directly_and_emits_json(self):
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), "--json"],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        report = json.loads(result.stdout)
-        self.assertTrue(report["ok"])
-        self.assertEqual(set(report["scenarios"]), set(ACCEPTANCE.SCENARIOS))
+        for encoding in (None, "cp1252"):
+            with self.subTest(console_encoding=encoding):
+                env = dict(os.environ)
+                if encoding:
+                    env["PYTHONIOENCODING"] = encoding
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--json"],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env=env,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                report = json.loads(result.stdout)
+                self.assertTrue(report["ok"])
+                self.assertEqual(set(report["scenarios"]), set(ACCEPTANCE.SCENARIOS))
 
 
 if __name__ == "__main__":

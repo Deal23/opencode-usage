@@ -1,32 +1,37 @@
 # OpenCode Usage
 
-[![CI](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml)
+[![测试状态](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml) · 当前版本 **0.2.9** · Python 3.9+ · Windows / macOS / Linux
 
-OpenCode Usage（OCU）在本机生成 OpenCode 用量报告。打开终端或网页看板，就能查看每个模型和会话用了多少 token，以及对应的参考费用。
-
-当前版本 **0.2.9** · Python 3.9+ · Windows / macOS / Linux · 无第三方运行时依赖
+OpenCode Usage（OCU）在本地汇总 OpenCode 的使用记录，可在终端或浏览器中查看各设备、模型和会话的 Token 用量与参考费用。运行时仅依赖 Python 标准库。
 
 ## 主要功能
 
-- **追踪用量**：分别统计输入、输出、推理和缓存 token。点击趋势图中的日期，可找出当天用量最高的会话。
-- **核对费用**：按供应商或模型筛选，对照原始美元费用和人民币参考估算；无法估价时标为「缺价」，而不是免费。
-- **合并多设备记录**：手动导入快照，或通过云盘交换。相同消息只计一次，仍可按设备查看；自动交换默认不带会话标题和项目路径。
-- **管理本机会话**：在终端或交互式看板里进入、重命名或批量删除会话。删除对话不会清除已采集的用量历史。
-- **留存报告与明细**：离线查看 HTML 或 Markdown 报告，导出 CSV 明细做分析。用量台账自动备份，可校验和恢复。
+| 功能 | 说明 |
+| --- | --- |
+| 用量分析 | 区分输入、输出、推理和缓存用量，展示每日趋势与活跃时段。选择日期可查看当日各会话的用量。 |
+| 费用对照 | 按供应商或模型查看原始费用（美元）与参考费用（人民币）。无法估价的记录标为“缺价”。 |
+| 跨设备汇总 | 手动导入或通过云盘交换快照，按消息去重并保留设备来源。自动交换默认不含会话标题和项目路径。 |
+| 会话管理 | 在终端或交互式网页看板中进入、重命名或批量删除本机会话。删除会话不会清除已采集的用量记录。 |
+| 离线报告 | 生成 HTML、Markdown 和纯文本报告，支持按需导出 CSV 明细。 |
+| 备份与恢复 | 自动备份用量台账，可在不改动当前数据的情况下校验备份并演练恢复。 |
 
 ## 快速开始
 
-1. **安装**：[下载源码 ZIP](https://github.com/Deal23/opencode-usage/archive/refs/heads/main.zip) 并解压，在 `install.py` 所在目录运行 `python3 install.py`（Windows：`py -3 install.py`）。
-2. **看报告**：新开终端运行 `ocu` → `1` 刷新 → `v` 打开网页看板，或 `t` 查看终端报告。
+1. [下载源码 ZIP](https://github.com/Deal23/opencode-usage/archive/refs/heads/main.zip) 并解压，在 `install.py` 所在目录运行安装命令：
+   - **macOS / Linux**：`python3 install.py`
+   - **Windows**：`py -3 install.py`
+2. 在新终端运行 `ocu`，选择 `1` 刷新数据，再选择 `v`（网页看板）或 `t`（终端报告）。
 
 ## 看板预览
 
-**终端面板**
+### 终端面板
 
-![OCU 终端主菜单：刷新、数据、会话与设置](docs/images/terminal.svg)
+![终端主菜单中的刷新、数据、会话与设置入口](docs/images/terminal.svg)
 
-**网页看板**
+### 网页看板
 
-![OCU 网页看板：每日用量趋势与模型分布](docs/images/dashboard.png)
+![网页看板中的每日用量趋势与模型分布](docs/images/dashboard.png)
 
-[使用指南](docs/QUICKSTART.md) · [安装与更新](docs/INSTALLATION.md) · [数据与备份](docs/DATA_FLOW.md) · [命令行与价格设置](docs/AUTOMATION.md) · [更新日志](CHANGELOG.md)
+## 相关文档
+
+[使用指南](docs/QUICKSTART.md) · [安装与更新](docs/INSTALLATION.md) · [数据与备份](docs/DATA_FLOW.md) · [自动化与价格设置](docs/AUTOMATION.md) · [更新日志](CHANGELOG.md)

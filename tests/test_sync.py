@@ -155,6 +155,42 @@ class SyncTests(unittest.TestCase):
             menu.settings_action(self.home, config, 'local', '7')
         self.assertEqual(config['backup_keep'], 8)
 
+    def test_terminal_backup_compression_toggles_only_new_backup_preference(self):
+        config = {'device_name': 'local', 'backup_keep': 8, 'compress_exports': True, 'compress_snapshots': False}
+        path = self.home/'menu-config.json'
+        core.atomic_json(path, config)
+        original = path.read_bytes()
+        core.store([self.row], self.ledger)
+        existing = menu.safety.backup(self.home, 'fixture')
+        self.assertEqual(existing.suffix, '.db')
+        old_contents = existing.read_bytes()
+        for operation, expected in [('0', False), ('z', True), ('z', False)]:
+            with self.subTest(operation=operation, expected=expected):
+                with patch.object(menu, 'prompt', side_effect=['5', '3', operation, '0', '0']), patch('sys.stdout', io.StringIO()) as output:
+                    menu.settings_menu(self.home, config, 'local')
+                self.assertIn('[z] 压缩新台账备份', output.getvalue())
+                self.assertIn('旧版 OCU 无法恢复压缩备份', output.getvalue())
+                if operation == '0':
+                    self.assertEqual(path.read_bytes(), original)
+                saved = menu.configuration(self.home)
+                self.assertIs(saved.get('compress_backups', False), expected)
+                self.assertEqual(saved, config)
+                self.assertIs(saved['compress_exports'], True)
+                self.assertIs(saved['compress_snapshots'], False)
+                self.assertEqual(saved['backup_keep'], 8)
+                self.assertEqual(menu.safety.backups(self.home), [existing])
+                self.assertEqual(existing.read_bytes(), old_contents)
+
+    def test_file_config_rejects_non_boolean_backup_compression(self):
+        path = self.home/'menu-config.json'
+        for invalid in ('false', 0, 1, None):
+            with self.subTest(value=invalid):
+                core.atomic_json(path, {'compress_backups': invalid, 'compress_exports': True})
+                before = path.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'compress_backups'):
+                    menu.configuration(self.home)
+                self.assertEqual(path.read_bytes(), before)
+
     def test_empty_inbox_cleanup_permission_error_is_nonfatal(self):
         from opencode_usage.workspace import organize_inbox
         (self.home/'imports').mkdir()
@@ -249,7 +285,8 @@ class SyncTests(unittest.TestCase):
     def test_backup_help_explains_portable_data(self):
         from opencode_usage.help import ADVANCED
         text = ' '.join(ADVANCED['3'][1])
-        for term in ('ledger.db', '价格文件', 'report-settings.json', '独立身份'):
+        for term in ('ledger.db', '价格文件', 'report-settings.json', '独立身份', '压缩新台账备份',
+                     '旧版 OCU 无法恢复压缩备份', '不转换已有 .db 备份', '保留份数轮换'):
             self.assertIn(term, text)
 
     def test_web_price_file_selection_and_offline_recovery(self):
@@ -530,6 +567,27 @@ class SyncTests(unittest.TestCase):
         self.assertIn('本机数据库：异常', output.getvalue())
         self.assertIn('历史台账：正常', output.getvalue())
         self.assertNotIn('"checks"', output.getvalue())
+
+    def test_diagnostics_reports_storage_and_distinguishes_free_pages(self):
+        scale = {'ledger_bytes': 2 * 1024**2, 'ledger_free_bytes': 4096,
+                 'backup_count': 2, 'backup_bytes': 1024**3}
+        with patch('opencode_usage.automation.diagnose', return_value={'checks': [], 'scale': scale}), \
+                patch.object(menu, 'prompt', return_value='n'), patch('sys.stdout', io.StringIO()) as output:
+            menu.diagnostics(self.home, {})
+        text = output.getvalue()
+        self.assertIn('台账文件大小：2.0 MiB', text)
+        self.assertIn('SQLite 空闲整页：4.0 KiB', text)
+        self.assertIn('不代表可回收空间总量', text)
+        self.assertIn('台账备份：2 份 · 1.0 GiB', text)
+
+    def test_diagnostics_does_not_confuse_unavailable_storage_with_zero(self):
+        scale = {'ledger_bytes': None, 'ledger_free_bytes': None, 'backup_count': 0, 'backup_bytes': 0}
+        with patch('opencode_usage.automation.diagnose', return_value={'checks': [], 'scale': scale}), \
+                patch.object(menu, 'prompt', return_value='n'), patch('sys.stdout', io.StringIO()) as output:
+            menu.diagnostics(self.home, {})
+        self.assertNotIn('SQLite 空闲整页', output.getvalue())
+        self.assertNotIn('台账文件大小', output.getvalue())
+        self.assertIn('台账备份：0 份 · 0 字节', output.getvalue())
 
     def test_cli_report_reads_once_and_merges_metadata_by_version_in_either_order(self):
         from opencode_usage.dashboard import metadata_schema

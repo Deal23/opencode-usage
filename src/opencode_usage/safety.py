@@ -1,5 +1,6 @@
 """Bounded, consistent ledger backups, verification, and explicit restore."""
-from contextlib import closing
+from collections import OrderedDict
+from contextlib import closing, ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,21 +9,39 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
+from threading import Lock
 from uuid import uuid4
 
-from . import core
+from . import backup_gzip, core
+from .interaction import compression_enabled
 
 
 BACKUP_FORMAT = 'ocusage-ledger-backup'
-BACKUP_VERSION = 1
+BACKUP_VERSION = 1  # Plain .db metadata remains unchanged.
+GZIP_BACKUP_VERSION = 2
 _BACKUP_METADATA = '_ocusage_backup'
 _COUNTED_TABLES = ('usage', 'message_sources', 'session_meta', 'reference_costs')
+_AUTO_STEM = r'auto-[0-9]{8}T[0-9]{12}Z-[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?'
+_PLAIN_NAME = re.compile(_AUTO_STEM + r'\.db')  # Pre-0.2.6 names didn't have a UUID.
+_GZIP_NAME = re.compile(_AUTO_STEM + r'-[0-9a-f]{8}\.db\.gz')
+
+
+def _redirects_path(info):
+    # The Windows name-surrogate bit includes directory junctions (not reported
+    # as symlinks on Python 3.9), but not ordinary OneDrive cloud placeholders.
+    tag = getattr(info, 'st_reparse_tag', 0) or 0
+    return stat.S_ISLNK(info.st_mode) or bool(tag & 0x20000000)
 
 
 def _backup_folder(home):
     folder = Path(home)/'backups'
-    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return folder
+    if _redirects_path(info) or not stat.S_ISDIR(info.st_mode):
         raise ValueError('备份目录不可用')
     return folder
 
@@ -32,29 +51,48 @@ def _sidecar(path):
 
 
 def _require_regular(path, label):
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if _redirects_path(info) or not stat.S_ISREG(info.st_mode):
         raise ValueError(f'{label}必须是普通文件')
 
 
 def _validate_backup(path):
     _require_regular(path, '备份文件')
-    sidecar = _sidecar(path)
-    if sidecar.exists() or sidecar.is_symlink():
-        _require_regular(sidecar, '备份配置')
+    _require_regular(_sidecar(path), '备份配置')
+
+
+def _backup_paths(home):
+    folder = _backup_folder(home)
+    gz = (p for p in folder.glob('auto-*.db.gz') if _GZIP_NAME.fullmatch(p.name))
+    return sorted([*folder.glob('auto-*.db'), *gz], reverse=True)
 
 
 def backups(home):
-    folder = _backup_folder(home)
-    entries = sorted(folder.glob('auto-*.db'), reverse=True)
+    entries = _backup_paths(home)
     for path in entries:
         _validate_backup(path)
     return entries
 
 
-def _temporary(folder, prefix, suffix):
-    fd, name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=folder)
-    os.close(fd)
-    return Path(name)
+def _archive_state(path):
+    """Only a detached SQLite image is safe for immutable reads or pruning."""
+    wal, shm, journal = _sqlite_sidecars(path)
+    state = []
+    for item in (path, _sidecar(path), wal, shm, journal):
+        try:
+            s = item.lstat()
+        except FileNotFoundError:
+            state.append(None)
+            continue
+        if _redirects_path(s) or not stat.S_ISREG(s.st_mode):
+            raise ValueError(f'备份及其配套文件必须是普通文件：{item.name}')
+        if s.st_size and item in (wal, journal):
+            raise ValueError(f'备份有非空 WAL 或回滚日志，不能作为独立的 SQLite 副本：{item.name}')
+        state.append((s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+    return tuple(state)
 
 
 def _cleanup(paths):
@@ -103,87 +141,126 @@ def _counts(connection):
     }
 
 
-def _json_temp(folder, prefix, value):
-    path = _temporary(folder, prefix, '.tmp.json')
-    try:
-        with path.open('w', encoding='utf-8') as stream:
-            json.dump(value, stream, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-            stream.flush()
-            os.fsync(stream.fileno())
-    except Exception:
-        _cleanup([path])
-        raise
-    return path
+def _write_sidecar(path, value):
+    path.touch(mode=0o600, exist_ok=False)
+    with path.open('w', encoding='utf-8') as stream:
+        json.dump(value, stream, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
-def _validate_metadata(metadata):
+def _is_sha256(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F]{64}', value) is not None
+
+
+def _validate_metadata(metadata, compressed):
     if (not isinstance(metadata, dict)
             or metadata.get('format') != BACKUP_FORMAT
             or type(metadata.get('version')) is not int
-            or metadata['version'] != BACKUP_VERSION
-            or not isinstance(metadata.get('sha256'), str)
-            or re.fullmatch(r'[0-9a-fA-F]{64}', metadata['sha256']) is None):
+            or metadata['version'] != (GZIP_BACKUP_VERSION if compressed else BACKUP_VERSION)
+            or not _is_sha256(metadata.get('sha256'))):
         raise ValueError('备份校验配置格式无效')
     counts = metadata.get('counts')
     if (not isinstance(counts, dict) or set(counts) != set(_COUNTED_TABLES)
             or any(type(counts[table]) is not int or counts[table] < 0 for table in _COUNTED_TABLES)):
         raise ValueError('备份记录数量配置无效')
-    return dict(metadata, sha256=metadata['sha256'].lower(), counts=dict(counts))
+    metadata = dict(metadata, sha256=metadata['sha256'].lower(), counts=dict(counts))
+    if compressed:
+        if (metadata.get('compression') != 'gzip' or not _is_sha256(metadata.get('uncompressed_sha256'))
+                or any(type(metadata.get(k)) is not int or metadata[k] <= 0 for k in ('bytes', 'uncompressed_bytes'))
+                or not isinstance(metadata.get('filename'), str) or not _GZIP_NAME.fullmatch(metadata['filename'])):
+            raise ValueError('gzip 备份校验配置格式无效')
+        metadata['uncompressed_sha256'] = metadata['uncompressed_sha256'].lower()
+    return metadata
 
 
 def _read_sidecar(path):
     """Read legacy config-only sidecars and new checksum metadata sidecars."""
     sidecar = _sidecar(path)
+    compressed = path.suffix.lower() == '.gz'
     if not sidecar.exists() and not sidecar.is_symlink():
+        if compressed:
+            raise ValueError('gzip 备份缺少配套的 .db.json 校验配置')
         return {}, None
     _require_regular(sidecar, '备份配置')
     try:
         config = json.loads(sidecar.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f'备份配置无法读取：{exc}') from exc
     if not isinstance(config, dict):
         raise ValueError('备份配置格式无效')
     if _BACKUP_METADATA not in config:
+        if compressed:
+            raise ValueError('gzip 备份缺少配套的 v2 校验配置')
         return config, None
-    return config, _validate_metadata(config[_BACKUP_METADATA])
+    metadata = _validate_metadata(config[_BACKUP_METADATA], compressed)
+    if compressed and metadata['filename'] != path.name:
+        raise ValueError('gzip 备份文件名与配套校验配置不匹配')
+    return config, metadata
 
 
-def _sha256(path):
-    digest = hashlib.sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(chunk)
+def _stream_sha256(stream, prefix=b''):
+    digest = hashlib.sha256(prefix)
+    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+        digest.update(chunk)
     return digest.hexdigest()
 
 
-def verify_backup(path):
-    """Return a read-only verification report; invalid backups never raise.
+def _sha256(path):
+    with path.open('rb') as stream:
+        return _stream_sha256(stream)
 
-    New backups carry SHA256 and table counts in their JSON sidecar. Legacy
-    backups without that metadata remain restorable after SQLite integrity,
-    schema, and count validation.
-    """
-    path = Path(path)
+
+def _open_image(path):
+    # Backup images are self-contained. Never create/consume an unverified
+    # -wal or -shm beside an archive. Live ledgers still use core.readonly().
+    return sqlite3.connect(path.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)
+
+
+def _verify_backup(path, image=None):
+    """If requested, leave the exact verified SQLite bytes in a private stage file."""
+    compressed = path.suffix.lower() == '.gz'
     result = dict(path=str(path), ok=False, format=None, sha256=None,
+                  compression='gzip' if compressed else 'none', bytes=None,
                   checksum_ok=None, integrity_ok=None, schema_ok=None,
                   counts_ok=None, counts={}, error=None)
     try:
+        stamp = _archive_state(path)
         _require_regular(path, '备份文件')
         if not path.exists():
             raise ValueError('备份文件不存在')
         _, metadata = _read_sidecar(path)
         result['format'] = 'sha256' if metadata is not None else 'legacy'
-
-        actual = _sha256(path)
-        result['sha256'] = actual
+        result['bytes'] = path.stat().st_size
         if metadata is not None:
             result['checksum_ok'] = False
-            if actual != metadata['sha256']:
-                raise ValueError('备份 SHA256 校验和不匹配')
-            result['checksum_ok'] = True
+        if compressed:
+            limit = backup_gzip.limit_bytes()
+            backup_gzip.check_size(metadata['uncompressed_bytes'], limit)
+            if result['bytes'] != metadata['bytes']:
+                raise ValueError('gzip 备份文件字节数与声明不一致')
 
-        with closing(core.readonly(path)) as connection:
+        actual = result['sha256'] = _sha256(path)
+        if metadata is not None and actual != metadata['sha256']:
+            raise ValueError('备份 SHA256 校验和不匹配')
+        with ExitStack() as stack:
+            if compressed:
+                if image is None:
+                    folder = stack.enter_context(tempfile.TemporaryDirectory(prefix='ocu-backup-verify-'))
+                    image = Path(folder)/'image.db'
+                digest = backup_gzip.expand(path, metadata['uncompressed_bytes'], limit, image)
+                if digest != metadata['uncompressed_sha256'] or _sha256(image) != digest:
+                    raise ValueError('备份 SQLite SHA256 校验和不匹配')
+                result.update(uncompressed_sha256=digest, uncompressed_bytes=image.stat().st_size,
+                              filename=metadata['filename'])
+            elif image is not None:
+                shutil.copyfile(path, image)
+                if _sha256(image) != actual:
+                    raise ValueError('备份在校验期间发生变化')
+            if metadata is not None:
+                result['checksum_ok'] = True
             result['integrity_ok'] = False
+            connection = stack.enter_context(closing(_open_image(image or path)))
             if not _integrity_ok(connection):
                 raise ValueError('备份完整性检查失败')
             result['integrity_ok'] = True
@@ -199,17 +276,19 @@ def verify_backup(path):
                 raise ValueError('备份记录数量与校验配置不一致')
             result['counts_ok'] = True
 
-        # Detect a file replaced or modified while SQLite was inspecting it.
-        after = _sha256(path)
-        if after != actual:
+        if _archive_state(path) != stamp or (image is None and _sha256(path) != actual):
             if metadata is not None:
                 result['checksum_ok'] = False
             raise ValueError('备份在校验期间发生变化')
-        result['sha256'] = after
         result['ok'] = True
     except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
         result['error'] = str(exc)
     return result
+
+
+def verify_backup(path):
+    """Return a read-only report. Only plain .db can use the no-checksum legacy format."""
+    return _verify_backup(Path(path))
 
 
 # Short public spelling for callers that already use safety.backup/restore.
@@ -219,15 +298,171 @@ verify = verify_backup
 def verify_all(home):
     # List directly so one malformed sidecar is reported as a failed backup
     # instead of preventing the rest of the batch from being checked.
-    folder = _backup_folder(home)
-    return [verify_backup(path) for path in sorted(folder.glob('auto-*.db'), reverse=True)]
+    return [verify_backup(path) for path in _backup_paths(home)]
 
 
-def _require_verified(path):
-    report = verify_backup(path)
+def _require_verified(path, image):
+    report = _verify_backup(path, image)
     if not report['ok']:
         raise ValueError(f"备份验证失败，未恢复：{report['error'] or '未知错误'}")
     return report
+
+
+def _portable_journal(connection):
+    # Some SQLite builds cannot open a WAL-mode DB read-only without -wal/-shm.
+    # Change only the private image, never the live or selected database.
+    if connection.execute('PRAGMA journal_mode=DELETE').fetchone() != ('delete',):
+        raise ValueError('无法生成不依赖 WAL 的独立台账副本')
+
+
+def _snapshot(ledger, image, limit):
+    image.touch(mode=0o600, exist_ok=False)
+    with closing(core.readonly(ledger)) as source, closing(sqlite3.connect(image)) as target:
+        if limit is not None:
+            # Bind this preflight to the same read snapshot (including WAL) as
+            # the backup API, before allocating an oversized temporary database.
+            source.execute('BEGIN')
+            pages = source.execute('PRAGMA page_count').fetchone()[0]
+            backup_gzip.check_size(pages * source.execute('PRAGMA page_size').fetchone()[0], limit)
+        source.backup(target)
+        target.commit()
+        _portable_journal(target)
+    # Check the detached bytes we will actually publish, not a connection
+    # which could still see uncheckpointed pages outside the main image.
+    _archive_state(image)
+    with closing(_open_image(image)) as saved:
+        if not _integrity_ok(saved) or not _schema_ok(saved):
+            raise ValueError('备份完整性或台账结构检查失败，已停止写入')
+        return _counts(saved)
+
+
+def _build_artifact(ledger, artifact, limit):
+    image = artifact if limit is None else artifact.parent/'image.db'
+    counts = _snapshot(ledger, image, limit)
+    digest = _sha256(image)
+    if limit is None:
+        return dict(format=BACKUP_FORMAT, version=BACKUP_VERSION, sha256=digest, counts=counts)
+
+    size = image.stat().st_size
+    artifact.touch(mode=0o600, exist_ok=False)
+    backup_gzip.compress(image, artifact, size, limit)
+    metadata = dict(format=BACKUP_FORMAT, version=GZIP_BACKUP_VERSION, compression='gzip',
+                    filename=artifact.name, sha256=_sha256(artifact), bytes=artifact.stat().st_size,
+                    uncompressed_sha256=digest, uncompressed_bytes=size, counts=counts)
+    # Reading the finished gzip through EOF validates its CRC and every byte of
+    # the SQLite image already checked above. No second full-size temp DB here.
+    if backup_gzip.expand(artifact, size, limit) != digest:
+        raise ValueError('gzip 备份与 SQLite 副本的 SHA256 校验和不匹配，未发布')
+    return metadata
+
+
+# Only fully verified *positive* results enter this bounded, process-local LRU.
+# A miss (including an edit, replacement or restart) confers no authority to prune.
+_VERIFIED_KEEPERS = OrderedDict()
+_KEEPER_LOCK = Lock()
+
+
+def _rotation_fields(metadata):
+    if metadata is None:
+        return ()
+    fields = (metadata['sha256'], tuple(metadata['counts'][table] for table in _COUNTED_TABLES))
+    if metadata['version'] == GZIP_BACKUP_VERSION:
+        fields += (metadata['bytes'], metadata['uncompressed_sha256'], metadata['uncompressed_bytes'])
+    return fields
+
+
+def _keeper_checksum(path, stamp, fields, verified=None):
+    key = path.absolute(), stamp, fields
+    with _KEEPER_LOCK:
+        if verified is not None:
+            _VERIFIED_KEEPERS[key] = verified
+        checksum = _VERIFIED_KEEPERS.get(key)
+        if checksum is not None:
+            _VERIFIED_KEEPERS.move_to_end(key)
+            if len(_VERIFIED_KEEPERS) > 128:
+                _VERIFIED_KEEPERS.popitem(last=False)
+        return checksum
+
+
+def _rotation_candidate(path):
+    """Cheap eligibility filter, NOT proof that this restore point is usable."""
+    compressed = path.suffix == '.gz'
+    if not (_GZIP_NAME if compressed else _PLAIN_NAME).fullmatch(path.name):
+        return None
+    try:
+        datetime.strptime(path.name.split('-', 2)[1], '%Y%m%dT%H%M%S%fZ')
+        stamp = _archive_state(path)
+        if stamp[0] is None:
+            return None
+        _, metadata = _read_sidecar(path)
+        if compressed:
+            if metadata['filename'] != path.name or metadata['bytes'] != path.stat().st_size:
+                return None
+            backup_gzip.check_size(metadata['uncompressed_bytes'], backup_gzip.limit_bytes())
+        if _unchanged(path, stamp):
+            return stamp, _rotation_fields(metadata)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _verified_keeper(path, stamp, fields):
+    checksum = _keeper_checksum(path, stamp, fields)
+    if checksum is not None:
+        # Stamps alone can't detect bit rot or same-stat replacements on all
+        # filesystems (e.g. Windows ctime). Check the artifact bytes once; an
+        # exact match plus the validated metadata needs no inflation/SQL scan.
+        try:
+            return _sha256(path) == checksum and _unchanged(path, stamp)
+        except OSError:
+            return False
+    report = verify_backup(path)
+    if not report['ok'] or not _unchanged(path, stamp):
+        return False
+    _keeper_checksum(path, stamp, fields, verified=report['sha256'])
+    return True
+
+
+def _unchanged(path, expected):
+    try:
+        return _archive_state(path) == expected
+    except (OSError, ValueError):
+        return False
+
+
+def _rotate(home, current, current_state, metadata, keep, protect):
+    current_fields = _rotation_fields(metadata)
+    _keeper_checksum(current, current_state, current_fields, verified=metadata['sha256'])
+    paths = _backup_paths(home)
+    if len(paths) <= keep:
+        return
+    protected = Path(protect).resolve() if protect is not None else None
+    candidates = []
+    for path in paths:
+        if path != current:
+            candidate = _rotation_candidate(path)
+            if candidate is not None:
+                candidates.append((path, *candidate))
+
+    if all(p.resolve() == protected for p, _, _ in candidates[keep - 1:]):
+        return  # There is no unprotected potential victim.
+    retained = [(current, current_state, current_fields)]  # Protect the new publication, regardless of clock order.
+    for index, (path, stamp, fields) in enumerate(candidates):
+        if len(retained) + len(candidates) - index <= keep:
+            return  # No deletion is possible; don't inflate any cold keepers just to count them.
+        if len(retained) < keep:
+            if _verified_keeper(path, stamp, fields):
+                retained.append((path, stamp, fields))
+        elif path.resolve() != protected and verify_backup(path)['ok']:
+            # Give each prospective deletion a fresh check, and recheck the
+            # keeper stamps and metadata after this potentially long operation.
+            if not all(_rotation_candidate(p) == (state, proof) for p, state, proof in retained):
+                raise ValueError('备份在轮换期间发生变化，未继续清理旧备份')
+            if _rotation_candidate(path) != (stamp, fields):
+                continue
+            path.unlink()
+            if stamp[1] is not None and _unchanged(path, (None, *stamp[1:])):
+                _sidecar(path).unlink(missing_ok=True)
 
 
 def backup(home, reason, keep=None, protect=None):
@@ -247,56 +482,44 @@ def backup(home, reason, keep=None, protect=None):
         keep = config.get('backup_keep', 5)
     if type(keep) is not int or not 1 <= keep <= 50:
         raise ValueError('备份保留份数必须为 1–50')
+    compressed = compression_enabled(config, 'compress_backups')
+    limit = backup_gzip.limit_bytes() if compressed else None
     safe_reason = re.sub(r'[^A-Za-z0-9._-]+', '-', str(reason)).strip('.-') or 'backup'
     folder = _backup_folder(home)
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc)
-    dest = folder/f"auto-{stamp:%Y%m%dT%H%M%S%fZ}-{safe_reason}-{uuid4().hex[:8]}.db"
+    suffix = '.db.gz' if compressed else '.db'
+    dest = folder/f"auto-{stamp:%Y%m%dT%H%M%S%fZ}-{safe_reason}-{uuid4().hex[:8]}{suffix}"
     sidecar = _sidecar(dest)
-    if dest.exists() or dest.is_symlink() or sidecar.exists() or sidecar.is_symlink():
+    if any(_archive_state(dest)):
         raise ValueError('备份目标已存在，未覆盖')
-    temp_db = _temporary(folder, '.' + dest.name + '-', '.tmp.db')
-    temp_json = None
-    published_db = published_json = False
-    try:
-        counts = None
-        with closing(core.readonly(ledger)) as source, closing(sqlite3.connect(temp_db)) as target:
-            source.backup(target)
-            target.commit()
-            if not _integrity_ok(target) or not _schema_ok(target):
-                raise ValueError('备份完整性或台账结构检查失败，已停止写入')
-            counts = _counts(target)
-        checksum = _sha256(temp_db)
-        metadata = dict(format=BACKUP_FORMAT, version=BACKUP_VERSION,
-                        sha256=checksum, counts=counts)
-        # Keep the historical config snapshot in the same JSON sidecar. The
-        # reserved metadata key is ignored by legacy config consumers.
-        sidecar_value = dict(config)
-        sidecar_value[_BACKUP_METADATA] = metadata
-        temp_json = _json_temp(folder, '.' + sidecar.name + '-', sidecar_value)
-        if dest.exists() or dest.is_symlink() or sidecar.exists() or sidecar.is_symlink():
+    with tempfile.TemporaryDirectory(dir=folder, prefix='.ocu-backup-') as temporary:
+        artifact = Path(temporary)/dest.name
+        metadata = _build_artifact(ledger, artifact, limit)
+        value = dict(config, **{_BACKUP_METADATA: metadata})
+        _write_sidecar(_sidecar(artifact), value)
+        if _read_sidecar(artifact)[0] != value:
+            raise ValueError('备份校验配置与台账副本不一致，未发布')
+        if any(_archive_state(dest)):
             raise ValueError('备份目标已存在，未覆盖')
-        os.replace(temp_db, dest)
-        published_db = True
-        os.replace(temp_json, sidecar)
-        published_json = True
-    except Exception:
-        _cleanup([temp_db, temp_json, *_sqlite_sidecars(temp_db)])
-        if published_db:
-            _cleanup([dest])
-        if published_json:
-            _cleanup([sidecar])
-        raise
-    # Retention is deliberately after a complete, validated publication.
-    old = backups(home)[max(1, keep):]
-    if protect is not None:
-        protected = Path(protect).resolve()
-        old = [path for path in old if path.resolve() != protected]
-    for path in old:
-        _validate_backup(path)
-    for path in old:
-        path.unlink(missing_ok=True)
-        _sidecar(path).unlink(missing_ok=True)
+        published_db = published_json = False
+        try:
+            os.replace(artifact, dest)
+            published_db = True
+            os.replace(_sidecar(artifact), sidecar)
+            published_json = True
+            # Only these exact verified bytes and sidecar can authorize pruning.
+            current_state = _archive_state(dest)
+            if (_read_sidecar(dest)[0] != value or _sha256(dest) != metadata['sha256']
+                    or not _unchanged(dest, current_state)):
+                raise ValueError('发布的备份与校验副本不一致，未清理旧备份')
+        except BaseException:
+            if published_db:
+                _cleanup([dest])
+            if published_json:
+                _cleanup([sidecar])
+            raise
+    _rotate(home, dest, current_state, metadata, keep, protect)
     return dest
 
 
@@ -314,8 +537,9 @@ def _quarantine_corrupt(ledger, folder):
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc)
     dest = folder/f"ledger-corrupt-{stamp:%Y%m%dT%H%M%S%fZ}-{uuid4().hex[:8]}.db"
+    # A pre-existing recovery point is not ours to remove on an O_EXCL collision.
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'wb') as target, ledger.open('rb') as source:
             shutil.copyfileobj(source, target)
             target.flush()
@@ -371,62 +595,61 @@ def _selected_backup(home, selected):
     return selected
 
 
-def restore(home, selected):
-    """Restore after explicit user confirmation; quarantine a corrupt current ledger.
+def _portable_restore_image(image, verified_digest):
+    """Normalize only the private copy of an older WAL-marked, detached image."""
+    with image.open('rb') as stream:
+        header = stream.read(100)
+    if header[18:20] == b'\x01\x01':
+        return  # All new backups are already portable; no extra full-file pass.
+    with closing(sqlite3.connect(image)) as db:
+        _portable_journal(db)
+    _archive_state(image)
+    with image.open('rb') as stream:
+        after = stream.read(100)
+        # SQLite may update journal versions (18:20), change counter (24:28),
+        # version-valid-for and writer version (92:100), but no other header or
+        # data bytes. Hash with the original header to prove that exactly.
+        if (len(after) != 100 or after[18:20] != b'\x01\x01'
+                or (after[:18], after[20:24], after[28:92]) != (header[:18], header[20:24], header[28:92])
+                or _stream_sha256(stream, header) != verified_digest):
+            raise ValueError('旧版 WAL 备份的独立副本校验失败，未恢复')
 
-    The selected backup is fully verified and copied in memory before the
-    current ledger is backed up or quarantined. Checksum mismatches and all
-    other validation failures stop before any workspace write.
-    """
+
+def restore(home, selected):
+    """Publish the verified private image, not a second read of the selected file."""
     home = Path(home)
     selected = _selected_backup(home, selected)
-    report = _require_verified(selected)
-    with closing(sqlite3.connect(':memory:')) as saved:
-        with closing(core.readonly(selected)) as source:
-            source.backup(saved)
-        saved.commit()
-        if _sha256(selected) != report['sha256']:
-            raise ValueError('备份在恢复过程中发生变化，未恢复')
-        if not _integrity_ok(saved) or not _schema_ok(saved):
-            raise ValueError('恢复副本完整性或台账结构检查失败，未写入')
-        if _counts(saved) != report['counts']:
-            raise ValueError('恢复副本记录数量不一致，未写入')
+    ledger = home/'ledger.db'
+    _require_regular(ledger, '台账文件')
+    folder = _backup_folder(home)
+    with tempfile.TemporaryDirectory(dir=home, prefix='.ledger-restore-') as temporary:
+        image = Path(temporary)/'image.db'
+        image.touch(mode=0o600, exist_ok=False)
+        selected_state = _archive_state(selected)
+        report = _require_verified(selected, image)
+        _portable_restore_image(image, report.get('uncompressed_sha256') or report['sha256'])
+        with image.open('r+b') as stream:
+            os.fsync(stream.fileno())  # Surface write failures before touching the current ledger.
+        if not _unchanged(selected, selected_state):
+            raise ValueError('备份在恢复期间发生变化，未恢复')
 
-        ledger = home/'ledger.db'
-        _require_regular(ledger, '台账文件')
-        folder = (home/'backups').resolve()
-        folder.mkdir(parents=True, exist_ok=True)
-        temp_db = _temporary(home, '.ledger-restore-', '.tmp.db')
-        moved = []
+        label = f'ledger-before-restore-{uuid4().hex}'
+        if ledger.exists() and _ledger_is_corrupt(ledger):
+            safety = _quarantine_corrupt(ledger, folder)
+            label = safety.stem
+        elif ledger.exists():
+            safety = backup(home, 'before-restore', protect=selected)
+        else:
+            safety = None
+        moved = _move_sidecars(ledger, folder, label)
         try:
-            with closing(sqlite3.connect(temp_db)) as target:
-                saved.backup(target)
-                target.commit()
-                if not _integrity_ok(target) or not _schema_ok(target):
-                    raise ValueError('恢复副本完整性或台账结构检查失败，未写入')
-                if _counts(target) != report['counts']:
-                    raise ValueError('恢复副本记录数量不一致，未写入')
-            if ledger.exists() and _ledger_is_corrupt(ledger):
-                safety = _quarantine_corrupt(ledger, folder)
-                label = safety.stem
-            elif ledger.exists():
-                safety = backup(home, 'before-restore', protect=selected)
-                label = f'ledger-before-restore-{uuid4().hex}'
-            else:
-                safety = None
-                label = f'ledger-before-restore-{uuid4().hex}'
-            moved = _move_sidecars(ledger, folder, label)
-            try:
-                os.replace(temp_db, ledger)
-            except Exception:
-                _restore_sidecars(moved)
-                moved = []
-                raise
-            return safety
-        finally:
-            # Sidecars from a successful restore remain quarantined beside the
-            # safety backup; failed publishes roll them back above.
-            _cleanup([temp_db, *_sqlite_sidecars(temp_db)])
+            if not _unchanged(selected, selected_state):
+                raise ValueError('备份在恢复期间发生变化，未恢复')
+            os.replace(image, ledger)
+        except BaseException:
+            _restore_sidecars(moved)
+            raise
+        return safety
 
 
 def _quote_identifier(name):
@@ -461,20 +684,26 @@ def drill(home, selected=None):
     """Verify and restore a backup copy in an isolated temporary workspace."""
     home = Path(home)
     selected = _selected_backup(home, selected)
-    report = _require_verified(selected)
     with tempfile.TemporaryDirectory(prefix='ocusage-restore-drill-') as temporary:
+        image = Path(temporary)/'verified.db'
+        selected_state = _archive_state(selected)
+        report = _require_verified(selected, image)
+        with closing(_open_image(image)) as original:
+            source_digest = _logical_digest(original)
+        image.unlink()
         workspace = Path(temporary)/'workspace'
         backup_folder = workspace/'backups'
         backup_folder.mkdir(parents=True)
         copied = backup_folder/selected.name
+        if not _unchanged(selected, selected_state):
+            raise ValueError('备份在恢复演练期间发生变化，未恢复')
         shutil.copyfile(selected, copied)
         source_sidecar = _sidecar(selected)
         if source_sidecar.exists() or source_sidecar.is_symlink():
             _require_regular(source_sidecar, '备份配置')
             shutil.copyfile(source_sidecar, _sidecar(copied))
-        copied_report = _require_verified(copied)
-        if copied_report['counts'] != report['counts']:
-            raise ValueError('恢复演练备份副本数量不一致')
+        if _sha256(copied) != report['sha256'] or not _unchanged(selected, selected_state):
+            raise ValueError('备份在恢复演练期间发生变化，未恢复')
 
         # A deliberately different current ledger proves the temporary restore
         # actually replaces data instead of merely opening the backup.
@@ -483,8 +712,7 @@ def drill(home, selected=None):
             'drill', 'drill-model', 999999, 1, 0, 0, 0, 0.0)))
         core.store([fixture], workspace/'ledger.db')
         safety = restore(workspace, copied)
-        with closing(core.readonly(copied)) as source, closing(core.readonly(workspace/'ledger.db')) as restored:
-            source_digest = _logical_digest(source)
+        with closing(core.readonly(workspace/'ledger.db')) as restored:
             restored_digest = _logical_digest(restored)
             restored_counts = _counts(restored)
         if restored_counts != report['counts']:

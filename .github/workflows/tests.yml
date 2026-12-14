@@ -31,6 +31,8 @@ jobs:
         run: python scripts/performance_baseline.py --quick
       - name: Smoke isolated backup restore drill
         run: python scripts/backup_restore_drill.py --json
+      - name: Smoke isolated gzip backup restore drill
+        run: python scripts/backup_restore_drill.py --gzip --json
       - name: Smoke isolated two-workspace sync acceptance
         run: python scripts/sync_acceptance.py
       - if: runner.os == 'Windows'

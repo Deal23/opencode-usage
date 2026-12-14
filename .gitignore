@@ -2,6 +2,8 @@ __pycache__/
 .DS_Store
 *.pyc
 *.db
+*.db.gz
+auto-*.db.json
 *.db-*
 *.sqlite*
 *.snapshot.json

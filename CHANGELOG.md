@@ -1,5 +1,13 @@
 # 变更说明
 
+## 0.2.8
+
+- 新增 `compress_backups`，默认关闭，只压缩新建的 SQLite 在线备份；不转换已有备份，与本地导出、交换快照的压缩开关独立。台账表结构不变，不自动清理历史消息。
+- 普通 `.db` 和压缩 `.db.gz` 备份共用原有 `backup_keep` 保留份数。旧 `.db` 与 `.json` 继续可用；`.db.gz` 必须配套保存同名 `.db.json`。0.2.7 及更早版本只识别普通台账备份。
+- `ocusage backup list`、`verify`、`drill` 支持两种格式。每份 gzip 备份默认最多展开 8 GiB，可用 `OCU_MAX_BACKUP_MIB`（正整数，单位 MiB）调整，不影响快照限制。
+- `ocusage doctor --json` 新增 `scale.ledger_free_bytes`，表示台账文件内 SQLite 可复用的页所占字节，不是磁盘剩余空间。
+- 新生成的离线 HTML 看板移除内嵌 JSON 的分隔空格。数据、筛选和离线明细不变，无需解压或重建台账。
+
 ## 0.2.7
 
 - 导出、导入和自动交换支持无损压缩快照 `.snapshot.json.gz`。OCU 使用 Python 标准库 `gzip` 读写快照；Windows 无需 `gzip.exe`、WSL 或 7-Zip。

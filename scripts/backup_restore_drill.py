@@ -16,6 +16,7 @@ def main(argv=None):
             stream.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--json', action='store_true', help='输出 JSON，适合脚本')
+    parser.add_argument('--gzip', action='store_true', help='在临时工作目录中演练 gzip 台账备份')
     args = parser.parse_args(argv)
     try:
         # Prefer the checkout beside this script when run without installation.
@@ -47,8 +48,10 @@ def main(argv=None):
                     row['message_id']: [{'id': 'drill-device', 'name': 'Drill Device'}]
                     for row in rows})
                 core.atomic_json(workspace/'menu-config.json', {
-                    'device_name': 'Restore Drill Fixture', 'backup_keep': 2})
+                    'device_name': 'Restore Drill Fixture', 'backup_keep': 2, 'compress_backups': args.gzip})
                 selected = safety.backup(workspace, 'drill')
+                if args.gzip and not selected.name.endswith('.db.gz'):
+                    raise ValueError('未生成所请求的 gzip 台账备份')
                 with closing(core.connect(ledger)) as connection, connection:
                     connection.execute("UPDATE usage SET input=999999 WHERE message_id='drill-message-1'")
 

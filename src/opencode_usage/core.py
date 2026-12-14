@@ -398,7 +398,8 @@ def _run_backup_command(a):
     if a.backup_command == 'list':
         entries = safety.backups(workspace)
         result = dict(ok=True, workspace=str(workspace), backups=[
-            dict(name=path.name, path=str(path), size=path.stat().st_size)
+            dict(name=path.name, path=str(path), size=path.stat().st_size,
+                 compression='gzip' if path.suffix == '.gz' else 'none')
             for path in entries])
     elif a.backup_command == 'verify':
         if a.selected is None:
@@ -429,7 +430,7 @@ def _run_backup_command(a):
         for item in result['backups']:
             if item['ok']:
                 counts = ', '.join(f'{table}={count}' for table, count in item['counts'].items())
-                kind = 'SHA256' if item['format'] == 'sha256' else '旧版（无校验和）'
+                kind = 'SHA256' if item['checksum_ok'] else '旧版（无校验和）'
                 print(f'校验通过 {item["path"]} · {kind} · {counts}')
             else:
                 print(f'校验失败 {item["path"]} · {item["error"]}')

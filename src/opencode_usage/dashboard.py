@@ -318,7 +318,10 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     kpis = [("总 token", token_display(total), f"{len(daily)} 个活跃日"), ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"), ("缓存读", token_display(cache), f"占总 token {cache/max(1,total)*100:.0f}%"), ("消息数", f"{len(rows):,}", f"{sum(1 for session in sessions.values() if session['total'] > 0)} 个会话"), ("参考花费", reference_cost, f"{missing} 条缺价，仅包含已知部分" if missing else "参考估算"), ("原记录费用", f"${sum(r['cost'] for r in rows):,.2f}", "原始美元值")]
     # The public payload keeps companion-report fields; the browser only needs one daily series.
     browser_payload = {key: value for key, value in payload.items() if key not in ('message_sources', 'activity_daily', 'pricing_version')}
-    values = dict(START=min(daily, default="无数据"), END=max(daily, default="无数据"), GENERATED=datetime.now(settings['tz']).strftime("%Y-%m-%d %H:%M"), FX=str(FX), MISSING=str(missing), DATA=json.dumps(browser_payload, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c"), KPIS="".join(f'<div class="kpi"><div class="k-label">{html.escape(k)}</div><div class="k-value">{html.escape(v)}</div><div class="k-sub">{html.escape(note)}</div></div>' for k, v, note in kpis))
+    # Drop only JSON separator whitespace, never spaces inside titles or paths.
+    browser_data = json.dumps(browser_payload, ensure_ascii=False, allow_nan=False,
+                              separators=(',', ':')).replace('<', '\\u003c')
+    values = dict(START=min(daily, default="无数据"), END=max(daily, default="无数据"), GENERATED=datetime.now(settings['tz']).strftime("%Y-%m-%d %H:%M"), FX=str(FX), MISSING=str(missing), DATA=browser_data, KPIS="".join(f'<div class="kpi"><div class="k-label">{html.escape(k)}</div><div class="k-value">{html.escape(v)}</div><div class="k-sub">{html.escape(note)}</div></div>' for k, v, note in kpis))
     template = _dashboard_asset("dashboard.html")
     # Keep the generated report self-contained while maintaining the browser
     # logic and styles as separate source assets.

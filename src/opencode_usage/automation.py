@@ -18,7 +18,7 @@ from .workspace import state_path, organize_state, inbox, snapshot_files
 REFRESH_TIMING_STAGES = ('backup', 'setup', 'collect', 'local_diff', 'import',
                          'publish', 'reference_costs', 'report', 'total')
 DIAGNOSE_TIMING_STAGES = ('source', 'ledger', 'exchange', 'backup', 'report', 'total')
-SCALE_METRIC_FIELDS = ('ledger_exists', 'ledger_bytes', 'ledger_rows',
+SCALE_METRIC_FIELDS = ('ledger_exists', 'ledger_bytes', 'ledger_rows', 'ledger_free_bytes',
                        'report_exists', 'report_html_bytes', 'backup_count', 'backup_bytes')
 
 
@@ -50,6 +50,18 @@ def _backup_scale(home):
         return None, None
 
 
+def _ledger_free_bytes(db):
+    """Whole pages SQLite can reuse, not an estimate of all unused space inside rows/pages."""
+    try:
+        page_size = db.execute('PRAGMA page_size').fetchone()[0]
+        pages = db.execute('PRAGMA freelist_count').fetchone()[0]
+        if type(page_size) is int and page_size > 0 and type(pages) is int and pages >= 0:
+            return page_size * pages
+    except (sqlite3.Error, TypeError, IndexError):
+        pass  # An unavailable optional metric should not fail doctor.
+    return None
+
+
 def diagnose(home, config):
     checks = []
     timings = profiling.StageTimer(DIAGNOSE_TIMING_STAGES)
@@ -69,12 +81,13 @@ def diagnose(home, config):
     scale['ledger_bytes'] = _regular_file_bytes(ledger)
     if ledger.exists() or ledger.is_symlink():
         with timings.stage('ledger'):
-            if not ledger.is_file():
+            if ledger.is_symlink() or not ledger.is_file():
                 checks.append(dict(name='ledger', ok=False, error='台账路径不是普通文件'))
             else:
                 try:
                     with core.source_connection(ledger) as db:
                         result = db.execute('PRAGMA quick_check').fetchone()
+                        scale['ledger_free_bytes'] = _ledger_free_bytes(db)
                         try:
                             rows = db.execute('SELECT COUNT(*) FROM usage').fetchone()[0]
                             if type(rows) is int and rows >= 0:

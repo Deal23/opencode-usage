@@ -1,3 +1,4 @@
+import json
 import re
 import shutil
 import subprocess
@@ -55,6 +56,29 @@ class DashboardAssetTests(unittest.TestCase):
             inline = re.search(r'<script>\n(.*?)\n</script>', rendered, re.S)
             self.assertIsNotNone(inline)
             self.assertEqual(inline.group(1), script.replace('@@DATA@@', embedded.group(1)))
+
+    def test_compact_offline_payload_preserves_values_and_script_escaping(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            ledger = home/'ledger.db'
+            page = home/'reports'/'report.html'
+            model = '模型  A, B: </script>'
+            rows = [dict(zip(core.FIELDS, (f'm-{i}', 's', i, 'intern', model, 5, 2, 0, 0, 0, 0)))
+                    for i in range(32)]
+            core.store(rows, ledger)
+            before = ledger.read_bytes()
+            payload = dashboard.render(ledger, page, local_sessions=[])
+            raw = re.search(r'let DATA = (.*);\nconst ORIGINAL = DATA;', page.read_text(encoding='utf-8')).group(1)
+            expected = {key: value for key, value in payload.items()
+                        if key not in ('message_sources', 'activity_daily', 'pricing_version')}
+            old = json.dumps(expected, ensure_ascii=False, allow_nan=False).replace('<', '\\u003c')
+            decoded = json.loads(raw)
+            self.assertEqual(decoded, json.loads(old))
+            self.assertEqual([r['model'] for r in decoded['rows']], [model] * len(rows))
+            self.assertIn('\\u003c/script>', raw)
+            self.assertNotIn('</script>', raw)
+            self.assertLess(len(raw.encode('utf-8')), len(old.encode('utf-8')))
+            self.assertEqual(ledger.read_bytes(), before)
 
     def test_wheel_contains_dashboard_assets_and_web_actions(self):
         with tempfile.TemporaryDirectory() as folder:

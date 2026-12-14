@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import actions, core, safety, update
+from .interaction import compression_enabled, save_backup_compression
 from .paths import local_path
 from .workspace import state_path
 
@@ -120,6 +121,9 @@ def settings_from_browser(context, action, data):
             after = sum(g['messages'] for g in prices.missing_models(home))
             rendered = actions.show_report(device, open_report=False)
             return {'message': f'价格已保存；补算 {before-after} 条，仍有 {after} 条缺价。' + ('报告已更新，请刷新页面。' if rendered is not None else '报告更新失败，请稍后刷新。')}
+        if action == 'backup-settings-save':
+            save_backup_compression(home, config, data.get('compress_backups'))
+            return {'message': '台账备份设置已保存。'}
         if action == 'backup-create':
             from .safety import backup
             path = backup(home, 'manual')
@@ -273,6 +277,7 @@ def settings_from_browser(context, action, data):
                 'check_updates': config.get('check_updates', True), 'exchange': config.get('exchange', ''), 'price_sync_file': config.get('price_sync_file', ''), 'price_sync_mode': config.get('price_sync_mode', 'append'),
                 'sync_metadata': config.get('sync_metadata', False), 'relay_history': config.get('relay_history', False),
                 'compress_snapshots': config.get('compress_snapshots', False), 'compress_exports': config.get('compress_exports', False),
+                'compress_backups': compression_enabled(config, 'compress_backups'),
                 'device_name': config.get('device_name', ''), 'db': config.get('db', ''),
                 'workspace': str(home.resolve()), 'price_path': config.get('active_price_file') or str(price_path(home, 'model-prices.json').resolve()), 'active_price_file': config.get('active_price_file', ''), 'export_dir': config.get('export_dir', '')}
     finally:

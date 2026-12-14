@@ -8,7 +8,15 @@ CLI `ocusage export --ledger <台账> --device <设备ID> --output <文件>` 同
 
 CLI 导出时由目标文件名决定是否压缩，例如 `ocusage export --ledger ledger.db --device <设备ID> --output usage.snapshot.json.gz`；`report` 可直接读取压缩快照。压缩不改变内容哈希、元数据隐私范围或去重规则。
 
-菜单配置中，`compress_exports` 控制本地自动命名的快照，`compress_snapshots` 控制本机向交换目录发布的快照；两项独立，均为布尔值，默认 `false`（普通 JSON）。接收方不必开启这两项：0.2.7 起自动识别 `.snapshot.json` 和 `.snapshot.json.gz`。旧版只识别前者，请先升级所有接收端，再在发布端启用交换压缩。
+`menu-config.json` 中的三个压缩开关相互独立，都是布尔值，默认 `false`：
+
+| 设置 | 开启后写入 | 默认写入 |
+|---|---|---|
+| `compress_exports` | 本地自动命名的快照 `.snapshot.json.gz` | `.snapshot.json` |
+| `compress_snapshots` | 本机向交换目录发布的快照 `.snapshot.json.gz` | `.snapshot.json` |
+| `compress_backups` | 新建的台账备份 `.db.gz`，配套 `.db.json` | `.db`，配套 `.json` |
+
+这些开关只决定写入格式。接收快照的设备从 0.2.7 起能直接读取 JSON 和 gzip；仍有更早版本接收时，请发布普通 JSON。读取压缩台账备份则需要 0.2.8 或以上，见[备份与恢复](DATA_FLOW.md#备份与恢复)。
 
 每台设备发布一份用量快照和一个小型 `.status.json` 心跳文件。格式和内容均未变时，每次发布只读回一次已有快照（gzip 只解压一次），不重写快照；心跳仍记录检查时间、最近成功采集时间及采集是否成功。接收方只将与已接收内容哈希一致的心跳关联到设备，不用心跳冒充数据已经传输成功。旧版无心跳设备仍按快照时间判断。
 

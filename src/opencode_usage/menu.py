@@ -9,7 +9,8 @@ from . import core
 from . import __version__, update
 from .shell import ensure_linux_path
 from .terminal import menu, notice, prompt, paint
-from .interaction import configuration, configured_providers, discover, identity, state, update_device_name, validate_source
+from .interaction import (compression_enabled, configuration, configured_providers, discover, identity,
+                          save_backup_compression, state, update_device_name, validate_source)
 from .sync import import_snapshot
 from .actions import show_report
 from . import actions, safety, web_actions
@@ -213,6 +214,13 @@ def preferences(home, config):
         core.atomic_json(home/'menu-config.json', config)
 
 
+def _size_label(size):
+    for unit, factor in (('GiB', 1024**3), ('MiB', 1024**2), ('KiB', 1024)):
+        if size >= factor:
+            return f'{size/factor:,.1f} {unit}'
+    return f'{size:,} 字节'
+
+
 def diagnostics(home, config):
     from .automation import diagnose, diagnostic_bundle
     from .sync import status as sync_status
@@ -225,6 +233,18 @@ def diagnostics(home, config):
         notice(f"{label}：{'正常' if check['ok'] else '异常 · ' + advice}", 'ok' if check['ok'] else 'warn')
     if not any(check['name'] == 'ledger' for check in result['checks']):
         notice('历史台账：尚未建立，首次刷新或导入后生成。')
+    scale = result.get('scale') or {}
+    if scale.get('ledger_bytes') is not None:
+        notice(f"台账文件大小：{_size_label(scale['ledger_bytes'])}")
+    if scale.get('ledger_free_bytes') is not None:
+        notice(f"SQLite 空闲整页：{_size_label(scale['ledger_free_bytes'])}（可供台账重用，不代表可回收空间总量）。")
+    backup = []
+    if scale.get('backup_count') is not None:
+        backup.append(f"{scale['backup_count']:,} 份")
+    if scale.get('backup_bytes') is not None:
+        backup.append(_size_label(scale['backup_bytes']))
+    if backup:
+        notice('台账备份：' + ' · '.join(backup))
     if not config.get('exchange'):
         notice('快照交换：未配置，可在设置中指定交换目录。')
     notice(f"交换范围：{'全部历史' if config.get('relay_history') else '本机来源'} · {'含标题/项目' if config.get('sync_metadata') else '仅用量'}")
@@ -269,11 +289,19 @@ def settings_action(home, config, device, setting):
                 db = ask_path('本机 OpenCode 数据库', config.get('db', core.DEFAULT_DB))
                 config['db'] = str(validate_source(db, schema=False))
             elif setting == '7':
+                compressed = compression_enabled(config, 'compress_backups')
                 files = safety.backups(home)
-                notice(f"自动备份 {len(files)} 份 · {sum(p.stat().st_size for p in files)/1048576:.1f} MiB · 保留最近 {config.get('backup_keep', 5)} 份")
+                notice(f"自动备份 {len(files)} 份 · {_size_label(sum(p.stat().st_size for p in files))} · 保留最近 {config.get('backup_keep', 5)} 份")
                 notice('换机请另存：ledger.db、当前价格文件（含旧价格文件）及 report-settings.json（如存在）。')
                 notice('自动备份不含价格和报表配置；共享价格文件可能在工作目录外。新设备请建立独立身份。')
-                operation = prompt('[b] 备份  [r] 恢复  [k] 保留份数  [0] 返回：').strip()
+                notice(f"[z] 压缩新台账备份：{'开（.db.gz）' if compressed else '关（.db）'}")
+                notice('仅影响新备份，不压缩 ledger.db，也不转换已有 .db 备份；两种格式合计按保留份数轮换。')
+                notice('无论开关状态，新版 OCU 都可列出并恢复 .db 和 .db.gz；旧版 OCU 无法恢复压缩备份。', 'warn')
+                operation = prompt('[b] 备份  [r] 恢复  [k] 保留份数  [z] 切换压缩  [0] 返回：').strip()
+                if operation == 'z':
+                    save_backup_compression(home, config, not compressed)
+                    notice(f"压缩新台账备份已{'关闭' if compressed else '开启'}。", 'ok')
+                    return False
                 if operation == 'k':
                     value = prompt('保留份数 1–50（回车保留）：').strip()
                     if value:

@@ -10,15 +10,29 @@ from . import core
 from .paths import local_path
 
 
+def compression_enabled(config, key):
+    enabled = config.get(key, False)
+    if type(enabled) is not bool:
+        raise ValueError(f'压缩设置 {key} 必须为 true 或 false')
+    return enabled
+
+
+def save_backup_compression(home, config, enabled):
+    """Commit the new-backup preference without changing existing artifacts."""
+    candidate = dict(config, compress_backups=enabled)
+    compression_enabled(candidate, 'compress_backups')
+    core.atomic_json(home/'menu-config.json', candidate)
+    config['compress_backups'] = enabled
+
+
 def configuration(home):
     """Read and normalize the shared menu/automation configuration."""
     path = home/'menu-config.json'
     data = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
     if not isinstance(data, dict):
         raise ValueError('菜单配置必须是 JSON 对象')
-    for key in ('compress_exports', 'compress_snapshots'):
-        if key in data and type(data[key]) is not bool:
-            raise ValueError(f'压缩设置 {key} 必须为 true 或 false')
+    for key in ('compress_exports', 'compress_snapshots', 'compress_backups'):
+        compression_enabled(data, key)
     for key in ('db', 'exchange'):
         if data.get(key):
             data[key] = str(local_path(data[key]))

@@ -9,7 +9,13 @@ ocusage sync --no-open --json
 ocusage doctor --json
 ```
 
-刷新结果的 `timings_ms` 会写入 `.state/last-sync.json` 和同步日志，阶段包括 `backup`、`setup`、`collect`、`local_diff`、`import`、`publish`、`reference_costs`、`report` 和 `total`。诊断结果包含源库、台账、备份与报告的检查耗时，以及 `scale` 中的台账/报告字节数、台账行数、备份数量与总字节数；指标读取失败不会把正常诊断变成失败。耗时用于趋势观察，不适合作为跨机器性能排名。
+刷新结果的 `timings_ms` 会写入 `.state/last-sync.json` 和同步日志，阶段包括 `backup`、`setup`、`collect`、`local_diff`、`import`、`publish`、`reference_costs`、`report` 和 `total`。诊断结果包含源库、台账、备份与报告的检查耗时。耗时用于趋势观察，不适合作为跨机器性能排名。
+
+`ocusage doctor --json` 的 `scale` 可区分以下几种占用；规模指标读取失败不会把正常诊断变成失败：
+
+- `ledger_bytes` 是 `ledger.db` 主文件大小（不含可能存在的 `-wal` 等辅助文件），`ledger_rows` 是台账消息数。`ledger_free_bytes` 是 SQLite 当前视图里可复用的空闲整页字节数（`freelist_count × page_size`），不是磁盘剩余空间，也不是保证能释放的空间，不要与文件大小相加。
+- `backup_count`、`backup_bytes` 分别是自动备份份数和备份文件实际字节数之和；混合保留时 `.db.gz` 按压缩后大小计算，不按展开大小计算。
+- `report_html_bytes` 是生成的 HTML 报告大小，不属于台账或备份。
 
 ## 合成台账基线
 
@@ -41,7 +47,7 @@ PYTHONPATH=src python3 scripts/performance_baseline.py --rows 100000 --rows 5000
 
 ### gzip 导出体积示例
 
-取 `synthetic_rows(10000)` 的 1 万条虚构消息，每条关联同一来源设备，导出本机来源（不含会话元数据）：
+以下是 0.2.7 快照压缩的既往合成实验，不是 0.2.8 台账备份的测量。实验取 `synthetic_rows(10000)` 的 1 万条虚构消息，每条关联同一来源设备，导出本机来源（不含会话元数据）：
 
 | 消息和会话 ID | 普通快照 | gzip 快照 | 减少 |
 |---|---:|---:|---:|
@@ -49,6 +55,16 @@ PYTHONPATH=src python3 scripts/performance_baseline.py --rows 100000 --rows 5000
 | 随机 128 位 ID（保持会话分组） | 3.60 MB | 0.75 MB | 79.2% |
 
 实际压缩率取决于 ID、来源和元数据；此结果仅指快照，不适用于台账或 HTML 报告。
+
+### 0.2.8 台账备份体积示例
+
+用 2 万条随机 128 位消息 ID 的合成用量、1,000 个会话、逐条设备来源和已冻结参考费用创建两个恢复点：普通 SQLite 副本为 **10,911,744 字节**，gzip 副本约 **3.64 MB**，节省约 **66.7%**（仅比较备份主体，不含配套 JSON）。压缩备份通过校验及临时恢复演练，源台账字节未变。实际效果取决于索引、重复字段和空页；该比例不是主库可直接缩小的比例。
+
+同样的数据，将 gzip 压缩等级从 6 提到 9，仅再节约约 **0.3%**，本机三次压缩的中位耗时约为原来的 **1.85 倍**，因此没有提高默认等级。台账不变时连续新建三份 gzip 备份，备份主体共约 **10.92 MB**，校验后的 SQLite 内容哈希完全相同；短时间内避免重复写入比调高压缩等级更值得验证。本版不合并这些恢复点。
+
+### 0.2.8 离线看板体积示例
+
+对 `synthetic_rows(20000)` 的 2 万条消息（同一来源设备），仅移除 HTML 内嵌 JSON 的分隔空格，整份报告由 **8.75 MB 减到 7.84 MB（约 10.4%）**。前后解码得到的浏览器数据完全相同；没有截断明细、删字段或压缩 HTML，仍可直接离线打开。
 
 ## 何时进入下一阶段
 

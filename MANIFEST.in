@@ -5,4 +5,4 @@ recursive-include docs *.md
 recursive-include docs/images *
 recursive-include tests *.cjs
 recursive-include scripts *.py
-global-exclude *.snapshot.json *.snapshot.json.gz
+global-exclude *.snapshot.json *.snapshot.json.gz *.db *.db.gz auto-*.db.json

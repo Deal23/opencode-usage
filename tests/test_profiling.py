@@ -172,6 +172,39 @@ class RefreshTimingTests(unittest.TestCase):
         self.assertEqual(scale['backup_count'], 1)
         self.assertEqual(scale['backup_bytes'], backup.stat().st_size)
 
+    def test_doctor_reports_sqlite_reusable_pages_without_compacting(self):
+        with closing(sqlite3.connect(self.ledger)) as db:
+            db.execute('PRAGMA auto_vacuum=NONE')
+            db.execute('CREATE TABLE scratch (payload BLOB)')
+            db.execute('INSERT INTO scratch VALUES(zeroblob(1048576))')
+            db.execute('DROP TABLE scratch')
+            db.commit()
+        core.store([ledger_row()], self.ledger)
+        with closing(core.readonly(self.ledger)) as db:
+            expected = db.execute('PRAGMA page_size').fetchone()[0] * db.execute('PRAGMA freelist_count').fetchone()[0]
+        self.assertGreater(expected, 0)
+        before = self.ledger.read_bytes()
+        result = automation.diagnose(self.home, {'db': str(self.source)})
+        self.assertTrue(result['ok'], result['checks'])
+        self.assertEqual(result['scale']['ledger_free_bytes'], expected)
+        self.assertEqual(result['scale']['ledger_rows'], 1)
+        self.assertEqual(self.ledger.read_bytes(), before)
+        # Optional page information may be disabled by an SQLite authorizer.
+        with closing(core.readonly(self.ledger)) as db:
+            db.set_authorizer(lambda action, *args: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA else sqlite3.SQLITE_OK)
+            self.assertIsNone(automation._ledger_free_bytes(db))
+
+    def test_doctor_counts_stored_backup_bytes_not_the_expanded_size(self):
+        core.store([ledger_row()], self.ledger)
+        plain = safety.backup(self.home, 'old')
+        core.atomic_json(self.home/'menu-config.json', {'compress_backups': True})
+        compressed = safety.backup(self.home, 'new')
+        scale = automation.diagnose(self.home, {'db': str(self.source)})['scale']
+        self.assertTrue(compressed.name.endswith('.db.gz'))
+        self.assertEqual(scale['backup_count'], 2)
+        self.assertEqual(scale['backup_bytes'], plain.stat().st_size + compressed.stat().st_size)
+        self.assertEqual(scale['ledger_bytes'], self.ledger.stat().st_size)
+
     def test_doctor_scale_metrics_are_best_effort(self):
         core.store([ledger_row()], self.ledger)
         (self.home / 'backups').write_text('not a directory', encoding='utf-8')
@@ -193,10 +226,24 @@ class RefreshTimingTests(unittest.TestCase):
         self.assertFalse(scale['ledger_exists'])
         self.assertIsNone(scale['ledger_bytes'])
         self.assertIsNone(scale['ledger_rows'])
+        self.assertIsNone(scale['ledger_free_bytes'])
         self.assertFalse(scale['report_exists'])
         self.assertIsNone(scale['report_html_bytes'])
         self.assertEqual(scale['backup_count'], 0)
         self.assertEqual(scale['backup_bytes'], 0)
+
+    def test_doctor_does_not_follow_symlink_for_ledger_metrics(self):
+        real = self.root/'other.db'
+        core.store([ledger_row()], real)
+        try:
+            self.ledger.symlink_to(real)
+        except OSError as exc:
+            self.skipTest(f'symlinks unavailable: {exc}')
+        result = automation.diagnose(self.home, {'db': str(self.source)})
+        self.assertFalse(result['ok'])
+        self.assertIsNone(result['scale']['ledger_bytes'])
+        self.assertIsNone(result['scale']['ledger_rows'])
+        self.assertIsNone(result['scale']['ledger_free_bytes'])
 
     def test_doctor_row_metric_failure_does_not_fail_ledger_check(self):
         with closing(sqlite3.connect(self.ledger)) as db, db:

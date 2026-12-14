@@ -57,7 +57,7 @@ $('#version-check').onclick=async()=>{
   catch(e){status.textContent='检查更新失败：'+e.message;} finally {button.disabled=false;}
 };
 $('#settings-open').onclick=async()=>{
-  const dialog=$('#settings-dialog'), fields=['settings-timezone','settings-rate','settings-updates','sync-exchange','sync-price-file','active-price-file','price-file-save','sync-price-mode','sync-metadata','sync-relay','sync-compress','device-name','source-path','workspace-path','export-dir','export-compress','export-dir-save','open-workspace','migrate-workspace','settings-save','sync-save','device-save','source-save'];
+  const dialog=$('#settings-dialog'), fields=['settings-timezone','settings-rate','settings-updates','sync-exchange','sync-price-file','active-price-file','price-file-save','sync-price-mode','sync-metadata','sync-relay','sync-compress','device-name','source-path','workspace-path','export-dir','export-compress','export-dir-save','backup-compress','backup-settings-save','open-workspace','migrate-workspace','settings-save','sync-save','device-save','source-save'];
   dialog.showModal();fields.forEach(id=>$('#'+id).disabled=true);$('#settings-status').textContent='正在加载设置…';
   try{
     const data=await manageRequest('settings-get');
@@ -66,7 +66,12 @@ $('#settings-open').onclick=async()=>{
     $('#sync-metadata').checked=data.sync_metadata;$('#sync-relay').checked=data.relay_history;$('#sync-compress').checked=data.compress_snapshots;
     $('#device-name').value=data.device_name;$('#source-path').value=data.db;$('#workspace-path').value=data.workspace;$('#workspace-path').title=data.workspace;
     $('#export-dir').value=data.export_dir;$('#export-compress').checked=data.compress_exports;$('#price-path').textContent=data.price_path;
+    $('#backup-compress').checked=data.compress_backups===true;
     fields.forEach(id=>$('#'+id).disabled=false);$('#settings-status').textContent='';
+    // This report may be served by an older OCU without the backup preference.
+    if(typeof data.compress_backups!=='boolean'){
+      $('#backup-compress').disabled=true;$('#backup-settings-save').disabled=true;
+    }
   }catch(e){$('#settings-status').textContent=e.message;}
 };
 $('#settings-close').onclick=()=>$('#settings-dialog').close();
@@ -122,6 +127,7 @@ $('#install-update').onclick=async()=>{const choice=await askAction('更新程�
 $('#migrate-workspace').onclick=async()=>{const path=prompt('输入尚不存在的新工作目录路径：');if(!path)return;if(!confirm('将备份并复制工作目录，原目录保留。迁移后须退出并重新运行 OCU，继续？'))return;const button=$('#migrate-workspace');button.disabled=true;settingsStatus($('#migrate-workspace')).textContent='正在迁移，请勿退出 OCU…';try{const result=await manageRequest('migrate-workspace',{path,confirm:true});settingsStatus($('#migrate-workspace')).textContent=result.message;}catch(e){settingsStatus($('#migrate-workspace')).textContent=e.message;}finally{button.disabled=false;}};
 $('#export-dir-save').onclick=()=>runSetting('export-dir-save','export-dir-save',{path:$('#export-dir').value,compress_exports:$('#export-compress').checked});
 $('#export-snapshot').onclick=()=>runSetting('export-snapshot','export-snapshot',{path:$('#snapshot-path').value,include_metadata:$('#snapshot-metadata').checked});
+$('#backup-settings-save').onclick=()=>runSetting('backup-settings-save','backup-settings-save',{compress_backups:$('#backup-compress').checked});
 $('#import-snapshot').onclick=async()=>{const button=$('#import-snapshot');button.disabled=true;try{const path=await manageRequest('choose-snapshot');if(!path)return;const result=await manageRequest('import-preview',{path}), p=result.preview;if(!await askAction("导入快照",`来源：${p.device}\n新增 ${p.added} · 更新 ${p.updated} · 重复 ${p.same}\n确认导入？`))return;let alias='';if(result.legacy){alias=await askAction('快照来源','输入旧快照来源设备名称：',{input:true,value:p.device});if(!alias)return;}const done=await manageRequest('import-confirm',{path,digest:result.digest,alias});settingsStatus($('#import-snapshot')).textContent=done.message;}catch(e){settingsStatus($('#import-snapshot')).textContent=e.message;}finally{button.disabled=false;}};
 $('#settings-actions').onclick=async event=>{const button=event.target.closest('button[data-action]');if(!button)return;button.disabled=true;settingsStatus($('#settings-actions')).textContent='正在处理…';try{let data={};if(button.dataset.action==='backup-restore'){const list=(await manageRequest('backup-list')).backups;if(!list.length){settingsStatus($('#settings-actions')).textContent='暂无备份。';return;}const value=await askAction('选择备份',list.map((name,i)=>`${i+1}. ${name}`).join('\n'),{input:true,placeholder:'输入备份编号'});if(value===null)return;if(!/^[1-9]\d*$/.test(value)||Number(value)>list.length)throw Error('备份编号无效。');if(await askAction('恢复备份','恢复会回退台账，当前台账将先备份。输入 RESTORE 确认。',{input:true,placeholder:'RESTORE'})!=='RESTORE')return;data={name:list[Number(value)-1],confirm:'RESTORE'};}const result=await manageRequest(button.dataset.action,data);settingsStatus($('#settings-actions')).textContent=result.message;}catch(e){settingsStatus($('#settings-actions')).textContent=e.message;}finally{button.disabled=false;}};
 function selectionMode(enabled){selectingSessions=enabled;selectedSessions.clear();$('#manage-delete').hidden=enabled;$('#manage-confirm').hidden=!enabled;$('#manage-cancel').hidden=!enabled;renderCurrent();$('#manage-status').textContent=enabled?'勾选要删除的会话。':'点击会话改名，点击目录打开。';}

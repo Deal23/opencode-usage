@@ -1,12 +1,14 @@
 import tempfile
 import json
+import os
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from opencode_usage.reporting import initialize_prices
 from opencode_usage.workspace import organize_prices, price_path
 from opencode_usage.prices import sync_file
-from opencode_usage import core, menu, prices, reporting
+from opencode_usage import core, menu, prices, reporting, workspace
 
 
 class PriceFileTests(unittest.TestCase):
@@ -114,6 +116,105 @@ class PriceFileTests(unittest.TestCase):
         shared.unlink()
         with self.assertRaisesRegex(ValueError, '不可用'):
             reporting.report_settings(self.home)
+
+    def test_workspace_migration_rebases_active_price_but_not_external_sync_or_db(self):
+        source = self.home/'workspace'
+        rates = Path('custom prices')/'rates.json'
+        core.atomic_bytes(source/rates, b'[ ]\n')
+        alias = self.home/'WORKSPACE'
+        if not alias.exists():  # Exercise an alternate spelling on either kind of filesystem.
+            try:
+                alias.symlink_to(source, target_is_directory=True)
+            except OSError:  # Some Windows accounts cannot create a symlink.
+                alias = source
+        shared = self.home/'workspace-shared'/'rates.json'
+        core.atomic_bytes(shared, b'[]\n')
+        config = {'active_price_file': str(alias/rates),
+                  'price_sync_file': str(shared.parent/'..'/'workspace-shared'/shared.name),
+                  'db': str(source/'..'/'source.db'), 'note': str(alias/rates)}
+        original = json.dumps(config, indent=2).encode('utf-8')
+        core.atomic_bytes(source/'menu-config.json', original)
+        core.store([], source/'ledger.db')
+        ledger = (source/'ledger.db').read_bytes()
+
+        moved = workspace.migrate(source, self.home/'moved')
+        self.assertEqual(json.loads((moved/'menu-config.json').read_text(encoding='utf-8')),
+                         dict(config, active_price_file=str(moved/rates)))
+        offline = source.rename(self.home/'offline')
+        rule = dict(provider='p', model='m', effective_from='2026-01-01', input=2)
+        prices.save_rule(workspace.current(), rule)
+        self.assertEqual(json.loads((moved/rates).read_text(encoding='utf-8')), [rule])
+        self.assertEqual((offline/rates).read_bytes(), b'[ ]\n')
+        self.assertEqual((offline/'menu-config.json').read_bytes(), original)
+        self.assertEqual((offline/'ledger.db').read_bytes(), ledger)
+        self.assertEqual(shared.read_bytes(), b'[]\n')
+
+    def test_workspace_migration_rebases_translated_sync_path(self):
+        source = self.home/'workspace'
+        rates = Path('custom')/'sync.json'
+        core.atomic_bytes(source/rates, b'[]\n')
+        rule = dict(provider='p', model='m', effective_from='2026-01-01', input=1)
+        core.atomic_json(price_path(source, 'model-prices.json'), [rule])
+        windows = r'Q:\workspace\custom\sync.json'
+        core.atomic_json(source/'menu-config.json', {'price_sync_file': windows})
+        wsl = SimpleNamespace(name='posix', path=os.path, environ=os.environ,
+                              uname=lambda: SimpleNamespace(release='microsoft-standard-WSL2'))
+        with patch('opencode_usage.paths.os', wsl), patch('opencode_usage.paths.subprocess.run',
+                   return_value=SimpleNamespace(stdout=str(source/rates) + '\n')):
+            moved = workspace.migrate(source, self.home/'moved')
+        offline = source.rename(self.home/'offline')
+        config = json.loads((moved/'menu-config.json').read_text(encoding='utf-8'))
+        self.assertEqual(config, {'price_sync_file': str(moved/rates)})
+        sync_file(workspace.current(), config['price_sync_file'])
+        self.assertEqual(json.loads((moved/rates).read_text(encoding='utf-8')), [rule])
+        self.assertEqual((offline/rates).read_bytes(), b'[]\n')
+
+    def test_workspace_migration_preserves_config_bytes_when_nothing_is_rebased(self):
+        source = self.home/'workspace'
+        source.mkdir()
+        shared = self.home/'workspace-shared'/'prices.json'
+        core.atomic_bytes(shared, b'[]\n')
+        external = f'  "{shared}"  '
+        for i, data in enumerate((None, {}, {'active_price_file': None, 'price_sync_file': ''},
+                                  {'active_price_file': external, 'price_sync_file': external})):
+            with self.subTest(config=data):
+                if data is not None:
+                    (source/'menu-config.json').write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+                moved = workspace.migrate(source, self.home/f'moved-{i}')
+                if data is None:
+                    self.assertFalse((moved/'menu-config.json').exists())
+                else:
+                    self.assertEqual((moved/'menu-config.json').read_bytes(), (source/'menu-config.json').read_bytes())
+                if data and data.get('active_price_file'):
+                    self.assertTrue(workspace.active_price_path(moved).samefile(shared))
+                else:
+                    default = workspace.active_price_path(moved)
+                    self.assertEqual(default, moved/'prices'/'model-prices.json')
+                    self.assertFalse(default.exists())
+
+    def test_workspace_migration_does_not_replace_a_missing_explicit_price_with_the_default(self):
+        source = self.home/'workspace'
+        rates = Path('missing')/'rates.json'
+        core.atomic_json(source/'menu-config.json', {'active_price_file': str(source/rates)})
+        core.atomic_json(price_path(source, 'model-prices.json'), [])
+        moved = workspace.migrate(source, self.home/'moved')
+        self.assertEqual(json.loads((moved/'menu-config.json').read_text(encoding='utf-8')),
+                         {'active_price_file': str(moved/rates)})
+        self.assertFalse((moved/rates).exists())
+        with self.assertRaisesRegex(ValueError, '不可用'):
+            workspace.active_price_path(moved)
+
+    def test_workspace_migration_rejects_malformed_price_setting_before_switch(self):
+        source, moved = self.home/'workspace', self.home/'moved'
+        config = {'active_price_file': str(source/'rates.json'), 'price_sync_file': ['invalid']}
+        core.atomic_json(source/'menu-config.json', config)
+        core.atomic_json(workspace.pointer(), {'workspace': str(source)})
+        with self.assertRaisesRegex(ValueError, 'price_sync_file'):
+            workspace.migrate(source, moved)
+        self.assertEqual(workspace.current(), source)
+        self.assertFalse(moved.exists())
+        self.assertEqual(list(self.home.glob('.ocu-migrate-*')), [])
+        self.assertEqual(json.loads((source/'menu-config.json').read_text(encoding='utf-8')), config)
 
     def test_sync_detects_file_changed_during_merge(self):
         local = initialize_prices(self.home)

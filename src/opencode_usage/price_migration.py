@@ -19,6 +19,11 @@ def deepseek_rules():
     return rules
 
 
+# Read-only fallback for workspaces that have not yet migrated. Keep one
+# definition of the rates, holiday calendar and effective window.
+BUILTIN_DEEPSEEK = {price['model']: price for price in deepseek_rules()}
+
+
 def validate_legacy_rule(rule):
     """Reject malformed or unsupported conditions rather than ignoring them."""
     tiers = rule.get('tiers', [])

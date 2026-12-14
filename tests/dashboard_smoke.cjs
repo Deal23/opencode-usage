@@ -165,6 +165,38 @@ document.querySelector('#gdate-close').onclick();
 document.querySelector('#greset').onclick();
 if (DATA.rows.length !== 3 || selectedFilterValues('gprovider').length || selectedFilterValues('gmodel').length) throw Error('filter reset failed');
 const baseRows=ORIGINAL.rows, zero={...baseRows[0],model:'zero',tot:0,in:0,out:0,cr:0,cost:0,cost_missing:false};
+{
+  const toggle=$('#compare-previous'),box=$('#period-comparison');
+  if(!box.hidden)throw Error('comparison must be opt-in');
+  toggle.checked=true;toggle.onchange();
+  if(box.hidden||!box.textContent.includes('完整起止日期'))throw Error('unbounded comparison needs a date range');
+  if(previousPeriod('2024-03-01','2024-03-01').from!=='2024-02-29'||previousPeriod('2026-01-01','2026-01-07').from!=='2025-12-25')throw Error('previous calendar interval failed');
+  for(const pair of [['2026-01-02','2026-01-01'],['0001-01-01','0001-01-01'],['2024-02-30','2024-03-07'],['','2024-03-07'],['2024-03-01','']])if(previousPeriod(...pair))throw Error('invalid comparison: '+pair);
+  const row=(d,model,tot,cost,extra={})=>({...zero,d,t:d+' 12:00',h:12,model,prov:'p',tot,in:tot,out:0,reason:0,cr:0,cw:0,cost,device_ids:['device-a'],...extra});
+  const prior=[row('2024-02-23','model',200,8),row('2024-02-29','other',10,2)];
+  const current=[row('2024-03-01','model',180,6),row('2024-03-07','other',60,5),row('2024-03-02','other',0,1)];
+  ORIGINAL.rows=[...prior,...current,row('2024-02-22','other',900,90),row('2024-03-08','other',900,90),
+    row('2024-02-28','other',900,90,{prov:'q'}),row('2024-03-05','other',900,90,{device_ids:['device-b']})];
+  $('#gfrom').value='2024-03-01';$('#gto').value='2024-03-07';$('#gdevice').value='device-a';setFilterMode('gprovider','exclude');checkFilter('gprovider','q');
+  const expectCompare=(...parts)=>{for(const part of parts)if(!box.innerHTML.includes(part))throw Error('comparison missing '+part+': '+box.innerHTML);};
+  expectCompare('上期 2024-02-23 至 2024-02-29','+30（+14.3%）','+¥2.00（+20.0%）','p / other','+50 Token');
+  if(DATA.rows.length!==3)throw Error('previous records leaked into current view');
+  checkFilter('gmodel','model');expectCompare('−20（−10.0%）','−¥2.00（−25.0%）','无正增量');
+  setFilterMode('gmodel','exclude');expectCompare('+50（+500.0%）','+¥4.00（+200.0%）');
+  prior[1].cost=0;prior[1].cost_missing=true;applyGlobal();expectCompare('无法比较','上期 1 条缺价');
+  prior[1].cost_missing=false;prior[1].tot=prior[1].in=0;applyGlobal();expectCompare('<strong>+60</strong>','<strong>+¥6.00</strong>');
+  if(box.innerHTML.includes('%'))throw Error('zero baseline must not show rates');
+  ORIGINAL.rows=[...current,row('2024-02-25','other',40,5),row('2024-02-26','other',1,0,{cost_missing:true})];applyGlobal();expectCompare('<strong>+¥1.00</strong>','上期 1 条缺价');
+  ORIGINAL.rows=current;applyGlobal();expectCompare('上期无匹配记录','<strong>+60</strong>');
+  toggle.checked=false;restoreFilterState();if(!toggle.checked)throw Error('comparison opt-in not restored');
+  ORIGINAL.rows=[...prior,row('2024-02-27','other',10,0,{cost_missing:true})];applyGlobal();expectCompare('本期无匹配记录','无法比较');
+  $('#greset').onclick();$('#gfrom').value='2024-03-01';$('#gto').value='2024-03-07';
+  ORIGINAL.rows=[row('2024-03-07','same',30,2,{prov:'q'}),row('2024-03-02','same',10,1),row('2024-02-24','same',20,1,{prov:'q'})];applyGlobal();
+  const csv=buildFilteredCsv(),rows=DATA.rows;activitySpan=2;toggle.checked=true;toggle.onchange();
+  expectCompare('p / same','+10 Token · 2 个模型并列');
+  if(activitySpan!==2||rows!==DATA.rows||csv!==buildFilteredCsv())throw Error('comparison toggle modified current view');
+  ORIGINAL.rows=baseRows;$('#greset').onclick();if(!box.hidden||toggle.checked)throw Error('comparison reset failed');
+}
 ORIGINAL.rows=[...baseRows,zero];applyGlobal();
 if(DATA.models.some(model=>model.model==='zero'))throw Error('zero-token model appeared after reset');
 ORIGINAL.rows=[zero];applyGlobal();

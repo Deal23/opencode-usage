@@ -10,6 +10,7 @@ receipt tracking, publication, and identity checks use the production code.
 
 import argparse
 from contextlib import closing, redirect_stdout
+import gzip
 import io
 import json
 from pathlib import Path
@@ -141,6 +142,13 @@ class _Machine:
         # in the acceptance report if a stage fails.
         return json.loads(json.dumps(result)), output.getvalue()
 
+    def refresh_ok(self, **settings):
+        if settings:
+            core.atomic_json(self.config_path, dict(self.config(), **settings))
+        result, output = self.refresh()
+        _require(result["ok"], self.label + " refresh failed: " + output)
+        return result
+
 
 def _usage_rows(ledger):
     with closing(core.readonly(ledger)) as db:
@@ -179,8 +187,16 @@ def _fingerprint(ledger):
     }
 
 
-def _published(exchange, device):
-    return json.loads((exchange / (device + ".snapshot.json")).read_text(encoding="utf-8"))
+def _published(path, result):
+    compressed = path.suffix == ".gz"
+    alternate = path.with_suffix("") if compressed else path.with_suffix(".json.gz")
+    _require(not alternate.exists(), "unexpected second publication: " + alternate.name)
+    info = result["published"]
+    _require(info["format"] == ("gzip" if compressed else "json") and info["bytes"] == path.stat().st_size,
+             "reported format/byte count does not match " + path.name)
+    opener = gzip.open if compressed else open
+    with opener(path, "rt", encoding="utf-8") as stream:
+        return json.load(stream)
 
 
 def _expect_blocked(call, ledger, label):
@@ -211,27 +227,28 @@ def run_acceptance():
             "Beta title", "/beta/project", exchange,
         )
 
-        # A -> B -> A through the same exchange directory real sync uses.
-        first_a, first_a_output = machine_a.refresh()
-        _require(first_a["ok"], "A initial refresh failed: " + first_a_output)
+        a_json = exchange / (machine_a.device + ".snapshot.json")
+        a_gzip = a_json.with_suffix(".json.gz")
+        b_json = exchange / (machine_b.device + ".snapshot.json")
+
+        # A opts into gzip; B sends plain JSON in the same roundtrip.
+        first_a = machine_a.refresh_ok(compress_snapshots=True)
         _require(first_a["records"] == 1, "A initial ledger should contain one row")
         _require(first_a["imported"]["added"] == 0, "A initial import count is wrong")
+        _require(_published(a_gzip, first_a)["records"] == [row_a], "A did not publish its initial usage as gzip")
 
-        first_b, first_b_output = machine_b.refresh()
-        _require(first_b["ok"], "B initial refresh failed: " + first_b_output)
+        first_b = machine_b.refresh_ok()
         _require(first_b["imported"]["added"] == 1, "B did not import A exactly once")
         _require(first_b["records"] == 2, "B ledger should contain A and B rows")
 
-        returned_a, returned_a_output = machine_a.refresh()
-        _require(returned_a["ok"], "A return refresh failed: " + returned_a_output)
+        returned_a = machine_a.refresh_ok()
         _require(returned_a["imported"]["added"] == 1, "A did not import B exactly once")
         _require(returned_a["records"] == 2, "A ledger should contain A and B rows")
 
-        expected_ids = ["acceptance-message-a", "acceptance-message-b"]
         for machine in (machine_a, machine_b):
             _require(
-                [row["message_id"] for row in _usage_rows(machine.ledger)] == expected_ids,
-                machine.label + " ledger does not contain the exchanged messages",
+                _usage_rows(machine.ledger) == [row_a, row_b],
+                machine.label + " ledger does not contain the exchanged usage",
             )
             _require(
                 {source["device_id"] for source in _sources(machine.ledger)}
@@ -239,21 +256,10 @@ def run_acceptance():
                 machine.label + " ledger lost cross-device provenance",
             )
 
-        # Replaying unchanged exchange snapshots must be a receipt-only no-op.
-        duplicate_a, duplicate_a_output = machine_a.refresh()
-        duplicate_b, duplicate_b_output = machine_b.refresh()
-        _require(duplicate_a["ok"], "A duplicate refresh failed: " + duplicate_a_output)
-        _require(duplicate_b["ok"], "B duplicate refresh failed: " + duplicate_b_output)
-        for result in (duplicate_a, duplicate_b):
-            _require(result["imported"]["added"] == 0, "duplicate sync added rows")
-            _require(result["imported"]["updated"] == 0, "duplicate sync updated rows")
-            _require(result["imported"]["metadata_updated"] == 0, "duplicate sync changed metadata")
-            _require(result["imported"]["skipped"] >= 1, "duplicate sync was not skipped")
-
         # Default publication is local-source-only even though each ledger is
         # now a complete two-device view.
-        published_a = _published(exchange, machine_a.device)
-        published_b = _published(exchange, machine_b.device)
+        published_a = _published(a_gzip, returned_a)
+        published_b = _published(b_json, first_b)
         _require(
             [row["message_id"] for row in published_a["records"]] == ["acceptance-message-a"],
             "A publication leaked B-only history",
@@ -283,6 +289,41 @@ def run_acceptance():
         for machine in (machine_a, machine_b):
             _require(_metadata(machine.ledger) == expected_metadata, machine.label + " metadata is incomplete")
 
+        # Repeat A -> B -> A with real changes to the two original messages.
+        updated_rows = [dict(row, input=row["input"] + 1) for row in (row_a, row_b)]
+        expected_ledger = dict(usage=updated_rows, sources=_sources(machine_a.ledger), metadata=expected_metadata)
+        for machine, row in zip((machine_a, machine_b), updated_rows):
+            with closing(sqlite3.connect(machine.source)) as db, db:
+                db.execute("UPDATE message SET data=json_set(data, '$.tokens.input', ?) WHERE id=?",
+                           (row["input"], row["message_id"]))
+        machine_a.refresh_ok()
+        repeat_b = machine_b.refresh_ok()
+        _require(_published(b_json, repeat_b)["records"] == [updated_rows[1]], "B did not publish its updated usage")
+
+        # Withhold only B's snapshot for one refresh, leaving its heartbeat in the exchange.
+        pending = b_json.rename(root / b_json.name)
+        delayed_a = machine_a.refresh_ok()
+        _require(delayed_a["imported"]["updated"] == 0 and _usage_rows(machine_a.ledger) == [updated_rows[0], row_b],
+                 "A did not retain its local change and last delivered B usage during the delay")
+        pending.rename(b_json)
+        repeat_return_a = machine_a.refresh_ok()
+        for result in (repeat_b, repeat_return_a):
+            _require((result["imported"]["added"], result["imported"]["updated"]) == (0, 1),
+                     "repeat roundtrip did not merge exactly one peer update")
+
+        # Switching A back to JSON must not replay the gzip payload a second time on B.
+        gzip_hash = core.content_hash(_published(a_gzip, repeat_return_a))
+        duplicate_a = machine_a.refresh_ok(compress_snapshots=False)
+        _require(core.content_hash(_published(a_json, duplicate_a)) == gzip_hash, "format switch changed A's payload")
+        duplicate_b = machine_b.refresh_ok()
+        for machine, result in ((machine_a, duplicate_a), (machine_b, duplicate_b)):
+            _require(result["imported"]["added"] == 0, "duplicate sync added rows")
+            _require(result["imported"]["updated"] == 0, "duplicate sync updated rows")
+            _require(result["imported"]["metadata_updated"] == 0, "duplicate sync changed metadata")
+            _require(result["imported"]["skipped"] == 1, "duplicate peer snapshot was not skipped exactly once")
+            _require(result["records"] == len(updated_rows) and _fingerprint(machine.ledger) == expected_ledger,
+                     machine.label + " ledger failed to converge")
+
         # A malformed exchange item remains byte-for-byte intact and cannot
         # partially change the ledger.
         corrupt = exchange / "00-corrupt.snapshot.json"
@@ -306,8 +347,9 @@ def run_acceptance():
         _require(missing_result["records"] == 2, "missing source DB lost saved history")
         _require(any(error.startswith("collect:") for error in missing_result["errors"]), "missing source DB error is absent")
         _require(_fingerprint(machine_b.ledger) == before_missing, "missing source DB changed saved history")
+        missing_publication = _published(b_json, missing_result)
         _require(
-            [row["message_id"] for row in _published(exchange, machine_b.device)["records"]]
+            [row["message_id"] for row in missing_publication["records"]]
             == ["acceptance-message-b"],
             "missing source DB prevented local history publication",
         )
@@ -347,7 +389,15 @@ def run_acceptance():
                     "a_initial_records": first_a["records"],
                     "b_imported_added": first_b["imported"]["added"],
                     "a_return_imported_added": returned_a["imported"]["added"],
-                    "final_records_each": returned_a["records"],
+                    "final_records_each": duplicate_a["records"],
+                    "repeat": {
+                        "a_format": repeat_return_a["published"]["format"],
+                        "b_format": repeat_b["published"]["format"],
+                        "b_updated": repeat_b["imported"]["updated"],
+                        "a_while_delayed_updated": delayed_a["imported"]["updated"],
+                        "a_return_updated": repeat_return_a["imported"]["updated"],
+                        "a_format_after_switch": duplicate_a["published"]["format"],
+                    },
                 },
                 "duplicate_idempotent": {
                     "a_skipped": duplicate_a["imported"]["skipped"],
@@ -366,7 +416,7 @@ def run_acceptance():
                 },
                 "missing_local_db_recovery": {
                     "records": missing_result["records"],
-                    "published_records": len(_published(exchange, machine_b.device)["records"]),
+                    "published_records": len(missing_publication["records"]),
                     "collection_error": True,
                 },
                 "corrupt_snapshot_retention": {

@@ -212,9 +212,64 @@ def current():
     return Path.home() / ".local/share/ocusage"
 
 
+def _workspace_ancestor(path, source):
+    # Alternate mount or case spellings can survive resolve(); compare directory identities.
+    return next((p for p in path.parents if p.is_dir() and p.samefile(source)), None)
+
+
+def _copied_price_path(value, source, stage, destination):
+    path = local_path(value)
+    if path.is_symlink():  # Price readers refuse a final symlink; don't turn it into a usable file.
+        return None
+    resolved = path.resolve()
+    root = _workspace_ancestor(resolved, source)
+    if root is None:
+        return None
+    relative = Path()
+    for name in resolved.relative_to(root).parts:
+        original = source / relative / name
+        if not (stage / relative / name).exists() and original.exists():
+            # The source volume may accept a spelling the destination doesn't.
+            matches = [p.name for p in original.parent.iterdir() if p.samefile(original)]
+            if len(matches) != 1:
+                raise ValueError(f'无法确认已复制的价格路径：{original}')
+            name, = matches
+        relative /= name
+    if path.is_file() != (stage / relative).is_file():
+        raise ValueError(f'无法确认已复制的价格路径：{path}')
+    return destination / relative
+
+
+def _rebase_price_paths(stage, source, destination):
+    config = stage / 'menu-config.json'
+    if config.is_symlink():
+        raise ValueError(f'工作目录含符号链接，停止迁移：{config}')
+    if not config.exists():
+        if (source / config.name).exists():
+            raise ValueError(f'目标不能按 {config.name} 读取原菜单配置，请核对文件名大小写。')
+        return
+    data = json.loads(config.read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        raise ValueError('菜单配置格式无效')
+    changed = False
+    for key in ('active_price_file', 'price_sync_file'):
+        value = data.get(key)
+        if value is None or value == '':
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'配置路径无效：{key}')
+        copied = _copied_price_path(value, source, stage, destination)
+        if copied is not None:
+            data[key] = str(copied)
+            changed = True
+    if changed:
+        from .core import atomic_json
+        atomic_json(config, data)
+
+
 def migrate(source, destination):
     source, destination = Path(source).resolve(), Path(destination).expanduser().resolve()
-    if not source.is_dir() or source == destination or source in destination.parents or destination in source.parents:
+    if not source.is_dir() or source == destination or _workspace_ancestor(destination, source) is not None or destination in source.parents:
         raise ValueError("目标必须是源目录之外的新目录")
     if destination.exists():
         raise ValueError("目标目录已存在，请选择一个尚不存在的目录，避免覆盖数据")
@@ -246,6 +301,7 @@ def migrate(source, destination):
                 src.backup(dst)
                 if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise ValueError("迁移台账完整性检查失败")
+        _rebase_price_paths(stage, source, destination)
         stage.rename(destination)
         config = pointer()
         temp = None

@@ -162,6 +162,7 @@ $('#currenttab').onclick=event=>{const target=event.target.closest('button[data-
 $('#currenttab').onkeydown=event=>{const target=event.target.closest('[data-session-action]');if(target && (event.key==='Enter' || event.key===' ')){event.preventDefault();sessionAction(target);}};
 const modelName = (provider,name) => String(provider ?? '').toLowerCase()==='opencode' && String(name ?? '').toLowerCase()==='deepseek-v4.1-flash-free' ? 'deepseek-flash' : name;
 const modelKey = (name,provider) => String(modelName(provider,name) ?? '').toLowerCase();
+const ledgerModelKey = r => JSON.stringify([r.prov,r.model]);
 function sortRows(rows,key,asc){return [...rows].sort((a,b)=>{const x=a[key],y=b[key];return (typeof x==='number'?(x-(y??0)):String(x??'').localeCompare(String(y??'')))*(asc?1:-1);});}
 function markSort(selector,key,asc){document.querySelectorAll(selector+' th[data-k]').forEach(th=>{const active=th.dataset.k===key;th.classList.toggle('sort-active',active);th.dataset.direction=active?(asc?'▲':'▼'):'';th.setAttribute('aria-sort',active?(asc?'ascending':'descending'):'none');});}
 $('#report-warnings').innerHTML=(DATA.warnings||[]).map(w=>`<p class="explain">${esc(w)}</p>`).join('');
@@ -651,7 +652,7 @@ const filterStateKey='ocusage-dashboard-filters-v1';
 function saveFilterState() {
   if(typeof sessionStorage==='undefined')return;
   try {
-    sessionStorage.setItem(filterStateKey,JSON.stringify({version:1,from:$('#gfrom').value,to:$('#gto').value,device:$('#gdevice').value,
+    sessionStorage.setItem(filterStateKey,JSON.stringify({version:1,from:$('#gfrom').value,to:$('#gto').value,device:$('#gdevice').value,compare:$('#compare-previous').checked,
       providers:{values:selectedFilterValues('gprovider'),mode:selectedFilterMode('gprovider')},
       models:{values:selectedFilterValues('gmodel'),mode:selectedFilterMode('gmodel')}}));
   } catch(e) {}
@@ -663,6 +664,7 @@ function restoreFilterState() {
     if(!state||state.version!==1)return false;
     $('#gfrom').value=typeof state.from==='string'?state.from:'';$('#gto').value=typeof state.to==='string'?state.to:'';
     $('#gdevice').value=typeof state.device==='string'?state.device:'';
+    $('#compare-previous').checked=state.compare===true;
     ['gprovider','gmodel'].forEach(id=>{
       const saved=id==='gprovider'?state.providers:state.models;
       const available=new Set([...filterOptions(id).querySelectorAll('input[type=checkbox]')].filter(input=>!input.hasAttribute('data-filter-all')).map(input=>input.value));
@@ -676,6 +678,59 @@ function restoreFilterState() {
 const latestReportDate=()=>ORIGINAL.rows.reduce((latest,row)=>row.d>latest?row.d:latest,'');
 function shiftReportDate(date,days) {
   const value=new Date(date+'T00:00:00Z');value.setUTCDate(value.getUTCDate()+days);return value.toISOString().slice(0,10);
+}
+// Compare inclusive report-calendar dates, independent of the browser's timezone or DST.
+function previousPeriod(from,to) {
+  if(from.length!==10||to.length!==10||from>to)return null;
+  const first=Date.parse(from+'T00:00:00Z'),last=Date.parse(to+'T00:00:00Z'),days=(last-first)/dayMs+1;
+  if(!Number.isInteger(days)||days<1||first-days*dayMs<Date.parse('0001-01-01T00:00:00Z'))return null;
+  if(new Date(first).toISOString().slice(0,10)!==from||new Date(last).toISOString().slice(0,10)!==to)return null;
+  return {from:shiftReportDate(from,-days),to:shiftReportDate(from,-1)};
+}
+// Toggling the comparison must not reset chart zoom, table pages or the current CSV.
+let comparisonState;
+function renderPeriodComparison() {
+  const box=$('#period-comparison');box.hidden=!$('#compare-previous').checked;
+  if(box.hidden)return;
+  const {from,to,inScope,now}=comparisonState,prior=previousPeriod(from,to);
+  if(!prior){box.textContent='对比上期：请选择近 7 天、近 30 天或可与上期对比的完整起止日期。';return;}
+  const old={total:0,cost:0,missing:0,count:0,priced:false},byModel=new Map();
+  for(const r of ORIGINAL.rows){
+    if(r.d<prior.from||r.d>prior.to||!inScope(r))continue;
+    old.count++;old.total+=r.tot;old.cost+=r.cost;
+    if(r.cost_missing)old.missing++;else if(r.tot||r.cost)old.priced=true;
+    const key=ledgerModelKey(r);byModel.set(key,(byModel.get(key)||0)+r.tot);
+  }
+  let top=null,growth=0,ties=0;
+  for(const m of DATA.models){
+    const change=m.total-(byModel.get(ledgerModelKey(m))||0);
+    if(change>growth){growth=change;top=m;ties=1;}
+    else if(change===growth&&growth>0){
+      ties++;
+      if(m.prov<top.prov||(m.prov===top.prov&&m.model<top.model))top=m;
+    }
+  }
+  const yuan=n=>'¥'+(n>0&&n<0.0001?n.toPrecision(2):n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4}));
+  const signed=(n,format)=>(n>0?'+':n<0?'−':'')+format(Math.abs(n));
+  function delta(a,b,format,allowRate=true){
+    // Suppress floating-point noise for money, never round away an integer Token delta.
+    const change=format===yuan&&Math.abs(a-b)<=Math.max(a,b)*Number.EPSILON?0:a-b;
+    const rate=b>0&&now.count&&old.count&&allowRate?change/b*100:NaN;
+    return signed(change,format)+(Number.isFinite(rate)?`（${signed(rate,n=>n.toFixed(1)+'%')}）`:'');
+  }
+  const hasMissing=now.missing||old.missing;
+  const allMissing=s=>s.missing>0&&!s.priced;
+  const costValue=s=>!s.count?'无记录':allMissing(s)?'缺价':yuan(s.cost);
+  const costDelta=allMissing(now)||allMissing(old)?'无法比较':delta(now.cost,old.cost,yuan,!hasMissing);
+  const metric=(label,value,detail)=>`<div class="activity-stat"><span>${label}</span><strong>${esc(value)}</strong><span>${esc(detail)}</span></div>`;
+  const notes=[];
+  if(!now.count||!old.count)notes.push(`${!now.count?'本期无匹配记录。':''}${!old.count?'上期无匹配记录。':''}`);
+  if(hasMissing)notes.push(`本期 ${nf(now.missing)} 条、上期 ${nf(old.missing)} 条缺价；只比较已知费用，不计算费用变化率。`);
+  box.innerHTML=`本期 ${esc(from)} 至 ${esc(to)} · 上期 ${prior.from} 至 ${prior.to}<div class="activity-stats">`+
+    metric('Token 变化',delta(now.total,old.total,compactToken),`本期 ${compactToken(now.total)} / 上期 ${compactToken(old.total)}`)+
+    metric('已知参考费用变化',costDelta,`本期 ${costValue(now)} / 上期 ${costValue(old)}`)+
+    metric('Token 增量最大的模型',top?`${top.prov} / ${top.model}`:'无正增量',top?`较上期 +${compactToken(growth)} Token${ties>1?' · '+nf(ties)+' 个模型并列':''}`:'')+
+    '</div>'+notes.join(' ');
 }
 function syncDatePresets() {
   const from=$('#gfrom').value,to=$('#gto').value,latest=latestReportDate();
@@ -719,7 +774,8 @@ function applyGlobal() {
   const providers=new Set(selectedFilterValues('gprovider')),selectedModels=new Set(selectedFilterValues('gmodel'));
   const excludeProviders=selectedFilterMode('gprovider')==='exclude',excludeModels=selectedFilterMode('gmodel')==='exclude';
   const matches=(value,selected,exclude)=>!selected.size||(exclude?!selected.has(value):selected.has(value));
-  const rows=invalidDates?[]:ORIGINAL.rows.filter(r=>(!from||r.d>=from)&&(!to||r.d<=to)&&(!device||(r.device_ids||[]).includes(device))&&matches(r.prov,providers,excludeProviders)&&matches(modelKey(r.model,r.prov),selectedModels,excludeModels));
+  const inScope=r=>(!device||(r.device_ids||[]).includes(device))&&matches(r.prov,providers,excludeProviders)&&matches(modelKey(r.model,r.prov),selectedModels,excludeModels);
+  const rows=invalidDates?[]:ORIGINAL.rows.filter(r=>(!from||r.d>=from)&&(!to||r.d<=to)&&inScope(r));
   const hasUsageOrCost=r=>r.tot || r.cost || r.cost_missing;
   const empty=!rows.some(hasUsageOrCost),noData=!ORIGINAL.rows.some(hasUsageOrCost);
   const readOnly=$('#readonly-banner').hidden===false;
@@ -730,9 +786,12 @@ function applyGlobal() {
   $('#export-status').textContent='';
   syncDatePresets();
   const models=new Map(),sessions=new Map(),projects=new Map(),daily=new Map(),hours=new Map(),devices=new Map();
+  let total=0,cost=0,missing=0,priced=false;
   rows.forEach(r=>{
+    total+=r.tot;cost+=r.cost;
+    if(r.cost_missing)missing++;else if(r.tot||r.cost)priced=true;
     // Keep ledger groups distinct; only filters and distributions combine display aliases.
-    const key=JSON.stringify([r.prov,r.model]);
+    const key=ledgerModelKey(r);
     if(!sessions.has(r.sid))sessions.set(r.sid,{id:r.sid,title:r.title||'未命名会话',project:r.proj,models:new Set(),devices:new Set(),messages:0,total:0,input:0,output:0,cache:0,cost:0,missing:0,last:r.t});
     const s=sessions.get(r.sid);s.models.add(r.prov+'/'+r.model);s.devices.add(r.devices);s.last=s.last>r.t?s.last:r.t;
     s.messages++;
@@ -751,9 +810,10 @@ function applyGlobal() {
     }
     (r.device_ids||[]).forEach(id=>{if(!devices.has(id))devices.set(id,{id,name:deviceNames.get(id)||id,messages:0,total:0,cost:0,missing:0});const d=devices.get(id);d.messages++;d.total+=r.tot;d.cost+=r.cost;d.missing+=r.cost_missing?1:0;});
   });
-  const total=rows.reduce((n,r)=>n+r.tot,0),days=[...daily.values()].sort((a,b)=>a.date.localeCompare(b.date));
+  const days=[...daily.values()].sort((a,b)=>a.date.localeCompare(b.date));
   DATA={...ORIGINAL,rows,models:[...models.values()].map(m=>({...m,share:100*m.total/(total||1)})).sort((a,b)=>b.total-a.total),sessions:[...sessions.values()].filter(s=>s.total||s.cost||s.missing).map(s=>({...s,models:[...s.models].join(', '),devices:[...s.devices].join(', ')})).sort((a,b)=>b.total-a.total),projects:[...projects.values()].map(p=>({...p,sessions:p.sessions.size,devices:[...p.devices].join(', ')})).sort((a,b)=>b.total-a.total),daily:days,days:days.filter(d=>d.total>0).map(d=>d.date),activity_hours:[...hours.values()],devices:[...devices.values()]};
-  const cost=rows.reduce((n,r)=>n+r.cost,0),missing=rows.filter(r=>r.cost_missing).length;
+  comparisonState={from,to,inScope,now:{total,cost,missing,count:rows.length,priced}};
+  renderPeriodComparison();
   const values=[compactToken(total),compactToken(rows.reduce((n,r)=>n+r.out,0)),compactToken(rows.reduce((n,r)=>n+r.cr,0)),nf(rows.length),costLabel(cost,missing),'$'+rows.reduce((n,r)=>n+r.original_cost,0).toFixed(2)];
   document.querySelectorAll('.k-value').forEach((e,i)=>e.textContent=values[i]);
   const input=rows.reduce((n,r)=>n+r.in,0),cache=rows.reduce((n,r)=>n+r.cr,0);
@@ -766,8 +826,10 @@ function applyGlobal() {
   renderSummaries();renderModelDistribution('#model-distribution','total',n=>compactToken(n)+' token');renderModelDistribution('#model-cost-distribution','cost',(n,missing)=>costLabel(n,missing));drawActivity();page=0;render();saveFilterState();
 }
 ['gfrom','gto','gdevice'].forEach(id=>$('#'+id).onchange=applyGlobal);
+$('#compare-previous').onchange=()=>{renderPeriodComparison();saveFilterState();};
 $('#greset').onclick=()=>{
   ['gfrom','gto','gdevice'].forEach(id=>$('#'+id).value='');
+  $('#compare-previous').checked=false;
   ['gprovider','gmodel'].forEach(id=>{filterOptions(id).querySelectorAll('input[type=checkbox]').forEach(input=>{input.checked=input.hasAttribute('data-filter-all');});$('#'+id+'-mode').value='include';syncFilterMenu(id);$('#'+id+'-search').value='';updateFilterSearch(id);});
   ['gprovider','gmodel'].forEach(id=>{if($('#'+id+'-dialog').open)$('#'+id+'-dialog').close();});
   if($('#gdate-dialog').open)$('#gdate-dialog').close();

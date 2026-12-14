@@ -146,6 +146,8 @@ dialog::backdrop{background:#11182799}
 .sync-times dd{margin:0;font-variant-numeric:tabular-nums}
 .sync-help{margin:16px 0 0;font-size:13px;color:#53617b;line-height:1.7}
 .overview-panel .toolbar{margin:8px 0 12px}
+.compare-toggle{display:inline-flex;align-items:center;gap:4px;min-height:34px;font-size:13px;cursor:pointer}.compare-toggle input{margin:0;accent-color:var(--accent)}
+.period-comparison{margin:0 0 12px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}.period-comparison .activity-stats{margin:6px 0}
 .overview-panel .filter-trigger,.overview-panel select{min-height:34px}
 #gdate{min-width:108px;justify-content:space-between}
 .date-dialog{width:min(520px,92vw)}

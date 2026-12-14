@@ -1,6 +1,6 @@
 # OpenCode Usage
 
-[![测试状态](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml) · 当前版本 **0.2.9** · Python 3.9+ · Windows / macOS / Linux
+[![测试状态](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml) · 当前版本 **0.2.10** · Python 3.9+ · Windows / macOS / Linux
 
 OpenCode Usage（OCU）在本地汇总 OpenCode 的使用记录，可在终端或浏览器中查看各设备、模型和会话的 Token 用量与参考费用。运行时仅依赖 Python 标准库。
 
@@ -8,7 +8,7 @@ OpenCode Usage（OCU）在本地汇总 OpenCode 的使用记录，可在终端�
 
 | 功能 | 说明 |
 | --- | --- |
-| 用量分析 | 区分输入、输出、推理和缓存用量，展示每日趋势与活跃时段。选择日期可查看当日各会话的用量。 |
+| 用量分析 | 查看用量趋势、活跃时段和会话明细；与前一等长周期比较 Token 和已知参考费用，找出用量增长最多的模型。 |
 | 费用对照 | 按供应商或模型查看原始费用（美元）与参考费用（人民币）。无法估价的记录标为“缺价”。 |
 | 跨设备汇总 | 手动导入或通过云盘交换快照，按消息去重并保留设备来源。自动交换默认不含会话标题和项目路径。 |
 | 会话管理 | 在终端或交互式网页看板中进入、重命名或批量删除本机会话。删除会话不会清除已采集的用量记录。 |

@@ -44,22 +44,34 @@ def refresh_metadata(source, ledger):
             c.execute("INSERT INTO session_meta VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title,directory=excluded.directory,project=excluded.project,time_updated=excluded.time_updated,last_seen=excluded.last_seen", (sid,title,directory,directory,None,created,updated,int(datetime.now().timestamp()*1000)))
 
 
-def configured_estimate(row, providers, settings):
-    """Return a complete current-config estimate, or None when unavailable."""
-    if settings and datetime.fromtimestamp(row['created_ms']/1000, settings['tz']).date() >= datetime.now(settings['tz']).date():
-        from .price_migration import convert_opencode
-        try:
-            provider = providers.get(row['provider'], {})
-            model = provider.get('models', {}).get(row['model'])
-            if isinstance(model, dict) and 'cost' in model:
-                rules = convert_opencode({row['provider']: {'models': {row['model']: model}}}, '0001-01-01')
-                candidate = dict(settings, prices=rules)
-                amount, missing = estimate(row, {}, candidate)
-                if not missing:
-                    return amount
-        except (ValueError, TypeError, AttributeError):
-            pass
+def configured_tariff(row, providers, settings):
+    """Return (matched tariff, CNY amount) only for an eligible, complete live price."""
+    if not providers or not settings or not any(row[k] for k in core.COUNTS):
+        return None
+    day = datetime.fromtimestamp(row['created_ms']/1000, settings['tz']).date()
+    if day < datetime.now(settings['tz']).date():
+        return None
+    from .price_migration import convert_opencode
+    from .reference_costs import context_amount, select_tariff
+    try:
+        provider = providers.get(row['provider'], {})
+        model = provider.get('models', {}).get(row['model'])
+        if isinstance(model, dict) and 'cost' in model:
+            price, = convert_opencode({row['provider']: {'models': {row['model']: model}}}, '0001-01-01')
+            tariff = select_tariff(row, price, 'opencode_context')
+            amount = context_amount(row, tariff)
+            if amount is not None:
+                cny = amount * settings['usd_to_cny']
+                if core.finite_number(cny):
+                    return tariff, cny
+    except (ValueError, TypeError, AttributeError):
+        pass
     return None
+
+
+def configured_estimate(row, providers, settings):
+    selected = configured_tariff(row, providers, settings)
+    return selected[1] if selected is not None else None
 
 
 def select_price_rule(row, settings, price_index=None):
@@ -76,6 +88,26 @@ def select_price_rule(row, settings, price_index=None):
     return max(applicable, key=lambda price: price['effective_from']) if applicable else None
 
 
+def local_price(row, settings, price_index=None, snapshot=None):
+    """Resolve workspace/built-in sources after an unavailable current-config price."""
+    provider = row['provider']
+    price = select_price_rule(row, settings, price_index)
+    if price is not None and price.get('pricing_type') != 'deepseek_legacy':
+        return 'rule', price
+    if price is None and provider == 'reverix' and snapshot and row['model'] in snapshot.get('models', {}):
+        return 'snapshot', snapshot['models'][row['model']]
+    if provider in (settings['free_providers'] if settings else {'relay-ai', 'intern', 'paratera'}):
+        return 'free', None
+    if price is None and provider == 'deepseek' and not (settings and settings.get('deepseek_prices_migrated')):
+        from .price_migration import BUILTIN_DEEPSEEK
+        price = BUILTIN_DEEPSEEK.get(row['model'])
+    # DeepSeek's historical tariff cannot price a cache write; use the recorded
+    # charge if present, not a partial token estimate. This is not a free rate.
+    if price is not None and not row['cache_write']:
+        return 'rule', price
+    return 'recorded', None
+
+
 def _estimate(row, providers, settings=None, price_index=None):
     """Port the local report's reference pricing, without changing stored cost."""
     fx = settings['usd_to_cny'] if settings else FX
@@ -85,52 +117,25 @@ def _estimate(row, providers, settings=None, price_index=None):
     configured = configured_estimate(row, providers, settings)
     if configured is not None:
         return configured, False
-    if settings:
-        price = select_price_rule(row, settings, price_index)
-        if price is not None:
-            if price.get('pricing_type') == 'deepseek_legacy' and row['provider'] in settings['free_providers']:
-                return 0.0, False
-            if price.get('pricing_type') == 'reverix_legacy':
-                from .reference_costs import reverix_price
-                amount = reverix_price(row, {'models': {row['model']: price}})
-                return (amount, False) if amount is not None else (0.0, True)
-            if price.get('pricing_type') == 'deepseek_legacy':
-                if row['cache_write']:
-                    return row['cost'] * fx, row['cost'] == 0 and any(row[k] for k in core.COUNTS)
-                local = datetime.fromtimestamp(row['created_ms']/1000, BEIJING)
-                day = local.date().isoformat()
-                peak = not price['window_start'] <= day <= price['window_end'] or (day not in price['holidays'] and local.weekday() < 5 and (9 <= local.hour < 12 or 14 <= local.hour < 18))
-                rates = price['peak'] if peak else price
-                return sum(row[k] * rates[k] for k in ('input', 'cache_read', 'output')) / 1e6, False
-            if price.get('pricing_type') == 'opencode_context':
-                import re
-                context = row['input'] + row['cache_read'] + row['cache_write']
-                tiers = []
-                for tier in price.get('tiers', []):
-                    match = re.fullmatch(r'上下文\s*>\s*(\d+)', tier['condition'])
-                    if match and context > int(match[1]):
-                        tiers.append((int(match[1]), tier))
-                selected = max(tiers, key=lambda item: item[0])[1] if tiers else price
-                counts = {'input': row['input'], 'output': row['output'] + row['reasoning'],
-                          'cache_read': row['cache_read'], 'cache_write': row['cache_write']}
-                if any(count and selected.get(key) is None for key, count in counts.items()):
-                    return 0.0, True
-                return sum(count * (selected.get(key) or 0) for key, count in counts.items()) / 1e6 * fx, False
-            if any(row[k] and price.get(k) is None for k in core.COUNTS):
-                return 0.0, True
-            amount = sum(row[k] * (price.get(k) or 0) for k in core.COUNTS)/1e6
-            return amount * (fx if price.get('currency', 'CNY') == 'USD' else 1), False
-    if row["provider"] in (settings['free_providers'] if settings else {"relay-ai", "intern", "paratera"}):
+    source, price = local_price(row, settings, price_index)
+    if source == 'free':
         return 0.0, False
-    if row["provider"] == "deepseek" and not row["cache_write"] and not (settings and settings.get('deepseek_prices_migrated')):
-        rates = {"deepseek-flash": ((1, .02, 4), (2, .04, 8)), "deepseek-v4-pro": ((4.5, .15, 13.5), (9, .30, 27))}
-        if row["model"] in rates:
-            local = datetime.fromtimestamp(row["created_ms"] / 1000, BEIJING)
-            day = local.strftime("%Y-%m-%d")
-            holidays = {"2026-09-25", *[f"2026-10-{d:02d}" for d in range(1, 8)]}
-            peak = not "2026-09-25" <= day <= "2026-12-31" or (day not in holidays and local.weekday() < 5 and (9 <= local.hour < 12 or 14 <= local.hour < 18))
-            inp, cache, output = rates[row["model"]][int(peak)]
-            return (row["input"] * inp + row["cache_read"] * cache + row["output"] * output) / 1e6, False
+    if price is not None:
+        kind = price.get('pricing_type')
+        if kind in ('deepseek_legacy', 'reverix_legacy', 'opencode_context'):
+            from .reference_costs import context_amount, select_tariff
+            tariff = select_tariff(row, price, kind)
+            if kind == 'deepseek_legacy':
+                _, rates = tariff
+                return sum(row[k] * rates[k] for k in ('input', 'cache_read', 'output')) / 1e6, False
+            amount = context_amount(row, tariff)
+            if amount is None:
+                return 0.0, True
+            return amount * (fx if kind == 'opencode_context' else 1), False
+        if any(row[k] and price.get(k) is None for k in core.COUNTS):
+            return 0.0, True
+        amount = sum(row[k] * (price.get(k) or 0) for k in core.COUNTS)/1e6
+        return amount * (fx if price.get('currency', 'CNY') == 'USD' else 1), False
     if row["provider"].startswith("reverix") and row["cost"] == 0 and sum(row[k] for k in core.COUNTS) and settings is None:
         prices = providers.get(row["provider"], {}).get("models", {}).get(row["model"], {}).get("cost")
         prices = [prices] if isinstance(prices, dict) else prices

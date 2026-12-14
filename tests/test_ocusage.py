@@ -242,6 +242,13 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT count(*) FROM usage').fetchone()[0], 1)
         with self.assertRaises(ValueError):
             workspace.migrate(source, dest)
+        # A case-insensitive alias must not let staging recursively copy the workspace into itself.
+        alias = source.with_name(source.name.upper())
+        nested = (alias if alias.is_dir() else source) / 'nested' / 'moved'
+        with self.assertRaisesRegex(ValueError, '源目录之外'):
+            workspace.migrate(source, nested)
+        self.assertFalse(nested.parent.exists())
+
     def test_direct_report_writes_markdown(self):
         ocusage.collect(self.db, self.ledger)
         snapshot = self.dir / "report.json"

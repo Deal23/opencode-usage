@@ -28,10 +28,18 @@ class SyncAcceptanceTests(unittest.TestCase):
         self.assertEqual(exchange["b_imported_added"], 1)
         self.assertEqual(exchange["a_return_imported_added"], 1)
         self.assertEqual(exchange["final_records_each"], 2)
+        self.assertEqual(exchange["repeat"], {
+            "a_format": "gzip",
+            "b_format": "json",
+            "b_updated": 1,
+            "a_while_delayed_updated": 0,
+            "a_return_updated": 1,
+            "a_format_after_switch": "json",
+        })
 
         duplicate = report["scenarios"]["duplicate_idempotent"]
-        self.assertGreaterEqual(duplicate["a_skipped"], 1)
-        self.assertGreaterEqual(duplicate["b_skipped"], 1)
+        self.assertEqual(duplicate["a_skipped"], 1)
+        self.assertEqual(duplicate["b_skipped"], 1)
         self.assertEqual(duplicate["added"], 0)
         self.assertEqual(duplicate["updated"], 0)
 

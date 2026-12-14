@@ -1,10 +1,12 @@
 """Content-addressed snapshot receipt state and local-device publication."""
+import hashlib
 import json
+import os
 from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timezone
 
-from . import core
+from . import core, files
 from .workspace import state_path, inbox
 
 
@@ -13,12 +15,17 @@ def import_snapshot(source, ledger, device_name=None):
     return merge_snapshot(core.read_snapshot(source), ledger, device_name)['added']
 
 
+def _archive(source, home, data):
+    compressed = Path(source).suffix.lower() == '.gz'
+    suffix = '.snapshot.json.gz' if compressed else '.snapshot.json'
+    dest = inbox(home)/f'{core.content_hash(data)}{suffix}'
+    core.atomic_json(dest, data, compress=compressed)
+    return dest
+
+
 def archive_snapshot(source, home):
     """Validate and retain a normalized copy without modifying its source."""
-    data = core.read_snapshot(source)
-    dest = inbox(home)/f'{core.content_hash(data)}.snapshot.json'
-    core.atomic_json(dest, data)
-    return dest
+    return _archive(source, home, core.read_snapshot(source))
 
 
 def merge_snapshot(data, ledger, device_name=None):
@@ -56,8 +63,7 @@ def merge_snapshot(data, ledger, device_name=None):
 
 def accept(home, source, data, ledger, device_name=None):
     """Shared manual/automatic import: retain retry input until receipt is saved."""
-    archived = inbox(home)/f'{core.content_hash(data)}.snapshot.json'
-    core.atomic_json(archived, data)
+    archived = _archive(source, home, data)
     result = merge_snapshot(data, ledger, device_name)
     receive(home, data, source)
     consume(home, archived)
@@ -98,6 +104,17 @@ def receive(home, data, source, check_only=False):
     core.atomic_json(state_path(home, 'sync-state.json'), state)
 
 
+def skip_received(home, data, source):
+    """A newer export can replay an acknowledged payload (including a format switch)."""
+    previous = load(home)['devices'].get(data['device'], {})
+    if core.content_hash(data) not in previous.get('recent_hashes', []):
+        return False
+    if str(data.get('exported_at') or '') > str(previous.get('exported_at') or ''):
+        receive(home, data, source)  # Advance the receipt without merging twice.
+    consume(home, source)
+    return True
+
+
 def consume(home, path):
     """Delete only an acknowledged local inbox item, never an external source."""
     path = Path(path)
@@ -106,26 +123,171 @@ def consume(home, path):
         path.unlink(missing_ok=True)
 
 
+def publication_names(device):
+    plain = f'{device}.snapshot.json'
+    return plain, plain + '.gz'
+
+
+def _heartbeat(folder, device):
+    path = folder/f'{device}.status.json'
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f'设备心跳不是普通文件：{path.name}')
+    if not path.exists():
+        return {}
+    beat = json.loads(path.read_text(encoding='utf-8'))
+    if (not isinstance(beat, dict) or beat.get('format') != 'ocusage-status' or
+            beat.get('version') != 1 or beat.get('device') != device):
+        raise ValueError(f'设备心跳格式无效：{path.name}')
+    return beat
+
+
+def current_exchange_snapshot(path, data):
+    """Select a committed publication, not the last suffix in glob order."""
+    device = data['device']
+    names = publication_names(device)
+    if path.name not in names:
+        return True  # Manually named source; there is no automatic slot to resolve.
+    alternate = path.with_name(names[1] if path.name == names[0] else names[0])
+    if not alternate.exists() and not alternate.is_symlink():
+        return True  # A single snapshot never depends on heartbeat delivery.
+    try:
+        advertised = _heartbeat(path.parent, device).get('content_hash')
+    except (ValueError, OSError):
+        advertised = None
+    digest = core.content_hash(data)
+    if digest == advertised:
+        return True
+    if alternate.is_symlink() or not alternate.is_file():
+        raise ValueError('交换快照存在未确认的同名副本')
+    other = core.read_snapshot(alternate)
+    if other['device'] != device:
+        return True
+    other_digest = core.content_hash(other)
+    if digest == other_digest:
+        return True  # Regular receipt processing will deduplicate the second copy.
+    if advertised == other_digest:
+        return False
+    raise ValueError('两种交换快照内容不同，等待发布心跳确认')
+
+
+def _read_publication(path, device, repair_receipt=None):
+    """Return only verified receipt fields, or None if this slot needs a rewrite."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f'自动发布目标不是普通文件：{path.name}')
+    data = core.read_snapshot(path)
+    if (data['version'] != 2 or data['device'] != device or not isinstance(data.get('exported_at'), str) or
+            not isinstance(data.get('content_hash'), str)):
+        raise ValueError(f'不是本机的自动发布快照，保留原文件：{path.name}')
+    digest = core.content_hash(data)
+    if digest != data['content_hash']:
+        # A sole, previously published slot can be repaired, never reused on its header alone.
+        if (repair_receipt and _published_here(path, device, repair_receipt) and
+                repair_receipt.get('exported_at') == data['exported_at'] and
+                repair_receipt.get('content_hash') == data['content_hash']):
+            return None
+        raise ValueError(f'快照内容哈希无效：{path.name}')
+    if not core.valid_export_time(data['exported_at']):
+        return None
+    return dict(exported_at=data['exported_at'], content_hash=digest, records=len(data['records']))
+
+
+def _publication_key(path):
+    # Bind the local receipt to the exact destination without leaking its path into reports.
+    return hashlib.sha256(os.fsencode(path)).hexdigest()
+
+
+def _published_here(path, device, previous):
+    if previous.get('device') != device:
+        return False
+    if 'target_key' in previous:
+        return previous['target_key'] == _publication_key(path)
+    # 0.2.6 always wrote plain JSON and didn't record a destination key.
+    return path.name == publication_names(device)[0]
+
+
+def _retire_previous(path, device, previous, beat):
+    """Only retire a file matching our prior publication receipt, never an import or v1 source."""
+    if not _published_here(path, device, previous):
+        return
+    if beat and (beat.get('content_hash') != previous.get('content_hash') or
+                 beat.get('checked_at') != previous.get('checked_at')):
+        return
+    try:
+        before = path.lstat()
+        if before.st_nlink != 1:
+            return
+        data = _read_publication(path, device)
+        if (data is None or data['exported_at'] != previous.get('exported_at') or
+                data['content_hash'] != previous.get('content_hash')):
+            return
+        after = path.lstat()
+    except (ValueError, OSError):
+        return  # Missing, invalid, unreadable, or legacy: leave it alone.
+    if os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns and before.st_mtime_ns == after.st_mtime_ns:
+        path.unlink()
+
+
+def _file_stamp(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+
+def _publish_snapshot(ledger, device, config, destination, repair_receipt):
+    before = _file_stamp(destination)
+    current = _read_publication(destination, device, repair_receipt) if before is not None else None
+    data = core.export_data(ledger, device, config['device_name'], include_metadata=config.get('sync_metadata', False),
+                            local_only=not config.get('relay_history', False))
+    digest = data['content_hash']
+    # The exchange client may replace the file while we read it or build the export.
+    if _file_stamp(destination) != before:
+        raise ValueError(f'自动发布目标已发生变化，请重试：{destination.name}')
+    if current is not None and current['content_hash'] == digest:
+        return current
+
+    core.atomic_json(destination, data, compress=destination.suffix == '.gz')
+    del data  # Don't hold the ledger export while parsing its on-disk replacement.
+    before = _file_stamp(destination)
+    current = _read_publication(destination, device)
+    if current is None or current['content_hash'] != digest or _file_stamp(destination) != before:
+        raise ValueError(f'新发布快照验证失败：{destination.name}')
+    return current
+
+
 def publish(home, ledger, device, config):
-    exchange = Path(config['exchange'])
-    validate_exchange(home, exchange)
+    """Publish the verified local snapshot and heartbeat; return its on-disk format and byte count."""
+    exchange = validate_exchange(home, config['exchange'])
+    names = publication_names(device)
+    if Path(names[0]).name != names[0] or '\\' in device:
+        raise ValueError('设备 ID 不能包含路径')
+    compressed = config.get('compress_snapshots', False)
+    if type(compressed) is not bool:
+        raise ValueError('compress_snapshots 必须是布尔值')
     exchange.mkdir(parents=True, exist_ok=True)
-    destination = exchange/f'{device}.snapshot.json'
-    core.export(ledger, device, destination, config['device_name'], include_metadata=config.get('sync_metadata', False),
-                local_only=not config.get('relay_history', False))
+    destination, alternate = (exchange/name for name in (reversed(names) if compressed else names))
     state = load(home)
-    data = json.loads(destination.read_text(encoding='utf-8'))
-    state['published'] = dict(device=device, exported_at=data['exported_at'],
-        checked_at=datetime.now(timezone.utc).isoformat(), content_hash=data['content_hash'],
-        records=len(data['records']), transport='unknown')
-    core.atomic_json(state_path(home, 'sync-state.json'), state)
-    # Small independent heartbeat: unchanged usage snapshots need not be rewritten.
+    previous = state.get('published', {})
+    if not isinstance(previous, dict):
+        raise ValueError('本机发布状态格式无效')
+    beat = _heartbeat(exchange, device)
+    switching = alternate.exists()
+    receipt = _publish_snapshot(ledger, device, config, destination, None if switching else previous)
+    result = files.snapshot_file_info(destination)
+    state['published'] = dict(device=device, checked_at=datetime.now(timezone.utc).isoformat(),
+        transport='unknown', target_key=_publication_key(destination), **receipt, **result)
     last = state_path(home, 'collection-status.json')
     collection = json.loads(last.read_text(encoding='utf-8')) if last.exists() else {}
+    if switching:
+        # A failed unlink leaves the old receipt and heartbeat intact for retry.
+        _retire_previous(alternate, device, previous, beat)
     core.atomic_json(exchange/f'{device}.status.json', dict(format='ocusage-status', version=1,
         device=device, name=config['device_name'], checked_at=state['published']['checked_at'],
         last_success=collection.get('last_success'), collection_ok=collection.get('ok'),
-        content_hash=data['content_hash']))
+        content_hash=receipt['content_hash']))
+    core.atomic_json(state_path(home, 'sync-state.json'), state)
+    return result
 
 
 def validate_exchange(home, exchange):

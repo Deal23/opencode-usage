@@ -35,8 +35,6 @@ class BrowserIntegrationTests(unittest.TestCase):
         with closing(sqlite3.connect(ledger)) as db, db:
             dashboard.metadata_schema(db)
             db.execute('INSERT INTO session_meta(session_id,title,project) VALUES (?,?,?)', ('s', historical_title, '/project'))
-        snapshot = home/'external.snapshot.json'
-        core.export(ledger, 'local', snapshot, 'local')
         page_path = home/'reports'/'report.html'
         fake_sessions = [{'id': 'ses_local', 'title': 'old title', 'location': {'directory': str(home)}}]
         local_row = {'会话ID': 'ses_local', '会话标题': 'old title', '目录': str(home), '模型': 'p/model',
@@ -190,12 +188,19 @@ class BrowserIntegrationTests(unittest.TestCase):
                 page.locator('#price-file-save').click()
                 page.wait_for_function("!document.querySelector('#price-file-save').disabled")
                 self.assertEqual(callbacks['settings']('settings-get', {})['active_price_file'], '')
-                export = home/'web.snapshot.json'
-                page.locator('#snapshot-path').fill(str(export))
+                export_dir = home/'web-exports'
+                export_dir.mkdir()
+                self.assertFalse(page.locator('#sync-compress').is_checked())
+                self.assertFalse(page.locator('#export-compress').is_checked())
+                page.locator('#export-dir').fill(str(export_dir))
+                page.locator('#export-compress').check()
+                page.locator('#export-dir-save').click()
+                page.locator('.group-status').get_by_text('本地快照导出设置已保存', exact=False).wait_for()
                 page.locator('#snapshot-metadata').uncheck()
                 page.locator('#export-snapshot').click()
-                page.locator('.group-status').get_by_text('快照已导出', exact=False).wait_for()
-                self.assertEqual(core.read_snapshot(export)['sessions'], [])
+                page.locator('.group-status').get_by_text('仅用量快照', exact=False).wait_for()
+                snapshot, = export_dir.glob('*.json.gz')
+                self.assertEqual(core.read_snapshot(snapshot)['sessions'], [])
                 for width in (1440, 390):
                     page.set_viewport_size({'width': width, 'height': 900})
                     for field, button in (('#device-name', '#device-save'), ('#source-path', '#source-save'), ('#settings-rate', '#settings-save'), ('#workspace-path', '#open-workspace'), ('#workspace-path', '#migrate-workspace')):
@@ -225,8 +230,16 @@ class BrowserIntegrationTests(unittest.TestCase):
                 page.locator('.group-status').get_by_text('CSV 已导出', exact=False).wait_for()
                 self.assertTrue((home/'reports'/'total.csv').is_file())
                 page.locator('#sync-exchange').fill(exchange.name)
+                page.locator('#sync-compress').check()
                 page.locator('#sync-save').click()
                 page.locator('.group-status').get_by_text('同步设置已保存', exact=False).wait_for()
+                page.locator('#sync-compress').uncheck()
+                page.locator('#export-compress').uncheck()
+                page.locator('#settings-close').click()
+                page.locator('#settings-open').click()
+                page.wait_for_function("!document.querySelector('#settings-save').disabled")
+                self.assertTrue(page.locator('#sync-compress').is_checked())
+                self.assertTrue(page.locator('#export-compress').is_checked())
                 with patch('opencode_usage.report_server.choose_snapshot', return_value=str(snapshot)) as picker:
                     page.locator('#import-snapshot').click()
                     page.locator('#confirm-dialog').wait_for(state='visible')

@@ -72,8 +72,11 @@ def settings_from_browser(context, action, data):
             return {'message': f'快照已导出：{dest}。' + actions.export_summary(dest, metadata)}
         if action == 'export-dir-save':
             value = data.get('path')
+            compress = data.get('compress_exports', config.get('compress_exports', False))
             if not isinstance(value, str):
                 raise ValueError('导出目录无效。')
+            if type(compress) is not bool:
+                raise ValueError('本地快照压缩设置无效。')
             if value.strip():
                 folder = local_path(value.strip())
                 if not folder.is_dir():
@@ -81,8 +84,9 @@ def settings_from_browser(context, action, data):
                 config['export_dir'] = str(folder.resolve())
             else:
                 config.pop('export_dir', None)
+            config['compress_exports'] = compress
             core.atomic_json(home/'menu-config.json', config)
-            return {'message': '默认快照导出目录已保存。'}
+            return {'message': '本地快照导出设置已保存。'}
         if action in ('prices-get', 'prices-preview', 'prices-save'):
             from . import prices
             from .workspace import active_price_path
@@ -188,8 +192,11 @@ def settings_from_browser(context, action, data):
             metadata, relay = data.get('sync_metadata'), data.get('relay_history')
             price_file = data.get('price_sync_file', config.get('price_sync_file', ''))
             price_mode = data.get('price_sync_mode', config.get('price_sync_mode', 'append'))
+            compress = data.get('compress_snapshots', config.get('compress_snapshots', False))
             if not isinstance(exchange, str) or type(metadata) is not bool or type(relay) is not bool:
                 raise ValueError('同步设置无效。')
+            if type(compress) is not bool:
+                raise ValueError('交换快照压缩设置无效。')
             if not isinstance(price_file, str):
                 raise ValueError('价格同步文件路径无效。')
             if price_file.strip() and config.get('active_price_file'):
@@ -215,6 +222,7 @@ def settings_from_browser(context, action, data):
             else:
                 config.pop('exchange', None)
             config['sync_metadata'], config['relay_history'] = metadata, relay
+            config['compress_snapshots'] = compress
             core.atomic_json(home/'menu-config.json', config)
             return {'message': '同步设置已保存。'}
         if action == 'price-file-save':
@@ -264,6 +272,7 @@ def settings_from_browser(context, action, data):
         return {'timezone_offset': current['timezone_offset'], 'usd_to_cny': current['usd_to_cny'],
                 'check_updates': config.get('check_updates', True), 'exchange': config.get('exchange', ''), 'price_sync_file': config.get('price_sync_file', ''), 'price_sync_mode': config.get('price_sync_mode', 'append'),
                 'sync_metadata': config.get('sync_metadata', False), 'relay_history': config.get('relay_history', False),
+                'compress_snapshots': config.get('compress_snapshots', False), 'compress_exports': config.get('compress_exports', False),
                 'device_name': config.get('device_name', ''), 'db': config.get('db', ''),
                 'workspace': str(home.resolve()), 'price_path': config.get('active_price_file') or str(price_path(home, 'model-prices.json').resolve()), 'active_price_file': config.get('active_price_file', ''), 'export_dir': config.get('export_dir', '')}
     finally:

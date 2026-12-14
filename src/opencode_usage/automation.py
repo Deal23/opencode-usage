@@ -12,7 +12,7 @@ from xml.sax.saxutils import escape
 from . import core, profiling
 from .interaction import LedgerDiff, configuration, configured_providers, discover, identity, validate_device_name, validate_source
 from .locking import WorkspaceLockBusy, workspace_lock
-from .workspace import state_path, organize_state, inbox
+from .workspace import state_path, organize_state, inbox, snapshot_files
 
 
 REFRESH_TIMING_STAGES = ('backup', 'setup', 'collect', 'local_diff', 'import',
@@ -305,22 +305,31 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
         local_added, local_changed = ledger_diff.changes()
         ledger_diff.checkpoint()
     with timings.stage('import'):
-        paths = list(inbox(home).glob('*.snapshot.json')) + list((home/'imports').glob('*.snapshot.json'))
-        if config.get('exchange'):
-            paths += [p for p in Path(config['exchange']).glob('*.snapshot.json') if p.name != f'{device}.snapshot.json']
+        retry_dir = inbox(home)
+        paths = snapshot_files(retry_dir) + snapshot_files(home/'imports')
+        exchange = Path(config['exchange']).resolve() if config.get('exchange') else None
+        if exchange:
+            own = sync.publication_names(device)
+            paths += [p for p in snapshot_files(exchange) if p.name not in own]
         skipped = failures = metadata_updated = 0
         unique = {}
         for path in paths:
             unique.setdefault(path.resolve(), path)
         for saved in sorted(unique.values()):
             try:
-                data = core.read_snapshot(saved)
-                if config.get('exchange') and saved.resolve().parent == Path(config['exchange']).resolve() and data['device'] == device:
-                    skipped += 1
+                # Accepting another source can consume its content-addressed retry
+                # item after discovery. That is a success, not a missing input error.
+                if saved.parent == retry_dir and not saved.exists() and not saved.is_symlink():
                     continue
-                if sync.receive(home, data, saved, check_only=True):
+                if not saved.is_file():
+                    raise ValueError('快照不是普通文件')
+                data = core.read_snapshot(saved)
+                if exchange and saved.parent.resolve() == exchange:
+                    if data['device'] == device or not sync.current_exchange_snapshot(saved, data):
+                        skipped += 1
+                        continue
+                if sync.skip_received(home, data, saved):
                     skipped += 1
-                    sync.consume(home, saved)
                     continue
                 aliases = config.setdefault('device_aliases', {})
                 if data['version'] == 1 and data['device'] not in aliases:
@@ -347,11 +356,14 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
         actions.notice('尚无可用台账，本次不生成报告或导出。请修复源数据库读取问题后重新刷新。', 'warn')
         result = dict(ok=False, errors=errors, records=0, at=datetime.now(timezone.utc).isoformat())
         return _finish_refresh(result, home, timings)
+    published = None
     if config.get('exchange'):
         with timings.stage('publish'):
             try:
-                sync.publish(home, ledger, device, config)
-                actions.notice(f"已发布{'全部历史' if config.get('relay_history') else '本机来源'}快照 · {'含标题/路径，请仅用于可信设备' if config.get('sync_metadata') else '仅用量'}；云盘传输待同步工具确认。", 'ok')
+                published = sync.publish(home, ledger, device, config)
+                scope = '全部历史' if config.get('relay_history') else '本机来源'
+                privacy = '含标题/路径，请仅用于可信设备' if config.get('sync_metadata') else '仅用量'
+                actions.notice(f'已发布{scope}快照 · {privacy} · {actions.snapshot_storage_label(published)}；云盘传输待同步工具确认。', 'ok')
             except (ValueError, OSError, sqlite3.Error) as exc:
                 errors.append(f'export: {exc}')
                 actions.notice(f'发布失败：{exc}；继续生成本地报告。', 'warn')
@@ -382,4 +394,6 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
     result = dict(ok=not errors, errors=errors, records=ledger_diff.count(),
         imported=dict(added=added, updated=changed, metadata_updated=metadata_updated, skipped=skipped, failed=failures),
         at=datetime.now(timezone.utc).isoformat())
+    if published is not None:
+        result['published'] = published
     return _finish_refresh(result, home, timings)

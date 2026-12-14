@@ -16,6 +16,16 @@ class ReportServerTests(unittest.TestCase):
             {'id': 'ses_child', 'title': 'child', 'parentID': 'ses_parent'},
         ]
 
+    @patch('opencode_usage.report_server.sys.platform', 'linux')
+    @patch('opencode_usage.report_server.os.name', 'posix')
+    @patch.dict('os.environ', {'DISPLAY': ':0'})
+    @patch('opencode_usage.report_server.subprocess.run')
+    def test_browser_file_picker_offers_gzip_on_linux(self, run):
+        run.return_value.returncode = 0
+        run.return_value.stdout = '/example/usage.snapshot.json.gz\n'
+        self.assertEqual(report_server.choose_snapshot(), '/example/usage.snapshot.json.gz')
+        self.assertIn('*.json.gz', run.call_args.args[0][-1])
+
     @patch('opencode_usage.report_server.sys.platform', 'darwin')
     @patch('opencode_usage.report_server.subprocess.run')
     def test_snapshot_picker_handles_selection_and_cancel(self, run):

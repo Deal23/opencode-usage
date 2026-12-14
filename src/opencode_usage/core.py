@@ -10,6 +10,8 @@ import sqlite3
 import tempfile
 from datetime import datetime, timezone
 
+from . import files
+
 FIELDS = ("message_id", "session_id", "created_ms", "provider", "model", "input", "output", "reasoning", "cache_read", "cache_write", "cost")
 COUNTS = ("input", "output", "reasoning", "cache_read", "cache_write")
 SQLITE_MAX_INT = (1 << 63) - 1
@@ -161,9 +163,9 @@ def import_legacy(path, ledger):
     return store(rows, ledger)
 
 
-def atomic_json(path, data):
-    from .files import atomic_output
-    with atomic_output(Path(path).expanduser()) as f:
+def atomic_json(path, data, *, compress=False):
+    writer = files.atomic_gzip_output if compress else files.atomic_output
+    with writer(Path(path).expanduser()) as f:
         json.dump(data, f, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
@@ -190,7 +192,8 @@ def content_hash(data):
                                      allow_nan=False, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def export(ledger, device, dest, device_name=None, include_metadata=False, local_only=False):
+def export_data(ledger, device, device_name=None, include_metadata=False, local_only=False):
+    """Build the intended snapshot independently of the destination's reuse policy."""
     if not device.strip():
         raise ValueError("设备名不能为空")
     with closing(readonly(ledger)) as c:
@@ -212,21 +215,50 @@ def export(ledger, device, dest, device_name=None, include_metadata=False, local
                        "device_name": device_name or device, "sources": sources, "sessions": sessions,
                        "exported_at": datetime.now(timezone.utc).isoformat(), "records": rows}
     data['content_hash'] = content_hash(data)
-    dest = Path(dest)
-    if dest.is_file():
-        try:
-            if content_hash(json.loads(dest.read_text(encoding='utf-8'))) == data['content_hash']:
-                return len(rows)
-        except (OSError, ValueError, TypeError):
-            pass
-    atomic_json(dest, data)
-    return len(rows)
+    return data
+
+
+def export(ledger, device, dest, device_name=None, include_metadata=False, local_only=False):
+    data = export_data(ledger, device, device_name, include_metadata, local_only)
+    dest = Path(dest).expanduser()
+    if not (dest.is_file() and _matches_export(dest, data['content_hash'])):
+        atomic_json(dest, data, compress=dest.suffix.lower() == '.gz')
+    return len(data['records'])
+
+
+def valid_export_time(value):
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except (TypeError, ValueError):
+        return False
+
+
+def _matches_export(path, digest):
+    """Reuse a publication only with a usable timestamp and a verified digest."""
+    try:
+        previous = _load_snapshot_json(path)
+        return (previous.get('content_hash') == digest and
+                valid_export_time(previous.get('exported_at')) and
+                content_hash(previous) == digest)
+    except files.GzipLimitError:
+        raise  # Don't replace an existing publication that exceeds our read budget.
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _load_snapshot_json(path):
+    path = Path(path).expanduser()
+    text = files.read_gzip_text(path) if path.suffix.lower() == '.gz' else path.read_text(encoding='utf-8')
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError(f'快照格式无效: {path}')
+    return data
 
 
 def read_snapshot(path):
     """Read and validate one complete input before previewing or writing it."""
-    data = json.loads(Path(path).read_text(encoding='utf-8'))
-    if not isinstance(data, dict) or data.get('format') != 'ocusage-snapshot' or type(data.get('version')) is not int or data['version'] not in (1, 2) or not isinstance(data.get('device'), str) or not data['device'].strip() or not isinstance(data.get('records'), list):
+    data = _load_snapshot_json(path)
+    if data.get('format') != 'ocusage-snapshot' or type(data.get('version')) is not int or data['version'] not in (1, 2) or not isinstance(data.get('device'), str) or not data['device'].strip() or not isinstance(data.get('records'), list):
         raise ValueError(f'快照格式无效: {path}')
     mids = set()
     for row in data['records']:
@@ -324,13 +356,13 @@ def main():
     e = sub.add_parser("export")
     e.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
     e.add_argument("--device", required=True)
-    e.add_argument("--output", type=Path, required=True)
+    e.add_argument("--output", type=Path, required=True, help='输出快照路径，例如 usage.snapshot.json 或 usage.snapshot.json.gz（gzip 压缩）')
     e.add_argument('--usage-only', action='store_true', help='仅导出用量和来源，不含标题/项目；默认完整合并导出，含隐私')
     i = sub.add_parser("import-legacy", help="导入原 ocstats 台账（只读）")
     i.add_argument("source", type=Path)
     i.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
     r = sub.add_parser("report")
-    r.add_argument("snapshots", nargs="+", type=Path)
+    r.add_argument("snapshots", nargs="+", type=Path, help='输入快照，例如 usage.snapshot.json 或 usage.snapshot.json.gz（可混用）')
     r.add_argument("--output", type=Path, default=Path("report.html"))
     r.add_argument('--csv', action='store_true', help='额外导出用量及参考费用 CSV')
     b = sub.add_parser("backup", help="列出、校验备份或在临时目录执行恢复演练")

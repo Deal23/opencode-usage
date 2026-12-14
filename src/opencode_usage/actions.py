@@ -11,23 +11,31 @@ import sys
 import webbrowser
 
 from . import core
+from .files import snapshot_file_info
 from .interaction import state
 from .terminal import notice
 from .workspace import state_path
 
 
-def export_filename(device_name):
-    """Keep the readable device name in a portable, timestamped filename."""
+def export_filename(device_name, compressed=False, directory=None):
+    """Generate a portable name, avoiding existing files in the chosen directory."""
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', device_name).strip(' .')[:80] or 'device'
-    return f"usage-{name}-{datetime.now():%Y%m%d-%H%M%S}.snapshot.json"
+    base = f'usage-{name}-{datetime.now():%Y%m%d-%H%M%S}'
+    suffix = '.snapshot.json.gz' if compressed else '.snapshot.json'
+    if directory is not None:
+        candidate = Path(directory)/(base + suffix)
+        if candidate.exists() or candidate.is_symlink():
+            from uuid import uuid4
+            base += '-' + uuid4().hex
+    return base + suffix
 
 
-def export_snapshot(home, device, device_name, destination=None, include_metadata=True):
+def export_snapshot(home, device, device_name, destination=None, include_metadata=True, compressed=False):
     """Export a manual snapshot without replacing or pruning existing files."""
     from .paths import local_path
     dest = local_path(destination) if destination else Path(home)/'manual-exports'
     if not destination or dest.is_dir():
-        dest = dest/export_filename(device_name)
+        dest = dest/export_filename(device_name, compressed, directory=dest)
     if dest.exists() or dest.is_symlink():
         raise ValueError(f'目标已存在，未覆盖：{dest}')
     core.export(core.DEFAULT_LEDGER, device, dest, device_name, include_metadata=include_metadata)
@@ -43,7 +51,7 @@ def prune_exports(home, latest):
     for path in folder.iterdir():
         if path.resolve() == latest.resolve() or path.is_symlink() or not path.is_file():
             continue
-        if not re.fullmatch(r'usage-(?:(?:.+-)?\d{8}-\d{6}(?:-[0-9a-f]{32})?|\d{8}T\d{12}Z)\.snapshot\.json', path.name):
+        if not re.fullmatch(r'usage-(?:(?:.+-)?\d{8}-\d{6}(?:-[0-9a-f]{32})?|\d{8}T\d{12}Z)\.snapshot\.json(?:\.gz)?', path.name):
             continue
         try:
             core.read_snapshot(path)
@@ -52,15 +60,21 @@ def prune_exports(home, latest):
             notice(f'旧导出未清理：{path.name} · {exc}', 'warn')
 
 
+def snapshot_storage_label(info):
+    name = 'gzip' if info['format'] == 'gzip' else 'JSON'
+    return f"{name} · {info['bytes']:,} 字节"
+
+
 def export_summary(path, complete=True):
-    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    data = core.read_snapshot(path)
     rows, sessions = data['records'], data.get('sessions', [])
     sids = {r['session_id'] for r in rows}
     titled = sum(bool(s.get('title')) for s in sessions)
     projects = sum(bool(s.get('project')) for s in sessions)
     attributed = sum(bool(data.get('sources', {}).get(r['message_id'])) for r in rows)
     mode = '完整合并快照（含标题/路径隐私）' if complete else '仅用量快照（不能补齐标题/项目）'
-    return (f'{mode} · {len(rows):,} 条消息 · 来源 {attributed}/{len(rows)} 条 · '
+    storage = snapshot_storage_label(snapshot_file_info(path))
+    return (f'{mode} · {storage} · {len(rows):,} 条消息 · 来源 {attributed}/{len(rows)} 条 · '
             f'标题 {titled}/{len(sids)} 会话 · 项目 {projects}/{len(sids)} 会话；仅包含台账已有信息，不含正文或密钥。')
 
 
@@ -76,8 +90,8 @@ def choose_paths(directory=False):
             value = filedialog.askdirectory(title='选择目录')
             return [Path(value)] if value else []
         # Aqua Tk can abort the process when a filter has a compound extension.
-        filetypes = [('JSON', '*.json')] if sys.platform == 'darwin' else [
-            ('OCU 快照', '*.snapshot.json'), ('JSON', '*.json')]
+        filetypes = [('JSON', '*.json'), ('gzip', '*.gz')] if sys.platform == 'darwin' else [
+            ('OCU 快照', ('*.snapshot.json', '*.snapshot.json.gz')), ('JSON', '*.json'), ('gzip', '*.gz')]
         return [Path(p) for p in filedialog.askopenfilenames(title='选择快照，可多选', filetypes=filetypes)]
     except (ImportError, RuntimeError, OSError) as exc:
         notice(f'文件选择不可用，请输入路径：{exc}', 'warn')

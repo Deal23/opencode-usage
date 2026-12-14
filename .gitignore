@@ -5,6 +5,7 @@ __pycache__/
 *.db-*
 *.sqlite*
 *.snapshot.json
+*.snapshot.json.gz
 model-prices.json
 reverix-prices.json
 report-settings.json

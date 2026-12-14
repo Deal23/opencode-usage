@@ -23,7 +23,7 @@ def choose_snapshot():
     elif os.name == 'nt':
         script = ("Add-Type -AssemblyName System.Windows.Forms; "
                   "$d = New-Object System.Windows.Forms.OpenFileDialog; "
-                  "$d.Title = '选择 OCU 快照'; $d.Filter = 'JSON (*.json)|*.json|All files (*.*)|*.*'; "
+                  "$d.Title = '选择 OCU 快照'; $d.Filter = 'OCU 快照 (*.json;*.json.gz)|*.json;*.json.gz|All files (*.*)|*.*'; "
                   "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }")
         encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
         command = ['powershell.exe', '-NoProfile', '-STA', '-EncodedCommand', encoded]
@@ -33,7 +33,7 @@ def choose_snapshot():
             raise ValueError('当前环境无法打开文件选择器。')
         script = ('import tkinter as tk; from tkinter import filedialog; '
                   'root=tk.Tk(); root.withdraw(); '
-                  'path=filedialog.askopenfilename(title="选择 OCU 快照", filetypes=[("JSON", "*.json"), ("所有文件", "*")]); '
+                  'path=filedialog.askopenfilename(title="选择 OCU 快照", filetypes=[("OCU 快照", ("*.json", "*.json.gz")), ("所有文件", "*")]); '
                   'print(path); root.destroy()')
         command = [python, '-c', script]
     try:

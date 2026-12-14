@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the 0.2.6 two-workspace sync acceptance scenario without real user data.
+"""Run the two-workspace sync acceptance scenario without real user data.
 
 The harness simulates two machines with separate identity files, workspaces,
 source databases, and ledgers.  Only the exchange directory is shared.  Report
@@ -24,7 +24,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from opencode_usage import automation, core, interaction  # noqa: E402
+from opencode_usage import __version__, automation, core, interaction  # noqa: E402
 
 
 SCENARIOS = (
@@ -340,7 +340,7 @@ def run_acceptance():
         owner.write_bytes(original_owner)
 
         return {
-            "version": "0.2.6",
+            "version": __version__,
             "ok": True,
             "scenarios": {
                 "a_to_b_to_a": {
@@ -388,21 +388,21 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="Run the OCU 0.2.6 sync acceptance harness")
+    parser = argparse.ArgumentParser(description=f"Run the OCU {__version__} sync acceptance harness")
     parser.add_argument("--json", action="store_true", help="print the machine-readable report")
     args = parser.parse_args(argv)
     try:
         report = run_acceptance()
     except Exception as exc:  # CLI boundary: return a controlled non-zero result.
         if args.json:
-            print(json.dumps({"version": "0.2.6", "ok": False, "error": str(exc)}, ensure_ascii=False))
+            print(json.dumps({"version": __version__, "ok": False, "error": str(exc)}, ensure_ascii=False))
         else:
-            print("0.2.6 sync acceptance: FAIL: " + str(exc), file=sys.stderr)
+            print(f"{__version__} sync acceptance: FAIL: {exc}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     else:
-        print("0.2.6 sync acceptance: PASS")
+        print(f"{__version__} sync acceptance: PASS")
         for name in SCENARIOS:
             print("- " + name + ": " + json.dumps(report["scenarios"][name], ensure_ascii=False, sort_keys=True))
     return 0

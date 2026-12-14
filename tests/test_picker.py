@@ -22,8 +22,8 @@ class PickerTests(unittest.TestCase):
                     result = actions.choose_paths()
                 self.assertEqual(result, [Path('/demo/a.snapshot.json'), Path('/demo/b.json')])
                 filters = dialog.askopenfilenames.call_args.kwargs['filetypes']
-                self.assertEqual(filters, [('JSON', '*.json')] if platform == 'darwin' else
-                                 [('OCU 快照', '*.snapshot.json'), ('JSON', '*.json')])
+                self.assertEqual(filters, [('JSON', '*.json'), ('gzip', '*.gz')] if platform == 'darwin' else
+                                 [('OCU 快照', ('*.snapshot.json', '*.snapshot.json.gz')), ('JSON', '*.json'), ('gzip', '*.gz')])
                 root.destroy.assert_called_once()
 
 

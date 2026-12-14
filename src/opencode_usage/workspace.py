@@ -166,6 +166,12 @@ def inbox(home):
     return target
 
 
+def snapshot_files(folder):
+    """Enumerate only the two supported on-disk snapshot names, not temporary files."""
+    return [path for pattern in ('*.snapshot.json', '*.snapshot.json.gz')
+            for path in Path(folder).glob(pattern)]
+
+
 def organize_inbox(home):
     legacy = Path(home)/'imports'
     target = inbox(home)
@@ -173,7 +179,7 @@ def organize_inbox(home):
         return
     if legacy.is_symlink() or not legacy.is_dir():
         raise ValueError('旧导入目录不可用，未迁移')
-    paths = list(legacy.glob('*.snapshot.json'))
+    paths = snapshot_files(legacy)
     for path in paths:
         if path.is_symlink() or not path.is_file() or (target/path.name).exists() or (target/path.name).is_symlink():
             raise ValueError(f'导入队列迁移冲突，未覆盖：{path.name}')

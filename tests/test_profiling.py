@@ -103,8 +103,8 @@ class RefreshTimingTests(unittest.TestCase):
         self.ledger = self.home / 'ledger.db'
         write_source(self.source)
 
-    def run_refresh(self, source=None):
-        config = {'db': str(source or self.source), 'device_name': 'test'}
+    def run_refresh(self, source=None, **options):
+        config = {'db': str(source or self.source), 'device_name': 'test', **options}
         with patch.object(core, 'DEFAULT_LEDGER', self.ledger), \
              patch.object(Path, 'home', return_value=self.fake_home), \
              patch('sys.stdout', io.StringIO()):
@@ -125,6 +125,22 @@ class RefreshTimingTests(unittest.TestCase):
         self.assert_timings(result['timings_ms'], automation.REFRESH_TIMING_STAGES)
         last_sync = json.loads(state_path(self.home, 'last-sync.json').read_text(encoding='utf-8'))
         self.assertEqual(last_sync['timings_ms'], result['timings_ms'])
+
+    def test_refresh_reports_only_this_runs_publication_size(self):
+        exchange = self.root/'exchange'
+        for encoding, suffix in (('json', '.json'), ('gzip', '.json.gz')):
+            with self.subTest(encoding=encoding):
+                result = self.run_refresh(exchange=str(exchange), compress_snapshots=encoding == 'gzip')
+                path = exchange/('test.snapshot' + suffix)
+                self.assertTrue(result['ok'], result.get('errors'))
+                self.assertEqual(result['published'], dict(format=encoding, bytes=path.stat().st_size))
+                last = json.loads(state_path(self.home, 'last-sync.json').read_text(encoding='utf-8'))
+                self.assertEqual(last['published'], result['published'])
+        with patch('opencode_usage.sync.publish', side_effect=OSError('disk full')):
+            failure = self.run_refresh(exchange=str(exchange))
+        self.assertFalse(failure['ok'])
+        self.assertNotIn('published', failure)
+        self.assertNotIn('published', self.run_refresh())  # Exchange disabled; don't reuse a previous result.
 
     def test_failed_first_collection_still_persists_timings(self):
         result = self.run_refresh(self.root / 'missing.db')

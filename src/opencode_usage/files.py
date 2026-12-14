@@ -1,17 +1,81 @@
-"""Replace generated files only after a complete, flushed write."""
+"""Atomic generated files and bounded gzip snapshot transport."""
 from contextlib import contextmanager
+import gzip
 import os
 from pathlib import Path
 import tempfile
+import zlib
+
+
+_MIB = 1024 * 1024
+
+
+def snapshot_file_info(path):
+    """Report the published encoding and actual file length without reading its payload again."""
+    path = Path(path).expanduser()
+    return {'format': 'gzip' if path.suffix.lower() == '.gz' else 'json', 'bytes': path.stat().st_size}
+
+
+class GzipLimitError(ValueError):
+    """A policy limit, not corruption that an exporter should repair."""
+
+
+def _gzip_limit():
+    value = os.environ.get('OCU_MAX_GZIP_MIB', '512').strip()
+    try:
+        mib = int(value)
+        if not value.isascii() or not value.isdecimal() or mib <= 0:
+            raise ValueError
+    except ValueError:
+        raise GzipLimitError('OCU_MAX_GZIP_MIB 必须是正整数（MiB）；请修正设置或使用未压缩的 .json 快照。') from None
+    return mib * _MIB
+
+
+def _check_size(path, size, limit):
+    if size > limit:
+        raise GzipLimitError(f'gzip 快照未压缩大小超过 {limit // _MIB} MiB：{path}；'
+                             '请仅在可信设备上增大 OCU_MAX_GZIP_MIB，或使用未压缩的 .json 快照。')
+
+
+def read_gzip_text(path):
+    limit = _gzip_limit()
+    data = bytearray()
+    try:
+        with gzip.open(path, 'rb') as stream:
+            # Count actual expanded bytes across all members, not the trailer's ISIZE.
+            while True:
+                chunk = stream.read(min(64 * 1024, limit - len(data) + 1))
+                if not chunk:
+                    break
+                _check_size(path, len(data) + len(chunk), limit)
+                data.extend(chunk)
+    except (EOFError, gzip.BadGzipFile, zlib.error) as exc:
+        raise ValueError(f'gzip 快照损坏或不完整: {path}') from exc
+    return data.decode('utf-8')
+
+
+def atomic_output(path, encoding='utf-8', newline=None):
+    return _atomic_file(path, 'w', encoding=encoding, newline=newline)
 
 
 @contextmanager
-def atomic_output(path, encoding='utf-8', newline=None):
+def atomic_gzip_output(path):
+    limit = _gzip_limit()
+    # Finalize the gzip trailer before flushing, fsyncing and replacing the file.
+    with _atomic_file(path, 'wb') as raw, gzip.open(raw, 'wt', encoding='utf-8', compresslevel=6) as stream:
+        yield stream
+        stream.flush()
+        # GzipFile.tell() counts uncompressed bytes, including multibyte UTF-8.
+        _check_size(path, stream.buffer.tell(), limit)
+
+
+@contextmanager
+def _atomic_file(path, mode, **kwargs):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
     try:
-        with os.fdopen(fd, 'w', encoding=encoding, newline=newline) as stream:
+        with os.fdopen(fd, mode, **kwargs) as stream:
             yield stream
             stream.flush()
             os.fsync(stream.fileno())

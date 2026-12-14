@@ -13,8 +13,9 @@ from .interaction import configuration, configured_providers, discover, identity
 from .sync import import_snapshot
 from .actions import show_report
 from . import actions, safety, web_actions
+from .files import snapshot_file_info
 from .paths import local_path
-from .workspace import state_path, organize_state, inbox
+from .workspace import state_path, organize_state, inbox, snapshot_files
 
 
 def ask_path(label, default=None):
@@ -57,7 +58,8 @@ def manual_export(home, device, config, destination, complete):
         if not folder.is_dir():
             raise ValueError(f'默认导出目录不可用：{folder}')
         destination = folder
-    return actions.export_snapshot(home, device, config['device_name'], destination or None, complete)
+    return actions.export_snapshot(home, device, config['device_name'], destination or None, complete,
+                                   compressed=config.get('compress_exports', False))
 
 
 def merge_files(paths, home, config):
@@ -139,14 +141,12 @@ def refresh(config, device, home, interactive=True, open_report=None):
             folder = local_path(config['export_dir']) if config.get('export_dir') else home/'exports'
             if config.get('export_dir') and not folder.is_dir():
                 raise ValueError(f'默认导出目录不可用：{folder}')
-            dest = folder/actions.export_filename(config['device_name'])
-            if dest.exists():
-                from uuid import uuid4
-                dest = dest.with_name(dest.name.removesuffix('.snapshot.json') + '-' + uuid4().hex + '.snapshot.json')
+            dest = folder/actions.export_filename(config['device_name'], config.get('compress_exports', False), directory=folder)
             core.export(ledger, device, dest, config['device_name'], include_metadata=True)
             if not config.get('export_dir'):
                 actions.prune_exports(home, dest)
-            notice(f'已导出完整累计快照：{dest}', 'ok')
+            result['export_info'] = snapshot_file_info(dest)
+            notice(f"已导出完整累计快照（{actions.snapshot_storage_label(result['export_info'])}）：{dest}", 'ok')
             notice('快照包含已有会话标题和项目路径，请仅交给可信设备。', 'warn')
             result['export'] = str(dest)
         except (ValueError, OSError, sqlite3.Error) as exc:
@@ -183,18 +183,16 @@ def main():
 
 
 def preferences(home, config):
-    options = [('check_updates', '启动检查更新', True)]
     while True:
-        for i, (key, label, default) in enumerate(options, 1):
-            notice(f"[{i}] {label}：{'开' if config.get(key, default) else '关'}")
+        notice(f"[1] 启动检查更新：{'开' if config.get('check_updates', True) else '关'}")
         notice(f"[2] 默认快照导出目录：{config.get('export_dir') or '工作目录默认位置'}")
+        notice(f"[3] 压缩本地导出（gzip）：{'开' if config.get('compress_exports') else '关'}")
         notice('[0] 返回')
         choice = prompt('选择要修改的项目：').strip()
         if choice == '0':
             return
         if choice == '1':
-            key, label, default = options[int(choice)-1]
-            config[key] = not config.get(key, default)
+            config['check_updates'] = not config.get('check_updates', True)
         elif choice == '2':
             value = prompt('已有目录路径（- 恢复默认，回车保留）：').strip()
             if value == '-':
@@ -207,8 +205,10 @@ def preferences(home, config):
                 config['export_dir'] = str(folder.resolve())
             else:
                 continue
+        elif choice == '3':
+            config['compress_exports'] = not config.get('compress_exports', False)
         else:
-            notice('请选择 0–2。', 'warn')
+            notice('请选择 0–3。', 'warn')
             continue
         core.atomic_json(home/'menu-config.json', config)
 
@@ -345,7 +345,8 @@ def sync_preferences(home, config):
         notice(f"价格同步文件：{config.get('price_sync_file') or '未配置'}")
         notice(f"直接使用价格文件：{config.get('active_price_file') or '工作目录默认文件'}")
         notice(f"价格同步模式：{ {'append': '追加（冲突时停止）', 'overwrite': '覆盖同键', 'replace': '整体替换'} .get(config.get('price_sync_mode', 'append'), '无效')}")
-        notice('[1] 交换目录\n[2] 共享标题与项目\n[3] 转发全部历史\n[4] 价格同步文件\n[5] 价格同步模式\n[6] 直接使用价格文件\n[0] 返回')
+        notice('[1] 交换目录\n[2] 共享标题与项目\n[3] 转发全部历史\n[4] 价格同步文件\n[5] 价格同步模式\n[6] 直接使用价格文件')
+        notice(f"[7] 压缩交换快照（gzip）：{'开' if config.get('compress_snapshots') else '关'}（仅影响本机发布）\n[0] 返回")
         choice = prompt('选择项目：').strip()
         if choice == '0':
             return
@@ -409,8 +410,13 @@ def sync_preferences(home, config):
                     sync_file(home, path, 'append')
                     config['active_price_file'] = str(path.resolve())
                     config.pop('price_sync_file', None)
+            elif choice == '7':
+                enable = not config.get('compress_snapshots', False)
+                if enable and prompt('旧版 OCU 只接收普通 JSON。所有接收端都支持 gzip，确认开启压缩发布？[y/N]：').strip().lower() != 'y':
+                    continue
+                config['compress_snapshots'] = enable
             else:
-                notice('请选择 0–6。', 'warn')
+                notice('请选择 0–7。', 'warn')
             if config != before:
                 core.atomic_json(home/'menu-config.json', config)
         except (ValueError, OSError) as exc:
@@ -597,7 +603,7 @@ def data_menu(home, config, device):
         for label in ('[1] 导入', '[2] 同步设置',
                       '[3] 导出 CSV', '[4] 打开目录', '[5] 模型参考价格', '[6] 导出快照', '[0] 返回'):
             notice(label)
-        pending = list(inbox(home).glob('*.snapshot.json'))
+        pending = snapshot_files(inbox(home))
         if pending:
             notice(f'[r] 重试 {len(pending)} 份待处理导入')
         choice = prompt('选择操作：').strip().lower()
@@ -635,6 +641,7 @@ def data_menu(home, config, device):
                 complete = export_mode()
                 if complete is not None:
                     notice(f"默认导出目录：{config.get('export_dir') or home/'manual-exports'}")
+                    notice(f"导出到目录时使用{'压缩 JSON（.json.gz）' if config.get('compress_exports') else '普通 JSON'}；指定 .json.gz 文件可单次压缩。")
                     value = prompt('导出文件路径或已有目录（回车使用默认目录）：').strip()
                     dest = manual_export(home, device, config, value, complete)
                     notice(actions.export_summary(dest, complete))
@@ -730,7 +737,7 @@ def _main():
             return web_actions.settings_from_browser(browser_settings, action, data)
         while True:
             summary = actions.summary(home)
-            pending = len(list(inbox(home).glob('*.snapshot.json')))
+            pending = len(snapshot_files(inbox(home)))
             if pending:
                 summary += f'\n待重试导入 {pending} 份 · 数据 → r'
             menu(__version__, config["device_name"], home.resolve(), '\n'.join(v for v in (status, summary) if v))

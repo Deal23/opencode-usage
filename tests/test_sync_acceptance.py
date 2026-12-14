@@ -16,9 +16,11 @@ SPEC.loader.exec_module(ACCEPTANCE)
 
 class SyncAcceptanceTests(unittest.TestCase):
     def test_two_workspace_acceptance_report_covers_all_scenarios(self):
+        from opencode_usage import __version__
+
         report = ACCEPTANCE.run_acceptance()
         self.assertTrue(report["ok"])
-        self.assertEqual(report["version"], "0.2.6")
+        self.assertEqual(report["version"], __version__)
         self.assertEqual(set(report["scenarios"]), set(ACCEPTANCE.SCENARIOS))
 
         exchange = report["scenarios"]["a_to_b_to_a"]

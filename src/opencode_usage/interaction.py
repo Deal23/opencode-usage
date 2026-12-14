@@ -16,6 +16,9 @@ def configuration(home):
     data = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
     if not isinstance(data, dict):
         raise ValueError('菜单配置必须是 JSON 对象')
+    for key in ('compress_exports', 'compress_snapshots'):
+        if key in data and type(data[key]) is not bool:
+            raise ValueError(f'压缩设置 {key} 必须为 true 或 false')
     for key in ('db', 'exchange'):
         if data.get(key):
             data[key] = str(local_path(data[key]))

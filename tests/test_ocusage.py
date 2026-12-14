@@ -610,9 +610,9 @@ class UsageTests(unittest.TestCase):
         a, b = self.dir / "a.json", self.dir / "b.json"
         ocusage.export(self.ledger, "mac", a)
         data = json.loads(a.read_text())
-        data["records"][0]["input"] += 1
+        data["records"][0]["session_id"] = "different-session"
         b.write_text(json.dumps(data))
-        rows, conflicts = ocusage.aggregate([a, b])
+        rows, conflicts = ocusage.aggregate([a, b, a])
         self.assertEqual(rows, [])
         self.assertEqual(conflicts, ["m"])
 

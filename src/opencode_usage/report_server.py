@@ -81,7 +81,7 @@ def deletion_roots(items, selected):
     return sorted(roots)
 
 
-def delete_sessions(items, selected, affected, recheck_each=True, on_delete=None):
+def delete_sessions(selected, affected, on_delete=None):
     """Shared prompt-free deletion workflow for terminal and browser callers."""
     current = sessions.list_sessions()
     if not selected <= {s['id'] for s in current} or sessions.descendants(current, selected) != affected:
@@ -89,8 +89,8 @@ def delete_sessions(items, selected, affected, recheck_each=True, on_delete=None
     if affected & sessions.active_ids():
         raise ValueError('会话已开始运行，未执行删除。')
     roots = deletion_roots(current, selected)
-    for root in roots:
-        if recheck_each:
+    for i, root in enumerate(roots):
+        if i:  # The initial check covers the first branch; refresh after each deletion.
             latest = sessions.list_sessions()
             branch = sessions.descendants(current, {root})
             if root not in {s['id'] for s in latest} or sessions.descendants(latest, {root}) != branch or branch & sessions.active_ids():
@@ -120,7 +120,7 @@ def perform(action, data):
             raise ValueError('会话列表已变化，请重新确认删除。')
         done = []
         try:
-            delete_sessions(items, selected, affected, on_delete=done.append)
+            delete_sessions(selected, affected, on_delete=done.append)
         except ValueError as exc:
             raise ValueError(f'批量删除中止：{exc}。已完成 {len(done)} 项，请刷新会话后检查。') from exc
         return None
@@ -149,7 +149,7 @@ def perform(action, data):
         expected = data.get('affected')
         if not isinstance(expected, list) or any(not isinstance(value, str) for value in expected) or set(expected) != affected:
             raise ValueError('会话列表已变化，请重新确认删除。')
-        delete_sessions(items, {sid}, affected, recheck_each=False)
+        delete_sessions({sid}, affected)
     else:
         raise ValueError('未知操作。')
     return None

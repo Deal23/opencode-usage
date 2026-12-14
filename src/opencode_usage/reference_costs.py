@@ -59,10 +59,15 @@ def reverix_price(row, snapshot):
     return amount if core.finite_number(amount) else None
 
 
-def refresh(ledger, home, settings, providers):
-    """Persist complete estimates, leaving unresolved records eligible for retry."""
+def refresh(ledger, home, settings=None, providers=None):
+    """Freeze missing estimates, using the workspace pricing context by default."""
     from .dashboard import configured_estimate
-    from .reporting import migration_marker_path, price_rule_index, reference_estimate
+    from .reporting import migration_marker_path, price_rule_index, reference_estimate, report_settings
+    if settings is None:
+        settings = report_settings(home)
+    if providers is None:
+        from .interaction import configured_providers
+        providers = configured_providers()
     path = price_path(home, 'reverix-prices.json')
     migrated = migration_marker_path(home, 'reverix-price-migration.json').exists()
     snapshot = json.loads(path.read_text(encoding='utf-8')) if path.exists() and not migrated else {}
@@ -77,18 +82,20 @@ def refresh(ledger, home, settings, providers):
         query = 'SELECT ' + ','.join('u.' + k for k in core.FIELDS) + ' FROM usage u LEFT JOIN reference_costs r ON r.message_id=u.message_id WHERE r.message_id IS NULL'
         for values in db.execute(query).fetchall():
             row = dict(zip(core.FIELDS, values))
-            if not any(row[k] for k in core.COUNTS):
+            has_tokens = any(row[k] for k in core.COUNTS)
+            if not has_tokens and not row['cost']:
                 continue
-            # Explicit user rules retain their existing precedence.
+            # Token tariffs do not apply to a recorded charge without tokens.
             date = datetime.fromtimestamp(row['created_ms'] / 1000, settings['tz']).date().isoformat()
             explicit = any(price['effective_from'] <= date for price in price_index.get((row['provider'], row['model']), []))
-            configured = configured_estimate(row, providers, settings)
-            price = reverix_price(row, snapshot) if configured is None and row['provider'] == 'reverix' and not explicit else None
+            configured = configured_estimate(row, providers, settings) if has_tokens else None
+            legacy = has_tokens and row['provider'] == 'reverix' and row['model'] in snapshot.get('models', {}) and not explicit
+            price = reverix_price(row, snapshot) if configured is None and legacy else None
             if configured is not None:
                 amount, missing, source = configured, False, 'OpenCode 配置'
             elif price is not None:
                 amount, missing, source = price, False, 'reverix-prices.json'
-            elif row['provider'] == 'reverix' and row['model'] in snapshot.get('models', {}) and not explicit:
+            elif legacy:
                 # A partial price cannot safely price a record with additional token types.
                 amount, missing, source = 0, True, 'reverix-prices.json'
             else:

@@ -95,6 +95,55 @@ class BrowserCompressionSettingsTests(unittest.TestCase):
             self.call('backup-restore', name=zipped, confirm='RESTORE')
             self.assertEqual(set(state(ledger)), {'m', 'm2'})
 
+    def test_manual_import_prices_new_and_updated_usage_before_reporting(self):
+        from contextlib import closing
+        from opencode_usage import core, menu
+        ledger, remote, snapshot = (self.home/name for name in ('ledger.db', 'remote.db', 'remote.json'))
+        row = dict(zip(core.FIELDS, ('m', 's', 1000, 'p', 'm', 1_000_000, 0, 0, 0, 0, 0)))
+        core.atomic_json(self.home/'model-prices.json', [dict(provider='p', model='m', effective_from='1970-01-01', input=3)])
+        with patch.object(core, 'DEFAULT_LEDGER', ledger), patch('opencode_usage.interaction.configured_providers', return_value={}):
+            core.store([row], remote)
+            core.export(remote, 'remote', snapshot)
+            preview = self.call('import-preview', path=str(snapshot))
+            self.call('import-confirm', path=str(snapshot), digest=preview['digest'])
+            with closing(core.readonly(ledger)) as db:
+                self.assertEqual(db.execute('SELECT cost_cny FROM reference_costs').fetchone(), (3,))
+            core.store([dict(row, input=2_000_000)], remote)
+            core.export(remote, 'remote', snapshot)
+            with patch.object(menu, 'prompt', return_value='y'), patch.object(menu, 'notice'):
+                menu.merge_files([snapshot], self.home, self.config)
+            with closing(core.readonly(ledger)) as db:
+                self.assertEqual(db.execute('SELECT cost_cny FROM reference_costs').fetchone(), (6,))
+
+    def test_invalid_exchange_does_not_replace_prices_or_settings(self):
+        from opencode_usage import core
+        self.call('sync-save', **self.sync)
+        before, on_disk = self.config.copy(), self.config_path.read_bytes()
+        local, shared = self.home/'model-prices.json', self.home/'shared.json'
+        core.atomic_json(local, [dict(provider='p', model='m', effective_from='2020-01-01', input=1)])
+        core.atomic_json(shared, [])
+        original = local.read_bytes()
+        with self.assertRaisesRegex(ValueError, '交换目录'):
+            self.call('sync-save', **dict(self.sync, exchange=str(self.home)), price_sync_file=str(shared),
+                      price_sync_mode='replace', confirm_price_overwrite=True)
+        self.assertEqual((local.read_bytes(), self.config, self.config_path.read_bytes()), (original, before, on_disk))
+        self.assertFalse((self.home/'backups').exists())
+
+    def test_shared_default_export_is_rejected_in_either_settings_order(self):
+        with TemporaryDirectory() as folder:
+            shared = Path(folder)
+            nested = shared/'exports'
+            nested.mkdir()
+            self.call('export-dir-save', path=str(nested))
+            with self.assertRaisesRegex(ValueError, '默认导出目录'):
+                self.call('sync-save', **dict(self.sync, exchange=str(shared)))
+            self.assertNotIn('exchange', self.config)
+            self.call('export-dir-save', path='')
+            self.call('sync-save', **dict(self.sync, exchange=str(shared)))
+            with self.assertRaisesRegex(ValueError, '默认导出目录'):
+                self.call('export-dir-save', path=str(shared))
+            self.assertNotIn('export_dir', self.config)
+
     def test_invalid_flags_do_not_partially_save_settings(self):
         self.call('export-dir-save', path=str(self.home), compress_exports=True)
         before = self.config.copy()

@@ -89,6 +89,24 @@ class SnapshotExportTests(unittest.TestCase):
             self.assertEqual(unknown.read_bytes(), b'user file')
             self.assertEqual(damaged.read_bytes(), b'not gzip')
 
+    def test_refresh_refuses_full_export_to_exchange_from_old_config(self):
+        with TemporaryDirectory() as tmp:
+            home, exchange = Path(tmp)/'home', Path(tmp)/'exchange'
+            exchange.mkdir()
+            ledger = home/'ledger.db'
+            row = dict(zip(core.FIELDS, ('m', 's', 1000, 'p', 'm', 1, 0, 0, 0, 0, 0)))
+            core.store([row], ledger, {'m': [{'id': 'local', 'name': 'local'}]})
+            with closing(core.connect(ledger)) as db, db:
+                core.metadata_schema(db)
+                db.execute("INSERT INTO session_meta(session_id,title,project) VALUES ('s','private','/private')")
+            config = dict(device_name='local', db=str(home/'offline.db'), exchange=str(exchange), export_dir=str(exchange))
+            with patch.object(core, 'DEFAULT_LEDGER', ledger), patch.object(Path, 'home', return_value=home), \
+                 patch.object(menu, 'notice'), patch.object(actions, 'notice'):
+                result = menu.refresh(config, 'local', home, interactive=False)
+            self.assertTrue(any('默认导出目录' in err for err in result['errors']))
+            self.assertEqual({p.name for p in exchange.iterdir()}, {'local.snapshot.json', 'local.status.json'})
+            self.assertEqual(core.read_snapshot(exchange/'local.snapshot.json')['sessions'], [])
+
     def test_retry_queue_keeps_both_snapshot_formats(self):
         from opencode_usage.workspace import inbox, organize_inbox, snapshot_files
         with TemporaryDirectory() as tmp:

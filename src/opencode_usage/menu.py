@@ -9,13 +9,13 @@ from . import core
 from . import __version__, update
 from .shell import ensure_linux_path
 from .terminal import menu, notice, prompt, paint
-from .interaction import (compression_enabled, configuration, configured_providers, discover, identity,
+from .interaction import (compression_enabled, configuration, discover, identity,
                           save_backup_compression, state, update_device_name, validate_source)
 from .sync import import_snapshot
 from .actions import show_report
 from . import actions, safety, web_actions
 from .files import snapshot_file_info
-from .paths import local_path
+from .paths import export_directory, local_path
 from .workspace import state_path, organize_state, inbox, snapshot_files
 
 
@@ -54,11 +54,9 @@ def export_mode():
 
 
 def manual_export(home, device, config, destination, complete):
-    if not destination and config.get('export_dir'):
-        folder = local_path(config['export_dir'])
-        if not folder.is_dir():
-            raise ValueError(f'默认导出目录不可用：{folder}')
-        destination = folder
+    if not destination:
+        folder = export_directory(home, config, 'manual-exports')
+        destination = folder if config.get('export_dir') else None
     return actions.export_snapshot(home, device, config['device_name'], destination or None, complete,
                                    compressed=config.get('compress_exports', False))
 
@@ -103,24 +101,23 @@ def merge_files(paths, home, config):
             totals['failed'] += 1
             notice(f'{Path(source).name} 合并未完成：{exc}；保留文件，请修复后重试。', 'error')
     notice(f"合并结果：新增 {totals['added']} · 更新 {totals['updated']} · 会话信息补齐/更新 {totals['metadata_updated']} · 重复/旧值 {totals['same']} · 失败 {totals['failed']} · 主台账 {len(state(ledger)):,} 条")
+    actions.price_imported_usage(home, totals)
     return totals
 
 
 def setup_exchange(home, config):
-    from .sync import validate_exchange
+    from .sync import configure_exchange
     notice(f'本机工作目录：{home}（独立台账，不与其他设备共用）')
     notice(f"快照交换目录：{config.get('exchange') or '未配置'}（各设备共用，由云盘传输）")
     value = prompt('交换目录：输入/拖入路径，? 选择目录，- 关闭，回车保留：').strip()
     if value == '-':
-        config.pop('exchange', None)
+        configure_exchange(home, config, '')
         return
     if value == '?':
         paths = actions.choose_paths(directory=True)
         value = str(paths[0]) if paths else ''
     if value:
-        folder = validate_exchange(home, local_path(value))
-        folder.mkdir(parents=True, exist_ok=True)
-        config['exchange'] = str(folder)
+        configure_exchange(home, config, value)
         notice('默认仅交换用量和设备来源；标题/路径不会共享。')
         if prompt('对可信设备额外共享标题和项目路径？含隐私 [y/N]：').strip().lower() == 'y':
             config['sync_metadata'] = True
@@ -139,9 +136,7 @@ def refresh(config, device, home, interactive=True, open_report=None):
     ledger = core.DEFAULT_LEDGER
     if ledger.is_file():
         try:
-            folder = local_path(config['export_dir']) if config.get('export_dir') else home/'exports'
-            if config.get('export_dir') and not folder.is_dir():
-                raise ValueError(f'默认导出目录不可用：{folder}')
+            folder = export_directory(home, config)
             dest = folder/actions.export_filename(config['device_name'], config.get('compress_exports', False), directory=folder)
             core.export(ledger, device, dest, config['device_name'], include_metadata=True)
             if not config.get('export_dir'):
@@ -199,11 +194,12 @@ def preferences(home, config):
             if value == '-':
                 config.pop('export_dir', None)
             elif value:
-                folder = local_path(value)
-                if not folder.is_dir():
-                    notice('目录不存在或不可用，设置未修改。', 'warn')
+                try:
+                    folder = export_directory(home, dict(config, export_dir=value))
+                except (ValueError, OSError) as exc:
+                    notice(str(exc), 'warn')
                     continue
-                config['export_dir'] = str(folder.resolve())
+                config['export_dir'] = str(folder)
             else:
                 continue
         elif choice == '3':
@@ -558,8 +554,7 @@ def session_menu():
             continue
         from .report_server import delete_sessions
         try:
-            delete_sessions(items, selected, affected, recheck_each=False,
-                            on_delete=lambda sid: notice(f'已删除 {sid} 及其子会话。', 'ok'))
+            delete_sessions(selected, affected, on_delete=lambda sid: notice(f'已删除 {sid} 及其子会话。', 'ok'))
         except ValueError as exc:
             notice(f'删除未确认：{exc}；请重新查看列表。', 'warn')
         notice('刷新报告后更新看板；已采集的历史用量保留。')
@@ -615,9 +610,8 @@ def price_entry(home, device):
     if prompt('确认保存并补算？[y/N]：').strip().lower() != 'y':
         return
     prices.save_rule(home, rule)
-    providers = configured_providers()
     before = sum(g['messages'] for g in prices.missing_models(home))
-    refresh_costs(Path(home)/'ledger.db', home, report_settings(home), providers)
+    refresh_costs(Path(home)/'ledger.db', home)
     after = sum(g['messages'] for g in prices.missing_models(home))
     notice(f'价格已保存；补算 {before-after} 条，仍有 {after} 条缺价。', 'ok')
     if show_report(device, open_report=False) is None:
@@ -757,7 +751,6 @@ def _main():
             operation_lock=operation_lock,
             restart_required=restart_required,
             manual_export=manual_export,
-            configured_providers=configured_providers,
             validate_source=validate_source,
             update_device_name=update_device_name,
         )
@@ -807,6 +800,7 @@ def _main():
                     elif choice == '3':
                         command = session_menu()
                         if command:
+                            restart_required.set()  # Browser actions must not outlive the workspace lock.
                             return command
                     else:
                         notice("请选择 0–4、v、t 或 ?。", "warn")

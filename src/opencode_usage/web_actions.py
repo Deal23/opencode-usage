@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from . import actions, core, safety, update
 from .interaction import compression_enabled, save_backup_compression
-from .paths import local_path
+from .paths import export_directory, local_path
 from .workspace import state_path
 
 
@@ -20,7 +20,6 @@ class BrowserSettingsContext:
     operation_lock: Any
     restart_required: Any
     manual_export: Callable[..., Any]
-    configured_providers: Callable[[], Any]
     validate_source: Callable[..., Any]
     update_device_name: Callable[..., Any]
 
@@ -79,10 +78,8 @@ def settings_from_browser(context, action, data):
             if type(compress) is not bool:
                 raise ValueError('本地快照压缩设置无效。')
             if value.strip():
-                folder = local_path(value.strip())
-                if not folder.is_dir():
-                    raise ValueError('目录不存在或不可用，设置未修改。')
-                config['export_dir'] = str(folder.resolve())
+                folder = export_directory(home, dict(config, export_dir=value.strip()))
+                config['export_dir'] = str(folder)
             else:
                 config.pop('export_dir', None)
             config['compress_exports'] = compress
@@ -117,7 +114,7 @@ def settings_from_browser(context, action, data):
             prices.save_rule(home, rule)
             before = sum(g['messages'] for g in prices.missing_models(home))
             from .reference_costs import refresh as refresh_costs
-            refresh_costs(core.DEFAULT_LEDGER, home, pricing_settings(home), context.configured_providers())
+            refresh_costs(core.DEFAULT_LEDGER, home)
             after = sum(g['messages'] for g in prices.missing_models(home))
             rendered = actions.show_report(device, open_report=False)
             return {'message': f'价格已保存；补算 {before-after} 条，仍有 {after} 条缺价。' + ('报告已更新，请刷新页面。' if rendered is not None else '报告更新失败，请稍后刷新。')}
@@ -189,9 +186,10 @@ def settings_from_browser(context, action, data):
                 config.setdefault('device_aliases', {})[snapshot['device']] = alias
             config['last_import'] = str(source.resolve())
             core.atomic_json(home/'menu-config.json', config)
+            actions.price_imported_usage(home, result)
             return {'message': f"导入完成：新增 {result['added']}，更新 {result['updated']}，重复 {result['same']}。请刷新报告。"}
         if action == 'sync-save':
-            from .sync import validate_exchange
+            from .sync import configure_exchange
             exchange = data.get('exchange')
             metadata, relay = data.get('sync_metadata'), data.get('relay_history')
             price_file = data.get('price_sync_file', config.get('price_sync_file', ''))
@@ -211,23 +209,19 @@ def settings_from_browser(context, action, data):
                 raise ValueError('覆盖价格规则需要确认。')
             if metadata and data.get('confirm_metadata') is not True:
                 raise ValueError('共享标题和路径需要确认。')
+            candidate = dict(config, sync_metadata=metadata, relay_history=relay,
+                             compress_snapshots=compress, price_sync_mode=price_mode)
+            configure_exchange(home, candidate, exchange.strip())
             if price_file.strip():
                 from .prices import sync_file
-                price_path_value = local_path(price_file.strip())
-                sync_file(home, price_path_value, price_mode)
-                config['price_sync_file'] = str(price_path_value.resolve())
+                price_path = local_path(price_file.strip())
+                candidate['price_sync_file'] = str(price_path.resolve())
+                sync_file(home, price_path, price_mode)
             else:
-                config.pop('price_sync_file', None)
-            config['price_sync_mode'] = price_mode
-            if exchange.strip():
-                folder = validate_exchange(home, local_path(exchange.strip()))
-                folder.mkdir(parents=True, exist_ok=True)
-                config['exchange'] = str(folder)
-            else:
-                config.pop('exchange', None)
-            config['sync_metadata'], config['relay_history'] = metadata, relay
-            config['compress_snapshots'] = compress
-            core.atomic_json(home/'menu-config.json', config)
+                candidate.pop('price_sync_file', None)
+            core.atomic_json(home/'menu-config.json', candidate)
+            config.clear()
+            config.update(candidate)
             return {'message': '同步设置已保存。'}
         if action == 'price-file-save':
             value = data.get('path')

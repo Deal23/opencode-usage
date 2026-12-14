@@ -35,6 +35,7 @@ class UpdateCleanupTests(unittest.TestCase):
                 (home / name).write_text('data')
             for name in ('prices', 'backups', 'reports', 'manual-exports', '.state'):
                 (home / name).mkdir()
+            (home / 'menu-config.json').write_text(json.dumps({'db': '', 'active_price_file': None}))
             (home / '.state/deepseek-price-migration.json').write_text('{}')
             (home / '.state/sync.log').write_text('log')
             clean_workspace(home, 'overwrite')
@@ -56,6 +57,74 @@ class UpdateCleanupTests(unittest.TestCase):
             self.assertEqual((archive / 'unknown.txt').read_text(), 'user content')
             self.assertEqual((archive / '.state/sync.log').read_text(), 'log')
             self.assertTrue((home / 'custom/price.json').exists())
+
+    def test_cleanup_keeps_configured_paths_and_their_containing_entries(self):
+        for mode in ('overwrite', 'archive'):
+            for db, price, sibling in (
+                    ('source.db', '.state/custom/rates.json', '.state/custom/notes'),
+                    ('.state/source.db', 'custom/rates.json', 'custom/notes'),
+                    ('raw/nested/source.db', '.state/rates.json', 'raw/notes'),
+                    ('../external/source.db', '../external/rates.json', '../external/notes')):
+                with self.subTest(mode=mode, db=db), tempfile.TemporaryDirectory() as tmp:
+                    home = Path(tmp) / 'workspace'
+                    (home / '.state').mkdir(parents=True)
+                    sync_price = '.state/sync/rules.json'
+                    kept = [db + suffix for suffix in ('', '-wal', '-shm', '-journal')] + [price, sync_price, sibling]
+                    for name in kept:
+                        path = home / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(name.encode())
+                    (home / 'menu-config.json').write_text(json.dumps({
+                        'db': str(home / db), 'active_price_file': str(home / price),
+                        'price_sync_file': str(home / sync_price)}))
+                    decoy = 'source.db' if db.startswith('.state/') else '.state/source.db'
+                    (home / decoy).write_bytes(b'unrelated')
+                    archive = clean_workspace(home, mode)
+                    for name in kept:
+                        self.assertEqual((home / name).read_bytes(), name.encode())
+                    self.assertFalse((home / decoy).exists())
+                    if mode == 'archive':
+                        self.assertEqual((archive / decoy).read_bytes(), b'unrelated')
+
+    def test_cleanup_uses_filesystem_case_rules(self):
+        for mode in ('overwrite', 'archive'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp) / 'Workspace'
+                names = ('Ledger.DB', 'Ledger.DB-WaL', 'BackUps/old.db', '.STATE/InBox/pending',
+                         'Source.DB', 'Source.DB-WaL', '.STATE/Rates/Active.json')
+                for name in names:
+                    path = home / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b'keep')
+                insensitive = (home / 'ledger.db').is_file()
+                if insensitive:
+                    alias = Path(tmp) / 'workspace'
+                    (home / 'Menu-Config.JSON').write_text(json.dumps({
+                        'db': str(alias / 'source.db'), 'active_price_file': str(alias / '.state/rates/active.json')}))
+                (home / '.STATE/junk').touch()
+                clean_workspace(home, mode)
+                for name in names:
+                    self.assertEqual((home / name).is_file(), insensitive, name)
+                self.assertFalse((home / '.STATE/junk').exists())
+
+    def test_uncertain_configured_paths_stop_cleanup_before_any_changes(self):
+        for mode in ('overwrite', 'archive'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                (home / 'unknown').write_bytes(b'untouched')
+                cases = [('db', str(home / 'missing')), ('active_price_file', str(home / 'missing')), ('db', [])]
+                try:
+                    (home / 'alias').symlink_to(home, target_is_directory=True)
+                except OSError:
+                    pass  # Not all Windows accounts can create a symlink.
+                else:
+                    cases.append(('db', str(home / 'alias/unknown')))
+                for key, value in cases:
+                    (home / 'menu-config.json').write_text(json.dumps({key: value}))
+                    with self.assertRaises((OSError, ValueError)):
+                        clean_workspace(home, mode)
+                    self.assertEqual((home / 'unknown').read_bytes(), b'untouched')
+                    self.assertFalse((home / 'backups').exists())
 
     def test_cleanup_preserves_pending_inbox_in_both_modes(self):
         for mode in ('overwrite', 'archive'):

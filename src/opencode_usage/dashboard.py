@@ -79,6 +79,9 @@ def select_price_rule(row, settings, price_index=None):
 def _estimate(row, providers, settings=None, price_index=None):
     """Port the local report's reference pricing, without changing stored cost."""
     fx = settings['usd_to_cny'] if settings else FX
+    if row['cost'] and not any(row[k] for k in core.COUNTS):
+        # No token breakdown to price: the only evidence is the recorded charge.
+        return row['cost'] * fx, False
     configured = configured_estimate(row, providers, settings)
     if configured is not None:
         return configured, False
@@ -214,7 +217,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
         total = sum(r[k] for k in core.COUNTS)
         if r['message_id'] in frozen:
             cost, uncovered = frozen[r['message_id']], False
-        elif 'reference_costs' in tables and total:
+        elif 'reference_costs' in tables and (total or r['cost']):
             cost, uncovered = 0.0, True
         else:
             cost, uncovered = reference_estimate(r, providers, settings, price_index=price_index)
@@ -228,10 +231,16 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
         rec['device_ids'] = [did for did, _ in sources.get(r['message_id'], [('unknown', '来源未知')])]
         records.append(rec)
         rec["devices"] = ", ".join(name for _, name in sources.get(r["message_id"], [])) or "来源未知"
-        if total:
+        if total or cost or uncovered:
             m = models.setdefault((r["provider"], r["model"]), dict(prov=r["provider"], model=r["model"], total=0, input=0, output=0, cache=0, messages=0, cost=0, missing=0, est=None, share=0))
-            for field, value in (("total", total), ("input", r["input"]), ("output", r["output"]), ("cache", r["cache_read"]), ("messages", 1), ("cost", cost), ("missing", int(uncovered))):
+            for field, value in (("total", total), ("input", r["input"]), ("output", r["output"]), ("cache", r["cache_read"]), ("messages", int(total > 0)), ("cost", cost), ("missing", int(uncovered))):
                 m[field] += value
+            d = daily.setdefault(date, dict(date=date, total=0, cost=0, missing=0, **{k: 0 for k in core.COUNTS}))
+            d["total"] += total
+            d["cost"] += cost
+            d["missing"] += int(uncovered)
+            for k in core.COUNTS:
+                d[k] += r[k]
         s = sessions.setdefault(r["session_id"], dict(id=r["session_id"], title=title or "未命名会话", project=project or "未知目录", models=set(), messages=0, total=0, input=0, output=0, cache=0, cost=0, missing=0, last=rec["t"]))
         s["models"].add(r["provider"] + "/" + r["model"])
         s.setdefault("device_names", set()).update(name for _, name in sources.get(r["message_id"], [("unknown", "来源未知")]))
@@ -243,12 +252,6 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
         p["sessions"].add(r["session_id"])
         p.setdefault("device_names", set()).update(name for _, name in sources.get(r["message_id"], [("unknown", "来源未知")]))
         if total:
-            d = daily.setdefault(date, dict(date=date, total=0, cost=0, missing=0, **{k: 0 for k in core.COUNTS}))
-            d["total"] += total
-            d["cost"] += cost
-            d["missing"] += int(uncovered)
-            for k in core.COUNTS:
-                d[k] += r[k]
             hours[(date, local.weekday(), hour)] += total
     for s in sessions.values():
         s["models"] = ", ".join(sorted(s["models"]))
@@ -259,7 +262,13 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     model_total = sum(m["total"] for m in models.values())
     for m in models.values():
         m["share"] = m["total"] / max(1, model_total) * 100
-    payload = dict(rows=records, current_sessions=current_sessions(db, settings) if local_sessions is None else local_sessions, models=sorted(models.values(), key=lambda m: -m["total"]), projects=list(projects.values()), sessions=sorted(sessions.values(), key=lambda s: -s["total"]), days=sorted(daily), daily=[daily[d] for d in sorted(daily)], activity_daily=[daily[d] for d in sorted(daily)], activity_hours=[dict(date=d, weekday=w, hour=h, total=n) for (d, w, h), n in hours.items()])
+    daily_rows = [daily[d] for d in sorted(daily)]
+    active_days = [d['date'] for d in daily_rows if d['total']]
+    payload = dict(rows=records, current_sessions=current_sessions(db, settings) if local_sessions is None else local_sessions,
+                   models=sorted(models.values(), key=lambda m: -m["total"]), projects=list(projects.values()),
+                   sessions=sorted((s for s in sessions.values() if s['total'] or s['cost'] or s['missing']), key=lambda s: -s['total']),
+                   days=active_days, daily=daily_rows, activity_daily=daily_rows,
+                   activity_hours=[dict(date=d, weekday=w, hour=h, total=n) for (d, w, h), n in hours.items()])
     devices = {}
     for r, rec in zip(rows, records):
         for did, name in sources.get(r["message_id"], [("unknown", "来源未知")]):
@@ -268,7 +277,6 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
             d["total"] += rec["tot"]
             d["cost"] += rec["cost"]
             d["missing"] += int(rec["cost_missing"])
-    payload["sessions"] = [s for s in payload["sessions"] if s["total"] > 0]
     for session in payload["current_sessions"]:
         session["设备"] = device_name
     payload["local_device"] = device_name
@@ -315,7 +323,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
         return f"{number:.2f} {units[unit]}"
 
     reference_cost = "缺价" if missing and cost == 0 else f"¥{cost:,.2f}"
-    kpis = [("总 token", token_display(total), f"{len(daily)} 个活跃日"), ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"), ("缓存读", token_display(cache), f"占总 token {cache/max(1,total)*100:.0f}%"), ("消息数", f"{len(rows):,}", f"{sum(1 for session in sessions.values() if session['total'] > 0)} 个会话"), ("参考花费", reference_cost, f"{missing} 条缺价，仅包含已知部分" if missing else "参考估算"), ("原记录费用", f"${sum(r['cost'] for r in rows):,.2f}", "原始美元值")]
+    kpis = [("总 token", token_display(total), f"{len(active_days)} 个活跃日"), ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"), ("缓存读", token_display(cache), f"占总 token {cache/max(1,total)*100:.0f}%"), ("消息数", f"{len(rows):,}", f"{sum(1 for session in sessions.values() if session['total'] > 0)} 个会话有 token 用量"), ("参考花费", reference_cost, f"{missing} 条缺价，仅包含已知部分" if missing else "参考估算"), ("原记录费用", f"${sum(r['cost'] for r in rows):,.2f}", "原始美元值")]
     # The public payload keeps companion-report fields; the browser only needs one daily series.
     browser_payload = {key: value for key, value in payload.items() if key not in ('message_sources', 'activity_daily', 'pricing_version')}
     # Drop only JSON separator whitespace, never spaces inside titles or paths.

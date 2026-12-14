@@ -199,6 +199,26 @@ class BackupVerificationTests(unittest.TestCase):
         self.assertEqual(self.input_value(), 5)
         self.assertTrue(safety.verify(selected)['ok'])
 
+    def test_quarantine_can_read_committed_row_from_wal(self):
+        selected = self.backup()
+        fixture = self.home.parent/'wrong-schema.db'
+        with closing(sqlite3.connect(fixture)) as db:
+            db.execute('CREATE TABLE recoverable(value)')
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('PRAGMA wal_autocheckpoint=0')
+            with db:
+                db.execute("INSERT INTO recoverable VALUES ('WAL only')")
+            # Freeze the idle DB before closing the writer checkpoints its WAL.
+            for suffix in ('', '-wal', '-shm'):
+                Path(str(self.ledger) + suffix).write_bytes(Path(str(fixture) + suffix).read_bytes())
+        with closing(safety._open_image(self.ledger)) as main_only:
+            self.assertEqual(main_only.execute('SELECT value FROM recoverable').fetchall(), [])
+        quarantined = safety.restore(self.home, selected)
+        self.assertTrue(Path(str(quarantined) + '-shm').is_file())
+        with closing(core.readonly(quarantined)) as db:
+            self.assertEqual(db.execute('SELECT value FROM recoverable').fetchall(), [('WAL only',)])
+        self.assertEqual(self.input_value(), 5)
+
     @unittest.skipIf(os.name == 'nt', 'POSIX permission bits are not portable')
     def test_quarantined_corrupt_ledger_keeps_private_permissions(self):
         selected = self.backup()

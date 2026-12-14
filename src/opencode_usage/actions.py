@@ -107,6 +107,15 @@ def choose_paths(directory=False):
             root.destroy()
 
 
+def price_imported_usage(home, result):
+    if result['added'] or result['updated']:
+        from .reference_costs import refresh
+        try:
+            refresh(home/'ledger.db', home)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise ValueError(f'用量已合入，但参考费用更新失败：{exc}；请修正后刷新。') from exc
+
+
 def preview(source, ledger):
     data = source if isinstance(source, dict) else core.read_snapshot(source)
     rows = data['records']

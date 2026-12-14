@@ -104,10 +104,18 @@ def receive(home, data, source, check_only=False):
     core.atomic_json(state_path(home, 'sync-state.json'), state)
 
 
+def _incoming_hash(path, data):
+    """Check the declaration, when present, while hashing for selection or receipt lookup."""
+    digest = core.content_hash(data)
+    if 'content_hash' in data and data['content_hash'] != digest:
+        raise ValueError(f'快照内容哈希无效：{Path(path).name}')
+    return digest
+
+
 def skip_received(home, data, source):
     """A newer export can replay an acknowledged payload (including a format switch)."""
     previous = load(home)['devices'].get(data['device'], {})
-    if core.content_hash(data) not in previous.get('recent_hashes', []):
+    if _incoming_hash(source, data) not in previous.get('recent_hashes', []):
         return False
     if str(data.get('exported_at') or '') > str(previous.get('exported_at') or ''):
         receive(home, data, source)  # Advance the receipt without merging twice.
@@ -142,7 +150,7 @@ def _heartbeat(folder, device):
 
 
 def current_exchange_snapshot(path, data):
-    """Select a committed publication, not the last suffix in glob order."""
+    """Resolve competing slots; skip_received checks any selected input before merge."""
     device = data['device']
     names = publication_names(device)
     if path.name not in names:
@@ -154,7 +162,7 @@ def current_exchange_snapshot(path, data):
         advertised = _heartbeat(path.parent, device).get('content_hash')
     except (ValueError, OSError):
         advertised = None
-    digest = core.content_hash(data)
+    digest = _incoming_hash(path, data)
     if digest == advertised:
         return True
     if alternate.is_symlink() or not alternate.is_file():
@@ -162,7 +170,7 @@ def current_exchange_snapshot(path, data):
     other = core.read_snapshot(alternate)
     if other['device'] != device:
         return True
-    other_digest = core.content_hash(other)
+    other_digest = _incoming_hash(alternate, other)
     if digest == other_digest:
         return True  # Regular receipt processing will deduplicate the second copy.
     if advertised == other_digest:
@@ -295,6 +303,17 @@ def validate_exchange(home, exchange):
     if home == exchange or home in exchange.parents or exchange in home.parents:
         raise ValueError('交换目录必须与本机工作目录分开，不能互相包含')
     return exchange
+
+
+def configure_exchange(home, config, value):
+    from .paths import export_directory, local_path
+    if not value:
+        config.pop('exchange', None)
+        return
+    folder = validate_exchange(home, local_path(value))
+    export_directory(home, dict(config, exchange=folder))
+    folder.mkdir(parents=True, exist_ok=True)
+    config['exchange'] = str(folder)
 
 
 def read_heartbeats(home, exchange):

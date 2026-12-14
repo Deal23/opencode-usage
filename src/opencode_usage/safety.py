@@ -694,7 +694,7 @@ def restore(home, selected):
         label = f'ledger-before-restore-{uuid4().hex}'
         if ledger.exists() and _ledger_is_corrupt(ledger):
             safety = _quarantine_corrupt(ledger, folder)
-            label = safety.stem
+            label = safety.name
         elif ledger.exists():
             safety = backup(home, 'before-restore', protect=selected)
         else:

@@ -203,7 +203,7 @@ const shortDate = date => date.slice(5).replace('-', '/');
 function modelDistributionGroups(key) {
   const groups=new Map();
   DATA.models.forEach(m=>{const id=modelKey(m.model,m.prov);if(!groups.has(id)) groups.set(id,{name:modelName(m.prov,m.model),value:0,missing:0,rows:[]});const group=groups.get(id);group.value+=m[key];group.missing+=m.missing||0;group.rows.push(m);});
-  return [...groups.values()].sort((a,b)=>b.value-a.value || a.name.localeCompare(b.name));
+  return [...groups.values()].filter(g=>key!=='total'||g.value>0).sort((a,b)=>b.value-a.value || a.name.localeCompare(b.name));
 }
 function renderModelDistribution(selector, key, format) {
   const sorted=modelDistributionGroups(key);
@@ -268,7 +268,7 @@ function renderActivityInsights(days,count,total,rows) {
   const cached=rows.reduce((sum,r)=>sum+r.cr,0), modelUsage=new Map();
   rows.forEach(r=>{const key=r.prov+' / '+r.model; modelUsage.set(key,(modelUsage.get(key)||0)+r.tot);});
   const topModel=[...modelUsage.entries()].sort((a,b)=>b[1]-a[1])[0], activeDays=days.filter(d=>d.total>0).length;
-  $('#activity-insights').innerHTML=`<div class="activity-stat"><span>活跃天数</span><strong>${activeDays} / ${count} 天</strong></div><div class="activity-stat"><span>缓存读占总 token</span><strong>${total ? (cached/total*100).toFixed(1) : '0.0'}%</strong></div><div class="activity-stat"><span>主要使用模型</span><strong>${topModel ? esc(topModel[0]) : '无用量'}</strong></div>`;
+  $('#activity-insights').innerHTML=`<div class="activity-stat"><span>活跃天数</span><strong>${activeDays} / ${count} 天</strong></div><div class="activity-stat"><span>缓存读占总 token</span><strong>${total ? (cached/total*100).toFixed(1) : '0.0'}%</strong></div><div class="activity-stat"><span>主要使用模型</span><strong>${total && topModel ? esc(topModel[0]) : '无用量'}</strong></div>`;
 }
 $('#calendar-year').onchange=event=>{calendarYear=Number(event.target.value);drawActivity();};
 document.querySelectorAll('#heatmap-controls button').forEach(button=>button.onclick=()=>{
@@ -518,7 +518,7 @@ $('#mtab tbody').innerHTML = tablePage('mtab',sortRows(DATA.models,summarySort.m
   <td>${tablePages.mtab*100+i+1}</td><td>${compactToken(m.total)}</td><td title="${m.missing?m.missing+' 条缺价':'价格已知'}">${costLabel(m.cost,m.missing)}</td>
   <td><div class="bar" aria-hidden="true" title="${m.share.toFixed(2)}%"><i style="width:${Math.max(0,Math.min(100,m.share)).toFixed(1)}%"></i></div>
       <span class="muted" style="font-size:11px">${m.share.toFixed(2)}%</span></td>
-  <td>${nf(m.messages)}</td><td class="l">${esc(m.model)}</td><td class="l muted">${esc(m.prov)}</td><td>${compactToken(m.input)}</td><td>${compactToken(m.output)}</td><td>${compactToken(m.cache)}</td>
+  <td title="仅计有 token 的消息">${nf(m.messages)}</td><td class="l">${esc(m.model)}</td><td class="l muted">${esc(m.prov)}</td><td>${compactToken(m.input)}</td><td>${compactToken(m.output)}</td><td>${compactToken(m.cache)}</td>
 </tr>`).join('');
 
 // 项目
@@ -720,7 +720,8 @@ function applyGlobal() {
   const excludeProviders=selectedFilterMode('gprovider')==='exclude',excludeModels=selectedFilterMode('gmodel')==='exclude';
   const matches=(value,selected,exclude)=>!selected.size||(exclude?!selected.has(value):selected.has(value));
   const rows=invalidDates?[]:ORIGINAL.rows.filter(r=>(!from||r.d>=from)&&(!to||r.d<=to)&&(!device||(r.device_ids||[]).includes(device))&&matches(r.prov,providers,excludeProviders)&&matches(modelKey(r.model,r.prov),selectedModels,excludeModels));
-  const empty=rows.length===0||rows.every(r=>!r.tot),noData=ORIGINAL.rows.length===0||ORIGINAL.rows.every(r=>!r.tot);
+  const hasUsageOrCost=r=>r.tot || r.cost || r.cost_missing;
+  const empty=!rows.some(hasUsageOrCost),noData=!ORIGINAL.rows.some(hasUsageOrCost);
   const readOnly=$('#readonly-banner').hidden===false;
   $('#filter-empty').hidden=!empty;
   $('#filter-empty-title').textContent=invalidDates?'日期范围无效':noData?'暂无用量数据':'没有符合筛选条件的数据';
@@ -730,28 +731,33 @@ function applyGlobal() {
   syncDatePresets();
   const models=new Map(),sessions=new Map(),projects=new Map(),daily=new Map(),hours=new Map(),devices=new Map();
   rows.forEach(r=>{
-    const key=r.prov+'\u0000'+modelKey(r.model,r.prov);
+    // Keep ledger groups distinct; only filters and distributions combine display aliases.
+    const key=JSON.stringify([r.prov,r.model]);
     if(!sessions.has(r.sid))sessions.set(r.sid,{id:r.sid,title:r.title||'未命名会话',project:r.proj,models:new Set(),devices:new Set(),messages:0,total:0,input:0,output:0,cache:0,cost:0,missing:0,last:r.t});
     const s=sessions.get(r.sid);s.models.add(r.prov+'/'+r.model);s.devices.add(r.devices);s.last=s.last>r.t?s.last:r.t;
-    if(r.tot){if(!models.has(key))models.set(key,{prov:r.prov,model:modelName(r.prov,r.model),total:0,input:0,output:0,cache:0,messages:0,cost:0,missing:0});[models.get(key),s].forEach(v=>{v.total+=r.tot;v.input+=r.in;v.output+=r.out;v.cache+=r.cr;v.messages++;v.cost+=r.cost;v.missing+=r.cost_missing?1:0;});}
-    else {s.messages++;s.missing+=r.cost_missing?1:0;}
+    s.messages++;
+    if(hasUsageOrCost(r)) {
+      if(!models.has(key))models.set(key,{prov:r.prov,model:r.model,total:0,input:0,output:0,cache:0,messages:0,cost:0,missing:0});
+      const m=models.get(key);if(r.tot)m.messages++;
+      for(const v of [m,s]){v.total+=r.tot;v.input+=r.in;v.output+=r.out;v.cache+=r.cr;v.cost+=r.cost;v.missing+=r.cost_missing?1:0;}
+      if(!daily.has(r.d))daily.set(r.d,{date:r.d,total:0,cost:0,missing:0,input:0,output:0,reasoning:0,cache_read:0,cache_write:0});
+      const d=daily.get(r.d);d.total+=r.tot;d.cost+=r.cost;d.missing+=r.cost_missing?1:0;d.input+=r.in;d.output+=r.out;d.reasoning+=r.reason;d.cache_read+=r.cr;d.cache_write+=r.cw;
+    }
     const proj=r.proj||'未知目录';if(!projects.has(proj))projects.set(proj,{name:proj,total:0,messages:0,sessions:new Set(),devices:new Set()});
     const p=projects.get(proj);p.total+=r.tot;p.messages++;p.sessions.add(r.sid);p.devices.add(r.devices);
     if(r.tot) {
-      if(!daily.has(r.d))daily.set(r.d,{date:r.d,total:0,cost:0,missing:0,input:0,output:0,reasoning:0,cache_read:0,cache_write:0});
-      const d=daily.get(r.d);d.total+=r.tot;d.cost+=r.cost;d.missing+=r.cost_missing?1:0;d.input+=r.in;d.output+=r.out;d.reasoning+=r.reason;d.cache_read+=r.cr;d.cache_write+=r.cw;
       const weekday=(new Date(r.d+'T00:00:00Z').getUTCDay()+6)%7,hkey=r.d+'/'+r.h;
       if(!hours.has(hkey))hours.set(hkey,{date:r.d,weekday,hour:r.h,total:0});hours.get(hkey).total+=r.tot;
     }
     (r.device_ids||[]).forEach(id=>{if(!devices.has(id))devices.set(id,{id,name:deviceNames.get(id)||id,messages:0,total:0,cost:0,missing:0});const d=devices.get(id);d.messages++;d.total+=r.tot;d.cost+=r.cost;d.missing+=r.cost_missing?1:0;});
   });
   const total=rows.reduce((n,r)=>n+r.tot,0),days=[...daily.values()].sort((a,b)=>a.date.localeCompare(b.date));
-  DATA={...ORIGINAL,rows,models:[...models.values()].map(m=>({...m,share:100*m.total/(total||1)})).sort((a,b)=>b.total-a.total),sessions:[...sessions.values()].filter(s=>s.total>0).map(s=>({...s,models:[...s.models].join(', '),devices:[...s.devices].join(', ')})).sort((a,b)=>b.total-a.total),projects:[...projects.values()].map(p=>({...p,sessions:p.sessions.size,devices:[...p.devices].join(', ')})).sort((a,b)=>b.total-a.total),daily:days,days:days.map(d=>d.date),activity_hours:[...hours.values()],devices:[...devices.values()]};
+  DATA={...ORIGINAL,rows,models:[...models.values()].map(m=>({...m,share:100*m.total/(total||1)})).sort((a,b)=>b.total-a.total),sessions:[...sessions.values()].filter(s=>s.total||s.cost||s.missing).map(s=>({...s,models:[...s.models].join(', '),devices:[...s.devices].join(', ')})).sort((a,b)=>b.total-a.total),projects:[...projects.values()].map(p=>({...p,sessions:p.sessions.size,devices:[...p.devices].join(', ')})).sort((a,b)=>b.total-a.total),daily:days,days:days.filter(d=>d.total>0).map(d=>d.date),activity_hours:[...hours.values()],devices:[...devices.values()]};
   const cost=rows.reduce((n,r)=>n+r.cost,0),missing=rows.filter(r=>r.cost_missing).length;
   const values=[compactToken(total),compactToken(rows.reduce((n,r)=>n+r.out,0)),compactToken(rows.reduce((n,r)=>n+r.cr,0)),nf(rows.length),costLabel(cost,missing),'$'+rows.reduce((n,r)=>n+r.original_cost,0).toFixed(2)];
   document.querySelectorAll('.k-value').forEach((e,i)=>e.textContent=values[i]);
   const input=rows.reduce((n,r)=>n+r.in,0),cache=rows.reduce((n,r)=>n+r.cr,0);
-  const notes=[`${days.length} 个活跃日`,`输入 ${compactToken(input)}`,`占总 token ${total?(100*cache/total).toFixed(0):0}%`,`${DATA.sessions.length} 个有用量会话`,missing?`${missing} 条缺价，仅汇总已知部分`:'参考估算','原始美元值'];
+  const notes=[`${DATA.days.length} 个活跃日`,`输入 ${compactToken(input)}`,`占总 token ${total?(100*cache/total).toFixed(0):0}%`,`${DATA.sessions.filter(s=>s.total>0).length} 个会话有 token 用量`,missing?`${missing} 条缺价，仅汇总已知部分`:'参考估算','原始美元值'];
   document.querySelectorAll('.k-sub').forEach((e,i)=>e.textContent=notes[i]);
   $('#device-summary').innerHTML=DATA.devices.map(d=>`<p>${esc(d.name)} · ${nf(d.messages)} 条 · ${compactToken(d.total)} token · ${costLabel(d.cost,d.missing)}${d.missing?` · ${nf(d.missing)} 条缺价`:''}</p>`).join('')||'无匹配数据';
   activitySpan=0;activityOffset=0;if($('#activity-dialog').open) $('#activity-dialog').close();if($('#model-dialog').open) $('#model-dialog').close();

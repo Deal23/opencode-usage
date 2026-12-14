@@ -40,6 +40,16 @@ class SessionTests(unittest.TestCase):
             menu.session_menu()
         api.assert_called_once_with('delete', '/api/session/ses-a')
 
+    def test_batch_stops_if_next_session_starts_after_first_delete(self):
+        rows = [{'id': 'ses-a'}, {'id': 'ses-b'}]
+        running = set()
+        with patch.object(sessions, 'list_sessions', return_value=rows), \
+             patch.object(sessions, 'active_ids', return_value=running), \
+             patch.object(sessions, 'api', side_effect=lambda *_: running.add('ses-b')) as api, \
+             patch.object(menu, 'prompt', side_effect=['d', '1-2', 'DELETE', '0']), patch.object(menu, 'notice'):
+            menu.session_menu()
+        api.assert_called_once_with('delete', '/api/session/ses-a')
+
     def test_active_child_prevents_delete(self):
         rows = [{'id': 'ses-a'}, {'id': 'ses-b', 'parentID': 'ses-a'}]
         with patch.object(sessions, 'list_sessions', return_value=rows), \
@@ -146,7 +156,7 @@ class SessionTests(unittest.TestCase):
 
     def test_checkbox_selection_and_confirmation(self):
         rows = [{'id': 'ses-a'}, {'id': 'ses-b'}]
-        with patch.object(sessions, 'list_sessions', side_effect=[rows, rows, rows]), \
+        with patch.object(sessions, 'list_sessions', return_value=rows), \
              patch.object(sessions, 'choose_checkboxes', return_value=[0, 1]), \
              patch.object(sessions, 'active_ids', return_value=set()), \
              patch.object(sessions, 'api') as api, \

@@ -246,10 +246,12 @@ class SyncTests(unittest.TestCase):
 
     def test_view_report_does_not_refresh_or_sync(self):
         core.atomic_json(self.home/'menu-config.json', {'device_name': 'local', 'check_updates': False})
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.menu.refresh') as refresh, patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
-            menu._main()
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['v', '3']), patch.object(menu, 'session_menu', return_value=['opencode']), patch('opencode_usage.menu.refresh') as refresh, patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
+            self.assertEqual(menu._main(), ['opencode'])
         self.assertEqual(view.call_args.args, (self.home,))
-        self.assertTrue(callable(view.call_args.kwargs['refresh']))
+        self.assertFalse(view.call_args.kwargs['active']())
+        with self.assertRaises(ValueError):
+            view.call_args.kwargs['refresh']()
         refresh.assert_not_called()
 
     def test_web_settings_validate_and_backup_restore_requires_confirmation(self):
@@ -880,7 +882,7 @@ class SyncTests(unittest.TestCase):
         a,b = self.home/'a.json', self.home/'b.json'
         core.export(self.ledger, 'remote', a)
         data = json.loads(a.read_text(encoding='utf-8'))
-        data['records'][0]['input'] += 1
+        data['records'][0]['model'] = 'different-model'
         core.atomic_json(b, data)
         page = self.home/'conflicts.html'
         count, conflicts = core.report([a,b], page)

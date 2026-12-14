@@ -47,39 +47,84 @@ class UpdateResolution:
 def clean_workspace(home, mode):
     """Remove or archive workspace contents other than persistent data."""
     from uuid import uuid4
+    from .paths import local_path
     from .reporting import PRICE_MIGRATION_MARKERS
-    from .workspace import active_price_path
+    from .safety import _backup_folder, _redirects_path, _sqlite_sidecars
+    from .workspace import LEDGER_ARTIFACTS, PRICE_FILES, price_path
     if mode not in ('overwrite', 'archive'):
         raise ValueError('请选择覆盖或归档')
-    home = Path(home)
-    protected = {'ledger.db', 'ledger.db-wal', 'ledger.db-shm', 'ledger.db-journal',
-                 'menu-config.json', 'report-settings.json', 'workspace-owner.json',
-                 'prices', 'model-prices.json', 'reverix-prices.json', 'backups', '.ocusage.lock',
-                 *PRICE_MIGRATION_MARKERS}
-    price = active_price_path(home)
-    try:
-        protected.add(price.relative_to(home).parts[0])
-    except ValueError:
-        pass
+    home = Path(home).absolute()
     state = home / '.state'
-    state_keep = {*PRICE_MIGRATION_MARKERS, 'pending-update.json', 'inbox'}
-    entries = [(p, Path(p.name)) for p in home.iterdir() if p.name not in protected and p.name != '.state']
-    if state.is_symlink() or (state.exists() and not state.is_dir()):
-        raise ValueError('内部状态目录不可用，未清理工作目录')
-    if state.exists():
-        entries += [(p, Path('.state') / p.name) for p in state.iterdir() if p.name not in state_keep]
+    protected = set()
+
+    def protect(path, missing_ok=False):
+        try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            if missing_ok:
+                return None
+            raise ValueError(f'保留路径不存在，未清理工作目录：{path}') from exc
+        if _redirects_path(info) or not info.st_ino:
+            raise ValueError(f'无法确认保留路径，未清理工作目录：{path}')
+        protected.add((info.st_dev, info.st_ino))  # Use the filesystem's identity, not spelling or casefold.
+        return info
+
+    protect(home)
+    candidates = [(p, p.lstat()) for p in home.iterdir()]
+    state_info = protect(state, missing_ok=True)
+    if state_info:
+        if not stat.S_ISDIR(state_info.st_mode):
+            raise ValueError('内部状态目录不可用，未清理工作目录')
+        candidates.extend((p, p.lstat()) for p in state.iterdir())
+    for name in (*LEDGER_ARTIFACTS, *PRICE_FILES, *PRICE_MIGRATION_MARKERS, 'prices', 'backups',
+                 'workspace-owner.json', 'report-settings.json'):
+        protect(home / name, missing_ok=True)
+    for name in (*PRICE_MIGRATION_MARKERS, 'pending-update.json', 'inbox'):
+        protect(state / name, missing_ok=True)
+
+    # Read one configuration snapshot; a malformed explicit path must not become a default.
+    config_path = home / 'menu-config.json'
+    info = protect(config_path, missing_ok=True)
+    if info and not stat.S_ISREG(info.st_mode):
+        raise ValueError('菜单配置必须是普通文件')
+    config = json.loads(config_path.read_text(encoding='utf-8')) if info else {}
+    if not isinstance(config, dict):
+        raise ValueError('菜单配置格式无效')
+    if not config.get('active_price_file'):
+        price_path(home, 'model-prices.json')  # Keep the existing legacy/current location conflict check.
+    for key in ('db', 'active_price_file', 'price_sync_file'):
+        value = config.get(key)
+        if value is None or value == '':
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'配置路径无效：{key}')
+        path = local_path(value).absolute()
+        # Keep the whole entry containing the file, at either cleanup depth.
+        for parent in reversed(path.parents):
+            if parent not in home.parents:
+                protect(parent)
+        if not stat.S_ISREG(protect(path).st_mode):
+            raise ValueError(f'配置的文件不可用：{path}')
+        if key == 'db':
+            for sidecar in _sqlite_sidecars(path):
+                protect(sidecar, missing_ok=True)
+
+    entries = []
+    for path, info in candidates:
+        if (info.st_dev, info.st_ino) not in protected:
+            # A live source can replace a WAL between the two identity lookups.
+            if not info.st_ino or not os.path.samestat(info, path.lstat()):
+                raise ValueError(f'路径已变更或无法确认，未清理工作目录：{path}')
+            entries.append(path)
     if not entries:
         return None
     destination = None
     if mode == 'archive':
-        backups = home / 'backups'
-        if backups.is_symlink() or (backups.exists() and not backups.is_dir()):
-            raise ValueError('备份目录不可用，未清理工作目录')
-        destination = backups / ('update-archive-' + uuid4().hex)
+        destination = _backup_folder(home) / ('update-archive-' + uuid4().hex)
         destination.mkdir(parents=True)
-    for path, relative in entries:
+    for path in entries:
         if destination:
-            target = destination / relative
+            target = destination / path.relative_to(home)
             target.parent.mkdir(parents=True, exist_ok=True)
             path.rename(target)
         elif path.is_symlink() or not path.is_dir():

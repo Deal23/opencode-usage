@@ -176,6 +176,43 @@ class SyncCompressionTests(unittest.TestCase):
         result = self.refresh('b')
         self.assertEqual(result['imported']['updated'], 1)
 
+    def test_receiver_rejects_damaged_single_slot_until_publisher_repairs_it(self):
+        for name, receiver in ((self.plain.name, 'b'), (self.gz.name, 'c')):
+            with self.subTest(path=name):
+                path = self.exchange/receiver/name
+                compressed = path.suffix == '.gz'
+                config = dict(exchange=str(path.parent), compress_snapshots=compressed)
+                self.publish(**config)
+                (path.parent/self.heartbeat.name).unlink()
+                data = core.read_snapshot(path)
+                data['records'][0]['input'] += 100  # A valid row, but not the published payload.
+                core.atomic_json(path, data, compress=compressed)
+                damaged = path.read_bytes()
+
+                home = self.root/receiver
+                result = self.refresh(receiver, **config)
+                self.assertFalse(result['ok'])
+                self.assertEqual((result['imported']['failed'], result['records']), (1, 0))
+                self.assertNotIn('a', sync.load(home)['devices'])
+                self.assertEqual(path.read_bytes(), damaged)
+
+                self.publish(**config)
+                result = self.refresh(receiver, **config)
+                self.assertTrue(result['ok'], result['errors'])
+                self.assertEqual((result['imported']['added'], result['records']), (1, 1))
+                self.assertEqual(sync.load(home)['devices']['a']['recent_hashes'], [data['content_hash']])
+                with closing(core.readonly(home/'ledger.db')) as db:
+                    self.assertEqual(db.execute('SELECT input FROM usage').fetchone(), (self.row['input'],))
+
+    def test_legacy_and_renamed_exchange_sources_allow_omitted_but_not_invalid_hashes(self):
+        data = dict(format='ocusage-snapshot', version=2, device='remote', records=[self.row])
+        core.atomic_json(self.plain, dict(data, version=1, device='a'))
+        core.atomic_json(self.exchange/'renamed.snapshot.json', data)
+        core.atomic_json(self.exchange/'damaged.snapshot.json', dict(data, device='bad', content_hash=None))
+        result = self.refresh('b')
+        self.assertEqual((result['records'], result['imported']['failed']), (1, 1))
+        self.assertEqual(set(sync.load(self.root/'b')['devices']), {'a', 'remote'})
+
     def test_gzip_receive_retry_queues_and_corrupt_exchange_source(self):
         self.publish(compress_snapshots=True)
         (self.root/'b'/'imports').mkdir(parents=True)
@@ -352,6 +389,15 @@ class SyncCompressionTests(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertEqual(result['records'], 0)
         self.assertNotIn('a', sync.load(self.root/'c')['devices'])
+
+    def test_unconfirmed_slot_cannot_use_an_invalid_alternate_for_confirmation(self):
+        self.publish()
+        data = core.read_snapshot(self.plain)
+        core.atomic_json(self.gz, dict(data, content_hash='wrong'), compress=True)
+        self.assertTrue(sync.current_exchange_snapshot(self.plain, data))  # Confirmed by the heartbeat.
+        self.heartbeat.unlink()
+        with self.assertRaisesRegex(ValueError, '哈希无效'):
+            sync.current_exchange_snapshot(self.plain, data)
 
     def test_no_marker_identical_transports_still_deduplicate(self):
         core.export(self.ledger, 'remote', self.exchange/'remote.snapshot.json')

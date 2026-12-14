@@ -10,7 +10,7 @@ import sys
 from xml.sax.saxutils import escape
 
 from . import core, profiling
-from .interaction import LedgerDiff, configuration, configured_providers, discover, identity, validate_device_name, validate_source
+from .interaction import LedgerDiff, configuration, discover, identity, validate_device_name, validate_source
 from .locking import WorkspaceLockBusy, workspace_lock
 from .workspace import state_path, organize_state, inbox, snapshot_files
 
@@ -183,11 +183,11 @@ def schedule(output):
 
 
 def run(args):
-    home = core.DEFAULT_LEDGER.parent
     output = io.StringIO()
     result = {}
     code = 0
     try:
+        home = core.DEFAULT_LEDGER.parent
         with redirect_stdout(output), workspace_lock(home):
             config = configuration(home)
             if args.command == 'init':
@@ -199,11 +199,8 @@ def run(args):
                 if args.db:
                     config['db'] = str(validate_source(args.db))
                 if args.exchange:
-                    from .paths import local_path
-                    from .sync import validate_exchange
-                    exchange = validate_exchange(home, local_path(args.exchange))
-                    exchange.mkdir(parents=True, exist_ok=True)
-                    config['exchange'] = str(exchange)
+                    from .sync import configure_exchange
+                    configure_exchange(home, config, args.exchange)
                 core.atomic_json(home/'menu-config.json', config)
                 result = dict(ok=True, workspace=str(home), device=device, config=config)
             elif args.command == 'sync':
@@ -392,8 +389,7 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
     with timings.stage('reference_costs'):
         try:
             from .reference_costs import refresh as refresh_costs
-            from .reporting import report_settings
-            refresh_costs(ledger, home, report_settings(home), configured_providers())
+            refresh_costs(ledger, home)
             from .prices import missing_models
             missing = missing_models(home)
             if missing:

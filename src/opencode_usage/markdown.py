@@ -31,11 +31,12 @@ def write(payload, dest):
     rows, models, sessions = payload["rows"], payload["models"], payload["sessions"]
     total = sum(r["tot"] for r in rows)
     cost = sum(r["cost"] for r in rows)
-    days = sorted(payload["days"])
+    daily = payload['activity_daily']
+    days = [d['date'] for d in daily]  # Includes charge-only dates, not just token-active days.
     generated = datetime.now(timezone(timedelta(hours=payload.get('timezone_offset', 8))))
     missing = sum(bool(r.get('cost_missing')) for r in rows)
     lines = ["# OpenCode 用量报告", "", f"生成时间：{generated:%Y-%m-%d %H:%M}（{payload.get('timezone', 'UTC+8')}）；数据日期及小时：{payload.get('timezone', 'UTC+8')}。", "", f"统计范围：{days[0] if days else '无数据'} 至 {days[-1] if days else '无数据'}。汇总本机与已成功导入的累计历史。", "", "## 总览", "", table(["指标", "数值"], [
-        ("总 token", f"{total:,}"), ("输入", f"{sum(r['in'] for r in rows):,}"), ("输出", f"{sum(r['out'] for r in rows):,}"), ("推理", f"{sum(r['reason'] for r in rows):,}"), ("缓存读", f"{sum(r['cr'] for r in rows):,}"), ("缓存写", f"{sum(r['cw'] for r in rows):,}"), ("消息 / 会话 / 活跃天数", f"{len(rows):,} / {len(sessions):,} / {len(days):,}"), ("参考花费", cost_text(cost, missing))]), "", "## 时间范围", ""]
+        ("总 token", f"{total:,}"), ("输入", f"{sum(r['in'] for r in rows):,}"), ("输出", f"{sum(r['out'] for r in rows):,}"), ("推理", f"{sum(r['reason'] for r in rows):,}"), ("缓存读", f"{sum(r['cr'] for r in rows):,}"), ("缓存写", f"{sum(r['cw'] for r in rows):,}"), ("消息 / 会话 / 活跃天数", f"{len(rows):,} / {len(sessions):,} / {len(payload['days']):,}"), ("参考花费", cost_text(cost, missing))]), "", "## 时间范围", ""]
     lines[-2] = "## 设备来源"
     lines += [table(["设备", "消息数", "Token", "参考花费", "缺价消息"], [(d["name"], d["messages"], f"{d['total']:,}", cost_text(d['cost'], d.get('missing', 0)), d.get('missing', 0)) for d in payload.get("devices", [])]), ""]
     periods = []
@@ -52,7 +53,6 @@ def write(payload, dest):
         if len(sorted_models) > 5:
             distribution.append(("其他模型", sum(m[key] for m in sorted_models[5:]), sum(m.get('missing', 0) for m in sorted_models[5:])))
         lines += ["", f"## {heading}", "", table(["模型", "用量" if key == "total" else "参考花费", "占比", "缺价消息"], [(name, cost_text(n, absent) if key == 'cost' else fmt(n), f"{n/denominator*100:.2f}%" if denominator else "0.00%", absent) for name, n, absent in distribution])]
-    daily = payload["activity_daily"]
     maximum = max((d["total"] for d in daily), default=0)
     lines += ["", "## 每日 token 与花费", "", "仅列有记录的日期；条形相对最高日，便于纯文本阅读。", "", table(["日期", "Token", "参考花费", "相对用量"], [(d["date"], f"{d['total']:,}", cost_text(d['cost'], d.get('missing', 0)), "█" * max(1, round(d["total"] / maximum * 20)) if d["total"] and maximum else "") for d in daily])]
     matrix = defaultdict(int)

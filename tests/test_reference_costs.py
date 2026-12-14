@@ -1,3 +1,4 @@
+import csv
 import json
 import sqlite3
 import tempfile
@@ -16,6 +17,9 @@ class ReferenceCostsTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
         self.ledger = self.home / 'ledger.db'
+        isolated_home = patch.object(Path, 'home', return_value=self.home)
+        isolated_home.start()
+        self.addCleanup(isolated_home.stop)
 
     def row(self, mid, model='model', hour=2):
         stamp = int(datetime(2026, 11, 18, hour, tzinfo=timezone.utc).timestamp() * 1000)
@@ -39,6 +43,59 @@ class ReferenceCostsTests(unittest.TestCase):
         self.snapshot({'model': {'input': 9}, 'later': {'input': 2}})
         self.run_refresh()
         self.assertEqual(self.costs(), {'priced': 1, 'missing': 2})
+
+    def test_import_refresh_loads_workspace_pricing_unless_inputs_are_explicit(self):
+        used = dict(self.row('configured'), created_ms=int(datetime.now(timezone.utc).timestamp() * 1000) + 86_400_000, cost=1)
+        core.store([used], self.ledger)
+        core.atomic_json(self.home/'report-settings.json', {'usd_to_cny': 7})
+        core.atomic_json(self.home/'.config/opencode/opencode.json', {
+            'providers': {'reverix': {'models': {'model': {'cost': {'input': 2}}}}},
+        })
+        reference_costs.refresh(self.ledger, self.home)
+        self.assertEqual(self.costs(), {'configured': 14})
+        core.store([dict(used, message_id='explicit')], self.ledger)
+        reference_costs.refresh(self.ledger, self.home, dict(reporting.report_settings(self.home), usd_to_cny=5), {})
+        self.assertEqual(self.costs(), {'configured': 14, 'explicit': 5})
+
+    def test_charge_only_messages_freeze_and_reconcile_without_token_activity(self):
+        from opencode_usage import dashboard
+        used = self.row('used')
+        fee = dict(used, message_id='fee', input=0, cost=2)
+        solo = dict(fee, message_id='solo', session_id='solo', model='fee-only',
+                    created_ms=used['created_ms'] - 86_400_000, cost=3)
+        idle = dict(solo, message_id='idle', session_id='idle', model='idle', cost=0)
+        core.store([fee, used, solo, idle], self.ledger)
+        self.snapshot({'model': {'input': 3}})
+        core.atomic_json(self.home/'model-prices.json', [dict(
+            provider='reverix', model='fee-only', effective_from='2026-01-01', input=9)])
+        core.atomic_json(self.home/'report-settings.json', {'usd_to_cny': 7})
+        self.run_refresh()
+        frozen = {'used': 3, 'fee': 14, 'solo': 21}
+        self.assertEqual(self.costs(), frozen)
+        core.atomic_json(self.home/'report-settings.json', {'usd_to_cny': 9})
+        self.run_refresh()
+        self.assertEqual(self.costs(), frozen)
+
+        page = self.home/'report.html'
+        data = dashboard.render(self.ledger, page, include_csv=True)
+        self.assertEqual({r['message_id']: r['cost'] for r in data['rows']}, dict(frozen, idle=0))
+        with page.with_name('reference-costs.csv').open(encoding='utf-8-sig', newline='') as stream:
+            amounts = {r['message_id']: (float(r['原费用USD']), float(r['参考费用CNY']), r['参考费用状态'])
+                       for r in csv.DictReader(stream)}
+        self.assertEqual(amounts, {'used': (0, 3, '已知'), 'fee': (2, 14, '已知'),
+                                   'solo': (3, 21, '已知'), 'idle': (0, 0, '已知')})
+        self.assertEqual({m['model']: (m['messages'], m['cost']) for m in data['models']},
+                         {'model': (1, 17), 'fee-only': (0, 21)})
+        self.assertEqual({s['id']: (s['messages'], s['cost']) for s in data['sessions']},
+                         {'session': (2, 17), 'solo': (1, 21)})
+        self.assertEqual([(d['total'], d['cost']) for d in data['daily']], [(0, 21), (1000000, 17)])
+        self.assertIn('| 全部 | 2026-11-17 | 2026-11-18 | 1,000,000 | ¥38.0000 |', page.with_suffix('.md').read_text(encoding='utf-8'))
+        self.assertIn('统计区间  2026-11-17 — 2026-11-18', page.with_suffix('.txt').read_text(encoding='utf-8'))
+        self.assertEqual(data['days'], ['2026-11-18'])
+        self.assertEqual([h['date'] for h in data['activity_hours']], data['days'])
+        html = page.read_text(encoding='utf-8')
+        self.assertIn('<div class="k-value">¥38.00</div>', html)
+        self.assertIn('1 个活跃日', html)
 
     def test_peak_and_boundary(self):
         price = {'input': 0.5, 'tiers': [{'condition': '工作日高峰', 'input': 1}]}

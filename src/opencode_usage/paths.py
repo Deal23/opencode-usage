@@ -18,3 +18,17 @@ def local_path(value):
         if match:
             text = match[1].upper() + ':/' + match[2]
     return Path(text).expanduser()
+
+
+def export_directory(home, config, default='exports'):
+    """Keep automatic full exports out of the shared exchange, including aliases."""
+    custom = config.get('export_dir')
+    folder = (local_path(custom) if custom else home/default).resolve()
+    if custom and not folder.is_dir():
+        raise ValueError(f'默认导出目录不可用：{folder}')
+    if config.get('exchange'):
+        shared = local_path(config['exchange']).resolve()
+        if folder.is_relative_to(shared) or (shared.is_dir() and any(
+                p.is_dir() and p.samefile(shared) for p in (folder, *folder.parents))):
+            raise ValueError('默认导出目录不能位于交换目录中：完整快照含标题和项目路径。')
+    return folder

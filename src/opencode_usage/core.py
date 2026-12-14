@@ -11,6 +11,8 @@ import tempfile
 from datetime import datetime, timezone
 
 from . import files
+from .paths import local_path
+from .workspace import current
 
 FIELDS = ("message_id", "session_id", "created_ms", "provider", "model", "input", "output", "reasoning", "cache_read", "cache_write", "cost")
 COUNTS = ("input", "output", "reasoning", "cache_read", "cache_write")
@@ -19,8 +21,20 @@ SQLITE_MAX_INT = (1 << 63) - 1
 # datetime.fromtimestamp() cannot overflow at the upper boundary.
 MAX_TIMESTAMP_MS = 253402250399999  # 9999-12-31 09:59:59.999 UTC
 DEFAULT_DB = Path.home() / ".local/share/opencode/opencode.db"
-from .workspace import current
-DEFAULT_LEDGER = current() / "ledger.db"
+
+
+def _default_ledger():
+    """Resolve only on first use; the menu must keep the workspace it locked."""
+    global DEFAULT_LEDGER
+    if 'DEFAULT_LEDGER' not in globals():
+        DEFAULT_LEDGER = current() / 'ledger.db'
+    return DEFAULT_LEDGER
+
+
+def __getattr__(name):
+    if name == 'DEFAULT_LEDGER':
+        return _default_ledger()
+    raise AttributeError(name)
 
 
 def connect(path):
@@ -36,18 +50,27 @@ def metadata_schema(c):
     c.execute("CREATE TABLE IF NOT EXISTS session_meta (session_id TEXT PRIMARY KEY, title TEXT, directory TEXT, project TEXT, duration_min REAL, time_created INTEGER, time_updated INTEGER, last_seen INTEGER)")
 
 
+def _merged_usage(row, old):
+    """The four identity fields must match; keep each counter and cost at its high water."""
+    values = tuple(row[k] for k in FIELDS[1:])
+    if old is None:
+        return values
+    if old[:4] != values[:4]:
+        return None
+    return values[:4] + tuple(max(n, p) for n, p in zip(values[4:], old[4:]))
+
+
 def compare(row, old):
     """Classify one validated row against a stored row without its message ID."""
     if old is None:
         return 'added'
-    values = tuple(row[k] for k in FIELDS[1:])
-    if old[:4] != values[:4]:
+    values = _merged_usage(row, old)
+    if values is None:
         return 'conflicts'
-    return 'updated' if any(n > p for n, p in zip(values[4:], old[4:])) else 'same'
+    return 'updated' if values != old else 'same'
 
 
 def readonly(path):
-    from .paths import local_path
     path = local_path(path).resolve()
     if not path.is_file():
         raise ValueError(f"数据库不存在: {path}")
@@ -124,23 +147,21 @@ def source_connection(source):
 
 def store(rows, ledger, sources=None, connection=None):
     with (nullcontext(connection) if connection is not None else closing(connect(ledger))) as c, (nullcontext() if connection is not None else c):
-        existing = {r[0]: r for r in c.execute("SELECT " + ",".join(FIELDS) + " FROM usage")}
+        existing = {r[0]: r[1:] for r in c.execute("SELECT " + ",".join(FIELDS) + " FROM usage")}
         has_reference_costs = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reference_costs'").fetchone() is not None
         for row in rows:
             validate(row)
-            old = existing.get(row["message_id"])
-            values = tuple(row[k] for k in FIELDS)
-            if compare(row, old[1:] if old else None) == 'conflicts':
-                raise ValueError(f"消息存在不兼容变化，未写入: {row['message_id']}")
-            if old:
-                # Cumulative high-water marks: never reduce a token category or cost.
-                values = values[:5] + tuple(max(values[i], old[i]) for i in range(5, 11))
-            if old is None or values != old:
+            mid = row["message_id"]
+            old = existing.get(mid)
+            values = _merged_usage(row, old)
+            if values is None:
+                raise ValueError(f"消息存在不兼容变化，未写入: {mid}")
+            if values != old:
                 if old is not None and has_reference_costs:
                     # The frozen estimate described the previous usage values.
-                    c.execute("DELETE FROM reference_costs WHERE message_id=?", (row["message_id"],))
-                c.execute("INSERT OR REPLACE INTO usage VALUES (" + ",".join("?" for _ in FIELDS) + ")", values)
-            existing[row["message_id"]] = values
+                    c.execute("DELETE FROM reference_costs WHERE message_id=?", (mid,))
+                c.execute("INSERT OR REPLACE INTO usage VALUES (" + ",".join("?" for _ in FIELDS) + ")", (mid, *values))
+            existing[mid] = values
         for mid, devices in (sources or {}).items():
             if mid not in existing:
                 raise ValueError("来源关联了不存在的消息")
@@ -218,9 +239,32 @@ def export_data(ledger, device, device_name=None, include_metadata=False, local_
     return data
 
 
+def _aliases(first, second):
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)  # Also catches hard links.
+    except FileNotFoundError:
+        return False
+
+
+def _aliases_ledger(target, ledger):
+    if _aliases(target, ledger):
+        return True
+    for suffix in ('-wal', '-shm', '-journal'):
+        if _aliases(target, Path(str(ledger) + suffix)):
+            return True
+        # A side file may not exist yet, and its database may have another name.
+        if target.name.lower().endswith(suffix) and _aliases(target.parent / target.name[:-len(suffix)], ledger):
+            return True
+    return False
+
+
 def export(ledger, device, dest, device_name=None, include_metadata=False, local_only=False):
-    data = export_data(ledger, device, device_name, include_metadata, local_only)
     dest = Path(dest).expanduser()
+    if _aliases_ledger(dest.resolve(), local_path(ledger).resolve()):
+        raise ValueError(f'输出不能覆盖台账或其 SQLite 事务文件：{dest}')
+    data = export_data(ledger, device, device_name, include_metadata, local_only)
     if not (dest.is_file() and _matches_export(dest, data['content_hash'])):
         atomic_json(dest, data, compress=dest.suffix.lower() == '.gz')
     return len(data['records'])
@@ -294,10 +338,14 @@ def aggregate_snapshots(snapshots):
     for snapshot in snapshots:
         for row in snapshot['records']:
             mid = row["message_id"]
-            if mid in merged and merged[mid] != row:
-                conflicts.add(mid)
-            else:
-                merged[mid] = row
+            old = merged.get(mid)
+            if old is not None and old != row:
+                values = _merged_usage(row, tuple(old[k] for k in FIELDS[1:]))
+                if values is None:
+                    conflicts.add(mid)
+                    continue
+                row = dict(zip(FIELDS, (mid, *values)))
+            merged[mid] = row
     # Never silently pick one version of a conflicting message.
     return [r for k, r in merged.items() if k not in conflicts], sorted(conflicts)
 
@@ -307,10 +355,21 @@ def report(paths, dest, include_csv=False):
     from . import dashboard
     from .reference_costs import refresh as refresh_costs
     from .reporting import opencode_providers, stage_report_settings
+    dest = Path(dest).expanduser()
+    paths = [Path(path).expanduser() for path in paths]
+    outputs = [dest, dest.with_suffix('.md'), dest.with_suffix('.txt')]
+    if include_csv:
+        outputs.extend(dest.with_name(name) for name in ('total.csv', 'reference-costs.csv'))
+    live_ledger = _default_ledger()
+    for output in outputs:
+        if _aliases_ledger(output.resolve(), live_ledger):
+            raise ValueError(f'报表输出不能覆盖台账或其 SQLite 事务文件：{output}')
+        if any(_aliases(output, path) for path in paths):
+            raise ValueError(f'报表输出不能覆盖输入快照：{output}')
     snapshots = [read_snapshot(path) for path in paths]
     rows, conflicts = aggregate_snapshots(snapshots)
     valid = {r['message_id'] for r in rows}
-    workspace = Path(DEFAULT_LEDGER).parent
+    workspace = live_ledger.parent
     with tempfile.TemporaryDirectory(prefix='ocu-report-') as folder:
         ledger = Path(folder)/'ledger.db'
         from .sync import merge_snapshot
@@ -351,16 +410,16 @@ def main():
         if name == 'schedule':
             command.add_argument('--output', type=Path, required=True, help='生成任务文件，不注册任务')
     c = sub.add_parser("collect")
-    c.add_argument("--db", type=Path, default=DEFAULT_DB)
-    c.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
+    c.add_argument("--db", type=Path)
+    c.add_argument("--ledger", type=Path)
     e = sub.add_parser("export")
-    e.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
+    e.add_argument("--ledger", type=Path)
     e.add_argument("--device", required=True)
     e.add_argument("--output", type=Path, required=True, help='输出快照路径，例如 usage.snapshot.json 或 usage.snapshot.json.gz（gzip 压缩）')
     e.add_argument('--usage-only', action='store_true', help='仅导出用量和来源，不含标题/项目；默认完整合并导出，含隐私')
     i = sub.add_parser("import-legacy", help="导入原 ocstats 台账（只读）")
     i.add_argument("source", type=Path)
-    i.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
+    i.add_argument("--ledger", type=Path)
     r = sub.add_parser("report")
     r.add_argument("snapshots", nargs="+", type=Path, help='输入快照，例如 usage.snapshot.json 或 usage.snapshot.json.gz（可混用）')
     r.add_argument("--output", type=Path, default=Path("report.html"))
@@ -372,29 +431,31 @@ def main():
             ('verify', '校验备份SHA256、完整性、结构和记录数量'),
             ('drill', '在临时工作目录中验证并恢复备份，不修改真实台账')):
         command = backup_commands.add_parser(name, help=help_text)
-        command.add_argument('--workspace', type=Path, default=DEFAULT_LEDGER.parent,
-                             help='工作目录（默认当前OCU工作目录）')
+        command.add_argument('--workspace', type=Path, help='工作目录（默认当前OCU工作目录）')
         command.add_argument('--json', action='store_true', help='输出 JSON，适合脚本')
         if name in ('verify', 'drill'):
             command.add_argument('selected', nargs='?', type=Path,
                                  help='备份路径；默认校验全部或演练最新备份')
     a = p.parse_args()
-    if a.command in {'sync', 'status', 'doctor', 'init', 'schedule'}:
-        from .automation import run
-        run(a)
-        return None
     try:
+        if a.command in {'sync', 'status', 'doctor', 'init', 'schedule'}:
+            from .automation import run
+            run(a)
+            return
         from .locking import workspace_lock
-        with workspace_lock(a.ledger.parent) if hasattr(a, 'ledger') else nullcontext():
+        lock = nullcontext()
+        if hasattr(a, 'ledger'):
+            a.ledger = a.ledger.expanduser() if a.ledger is not None else _default_ledger()
+            lock = workspace_lock(a.ledger.parent)
+        with lock:
             _run_command(a)
-        return None
     except (ValueError, OSError, sqlite3.Error, json.JSONDecodeError) as exc:
         p.exit(1, f"错误: {exc}\n")
 
 
 def _run_backup_command(a):
     from . import safety
-    workspace = a.workspace.expanduser()
+    workspace = a.workspace.expanduser() if a.workspace is not None else _default_ledger().parent
     if a.backup_command == 'list':
         entries = safety.backups(workspace)
         result = dict(ok=True, workspace=str(workspace), backups=[
@@ -449,11 +510,13 @@ def _run_backup_command(a):
 
 def _run_command(a):
     if a.command == "collect":
-        from .interaction import configuration
-        from .interaction import identity
+        from .interaction import configuration, discover, identity
         config = configuration(a.ledger.parent)
+        db = a.db if a.db is not None else discover(config)
+        if db is None:
+            raise ValueError('未找到 OpenCode 数据库；请用 --db PATH 指定')
         device = identity(config, a.ledger.parent, lambda _: False)
-        print(f"采集 {collect(a.db, a.ledger, device, config.get('device_name', device))} 条；台账 {a.ledger}")
+        print(f"采集 {collect(db, a.ledger, device, config.get('device_name', device))} 条；台账 {a.ledger}")
     elif a.command == "export":
         export(a.ledger, a.device, a.output, include_metadata=not a.usage_only)
         from .actions import export_summary

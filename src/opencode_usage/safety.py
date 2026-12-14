@@ -105,6 +105,25 @@ def _cleanup(paths):
             pass
 
 
+def _cleanup_publication(created):
+    """Roll back our detached files, not a substituted pair or attached journal."""
+    if not created:
+        return
+    try:
+        state = _archive_state(created[0][0])
+    except (OSError, ValueError):
+        return
+    if any(state[len(created):]):  # Unexpected JSON beside a partial publish, WAL, etc.
+        return
+    owned = []
+    for (path, original), now in zip(created, state):
+        if now is not None:
+            if not original[1] or now[:2] != original[:2]:
+                return
+            owned.append(path)
+    _cleanup(owned)
+
+
 def _sqlite_sidecars(path):
     return [Path(str(path) + suffix) for suffix in ('-wal', '-shm', '-journal')]
 
@@ -142,11 +161,13 @@ def _counts(connection):
 
 
 def _write_sidecar(path, value):
-    path.touch(mode=0o600, exist_ok=False)
-    with path.open('w', encoding='utf-8') as stream:
-        json.dump(value, stream, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+    data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+    return hashlib.sha256(data).hexdigest()  # Bind publication to the exact JSON we intended to write.
 
 
 def _is_sha256(value):
@@ -430,7 +451,38 @@ def _unchanged(path, expected):
         return False
 
 
-def _rotate(home, current, current_state, metadata, keep, protect):
+def _only_pair_times_changed(before, after):
+    # Ignore only mtime/ctime for this comparison. Both files must still be
+    # regular, with the same device, inode, mode and size, and no journal churn.
+    return (before[2:] == after[2:]
+            and all(a is not None and b is not None and a[:4] == b[:4]
+                    for a, b in zip(before[:2], after[:2])))
+
+
+def _publication_state(path, digest, sidecar_digest, previous):
+    """Prove a stable read of the exact staged bytes before authorizing pruning."""
+    before = _archive_state(path)
+    if before[0] is None or before[1] is None or any(before[2:]):
+        raise ValueError('新备份文件对不完整或出现 SQLite 辅助文件，未清理旧备份')
+    if not _only_pair_times_changed(previous, before):
+        raise ValueError('新备份已被替换，或大小、权限、辅助文件已变，未清理旧备份')
+    for _ in range(2):
+        if _sha256(_sidecar(path)) != sidecar_digest:
+            raise ValueError('新备份的配套 JSON 与写入副本不一致，未清理旧备份')
+        if _sha256(path) != digest:
+            raise ValueError('新备份文件的 SHA256 与写入副本不一致，未清理旧备份')
+        after = _archive_state(path)
+        if before == after:
+            return after
+        if not _only_pair_times_changed(before, after):
+            raise ValueError('新备份在校验时被替换，或大小、权限、辅助文件已变，未清理旧备份')
+        # A cloud provider can update attributes while reading an intact file.
+        # Retry both hashes against the original pair, not against the last read.
+        before = after
+    raise ValueError('新备份的时间戳持续变化，无法完成稳定校验；请等待云盘同步完成后重试，未清理旧备份')
+
+
+def _rotate(home, current, current_state, metadata, sidecar_digest, keep, protect):
     current_fields = _rotation_fields(metadata)
     _keeper_checksum(current, current_state, current_fields, verified=metadata['sha256'])
     paths = _backup_paths(home)
@@ -456,8 +508,15 @@ def _rotate(home, current, current_state, metadata, keep, protect):
         elif path.resolve() != protected and verify_backup(path)['ok']:
             # Give each prospective deletion a fresh check, and recheck the
             # keeper stamps and metadata after this potentially long operation.
-            if not all(_rotation_candidate(p) == (state, proof) for p, state, proof in retained):
-                raise ValueError('备份在轮换期间发生变化，未继续清理旧备份')
+            for i, (p, state, proof) in enumerate(retained):
+                if _rotation_candidate(p) == (state, proof):
+                    continue
+                if p != current:
+                    raise ValueError('备份在轮换期间发生变化，未继续清理旧备份')
+                # Re-establish the current keeper against the original publication,
+                # never a digest or sidecar supplied by a changed file on disk.
+                state = _publication_state(p, metadata['sha256'], sidecar_digest, previous=state)
+                retained[i] = (p, state, proof)
             if _rotation_candidate(path) != (stamp, fields):
                 continue
             path.unlink()
@@ -497,29 +556,28 @@ def backup(home, reason, keep=None, protect=None):
         artifact = Path(temporary)/dest.name
         metadata = _build_artifact(ledger, artifact, limit)
         value = dict(config, **{_BACKUP_METADATA: metadata})
-        _write_sidecar(_sidecar(artifact), value)
+        sidecar_digest = _write_sidecar(_sidecar(artifact), value)
         if _read_sidecar(artifact)[0] != value:
             raise ValueError('备份校验配置与台账副本不一致，未发布')
+        staged = _archive_state(artifact)
+        # SQLite may leave an empty WAL or stale SHM in the private directory.
+        # _archive_state already rejects uncheckpointed data; publish only the pair.
+        if staged[0] is None or staged[1] is None:
+            raise ValueError('临时备份文件对不完整，未发布')
         if any(_archive_state(dest)):
             raise ValueError('备份目标已存在，未覆盖')
-        published_db = published_json = False
+        created = []
         try:
             os.replace(artifact, dest)
-            published_db = True
+            created.append((dest, staged[0]))
             os.replace(_sidecar(artifact), sidecar)
-            published_json = True
-            # Only these exact verified bytes and sidecar can authorize pruning.
-            current_state = _archive_state(dest)
-            if (_read_sidecar(dest)[0] != value or _sha256(dest) != metadata['sha256']
-                    or not _unchanged(dest, current_state)):
-                raise ValueError('发布的备份与校验副本不一致，未清理旧备份')
+            created.append((sidecar, staged[1]))
+            current_state = _publication_state(dest, metadata['sha256'], sidecar_digest,
+                                               staged[:2] + (None, None, None))
         except BaseException:
-            if published_db:
-                _cleanup([dest])
-            if published_json:
-                _cleanup([sidecar])
+            _cleanup_publication(created)
             raise
-    _rotate(home, dest, current_state, metadata, keep, protect)
+    _rotate(home, dest, current_state, metadata, sidecar_digest, keep, protect)
     return dest
 
 

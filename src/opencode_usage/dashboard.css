@@ -51,7 +51,10 @@ table{font-size:13.5px}
 .session-button:hover{background:#edf0ff;border-color:#cbd3fb;color:#394bc1}
 .session-button:focus-visible{outline:2px solid #4f5fdc;outline-offset:2px}
 .session-button:disabled{opacity:.5;cursor:wait}
-.readonly-action:disabled{cursor:not-allowed}
+#ptab tbody tr{cursor:pointer}.project-link,.project-chip span:first-child{max-width:min(54ch,60vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+.project-chip span:first-child{display:inline-block}
+.readonly-action:disabled,#copy-usage-summary:disabled{cursor:not-allowed}
+#summary-copy-text{width:100%;resize:vertical;padding:10px;border:1px solid var(--line);border-radius:8px;font:inherit;color:var(--ink)}
 .session-button-danger{color:#a93346;background:#fff8f8;border-color:#f5e4e6}
 .session-button-danger:hover{color:#8f2133;background:#fff0f1;border-color:#efcbd0}
 .session-actions{display:flex;gap:5px;align-items:center}
@@ -147,7 +150,12 @@ dialog::backdrop{background:#11182799}
 .sync-help{margin:16px 0 0;font-size:13px;color:#53617b;line-height:1.7}
 .overview-panel .toolbar{margin:8px 0 12px}
 .compare-toggle{display:inline-flex;align-items:center;gap:4px;min-height:34px;font-size:13px;cursor:pointer}.compare-toggle input{margin:0;accent-color:var(--accent)}
-.period-comparison{margin:0 0 12px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}.period-comparison .activity-stats{margin:6px 0}
+.period-comparison,.period-breakdown{margin:0 0 12px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}.period-comparison .activity-stats{margin:6px 0}
+.period-breakdown summary{width:fit-content;color:var(--ink);font-weight:600;cursor:pointer}
+.period-breakdown h3,.period-breakdown p{margin:8px 0 5px}.period-breakdown h3{font-size:14px}
+.period-breakdown .model-split>section{min-width:0}.period-breakdown th{cursor:default}
+.period-breakdown td:first-child,.period-breakdown [data-change-model]{white-space:normal;overflow-wrap:anywhere;text-align:left}
+.period-breakdown [aria-pressed="true"]{color:white;background:var(--accent)}.period-breakdown small{display:block}
 .overview-panel .filter-trigger,.overview-panel select{min-height:34px}
 #gdate{min-width:108px;justify-content:space-between}
 .date-dialog{width:min(520px,92vw)}

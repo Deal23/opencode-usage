@@ -2,15 +2,17 @@
 import csv
 import io
 import os
+import re
 import sqlite3
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 except ImportError:
     sync_playwright = None
 
@@ -18,8 +20,189 @@ from opencode_usage import core, dashboard, menu, report_server
 import test_sync
 
 
+@contextmanager
+def _chromium_browser(*, home=None):
+    edge = Path('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')
+    browser_path = os.environ.get('OCU_BROWSER_PATH') or (str(edge) if edge.is_file() else None)
+    # Isolate the browser process without hiding Playwright's installed executable from its driver.
+    env = dict(os.environ, HOME=str(home)) if home is not None else None
+    with sync_playwright() as playwright:
+        with playwright.chromium.launch(headless=True, executable_path=browser_path, env=env) as browser:
+            yield browser
+
+
+def _project_report(home):
+    def message(sid, day, model, tokens, provider='demo'):
+        ms = int(datetime(2024, 5, day, tzinfo=timezone.utc).timestamp() * 1000)
+        return dict(message_id=f'{sid}-{day}-{provider}', session_id=sid, created_ms=ms, provider=provider,
+                    model=model, input=tokens, output=0, reasoning=0, cache_read=0, cache_write=0, cost=0)
+
+    ledger, report = home/'ledger.db', home/'report.html'
+    core.atomic_json(home/'report-settings.json', {'timezone_offset': 0, 'free_providers': ['demo']})
+    # The latest seven days are May 8–14; both apps used the retired model in the prior week.
+    core.store([message('alpha', 14, 'active', 73), message('draft', 7, 'retired', 37),
+                message('beta', 14, 'retired', 7000), message('beta', 7, 'retired', 9000),
+                message('loose', 14, 'unassigned', 5), message('alpha', 14, 'active', 8000, 'other')], ledger)
+    with closing(sqlite3.connect(ledger)) as db, db:
+        dashboard.metadata_schema(db)
+        db.executemany('INSERT INTO session_meta(session_id,title,project) VALUES (?,?,?)', [
+            ('alpha', 'Alpha rollout', '/alpha/app'), ('draft', 'Alpha prototype', '/alpha/app'),
+            ('beta', 'Beta outlier', '/beta/app'), ('loose', 'No recorded path', None)])
+    local = {'会话ID': 'local', '会话标题': 'Local scratchpad', '目录': '/beta/app', '模型': 'other/offline',
+             '总token': 11, '已记录花费CNY': 0, '状态': '未归档', '最近更新北京时间': '2024-05-01 08:00'}
+    with patch.object(Path, 'home', return_value=home):
+        dashboard.render(ledger, report, local_sessions=[local])
+    return report
+
+
 @unittest.skipUnless(sync_playwright, 'Playwright is optional')
 class BrowserIntegrationTests(unittest.TestCase):
+    def test_offline_project_filter_and_period_drilldown(self):
+        with TemporaryDirectory() as folder, _chromium_browser() as browser, browser.new_context(offline=True) as context:
+            page = context.new_page()
+            page.goto(_project_report(Path(folder)).resolve().as_uri())
+            page.locator('#gdate').click()
+            page.locator('[data-date-range="7"]').click()
+            page.locator('#gdate-close').click()
+            page.locator('#gprovider').click()
+            provider = page.locator('#gprovider-options').get_by_label('demo', exact=True)
+            provider.check()
+            page.locator('#gprovider-close').click()
+            for heading in ('项目用量', '模型用量', '会话用量', '消息明细'):
+                page.locator('summary').filter(has_text=heading).click()
+
+            messages = page.locator('#tab tbody tr')
+            baseline = messages.all_inner_texts()
+            self.assertEqual(len(baseline), 3)
+            projects = page.locator('#ptab tbody button')
+            alpha = projects.filter(has_text='/alpha/app')
+            expect(projects.filter(has_text='/beta/app')).to_be_visible()
+            alpha.click()
+            clear = page.locator('#gproject-clear')
+            expect(clear).to_be_visible()
+            chart = page.locator('#activity-chart')
+            expect(chart.get_by_role('button', name=re.compile(r'2024-05-14\D+73 token\b'))).to_be_visible()
+            for table, value in (('mtab', 'active'), ('stab', 'Alpha rollout'), ('tab', 'Alpha rollout')):
+                expect(page.locator(f'#{table} tbody tr')).to_have_text([re.compile(value)])
+            expect(page.locator('#currenttab').get_by_text('Local scratchpad', exact=True)).to_be_visible()
+            with page.expect_download() as download:
+                page.locator('#export-filtered').click()
+            with Path(download.value.path()).open(encoding='utf-8-sig', newline='') as stream:
+                self.assertEqual([(r['消息ID'], r['项目']) for r in csv.DictReader(stream)], [('alpha-14-demo', '/alpha/app')])
+
+            clear.click()
+            self.assertCountEqual(messages.all_inner_texts(), baseline)
+            self.assertEqual([page.locator(k).input_value() for k in ('#gfrom', '#gto')], ['2024-05-08', '2024-05-14'])
+            self.assertTrue(provider.is_checked())
+            projects.filter(has_text='未知项目').click()
+            expect(messages).to_have_text([re.compile('No recorded path')])
+            clear.click()
+
+            alpha.click()
+            main_view = page.locator('#gdate, #gprovider, #gmodel, #gproject-clear, #tab tbody')
+            before_drill = main_view.all_inner_texts()
+            page.locator('#compare-previous').check()
+            expect(page.locator('#period-comparison')).to_contain_text('本期 73 / 上期 37')
+            breakdown = page.locator('details#period-breakdown')
+            breakdown.locator(':scope > summary').click()
+            sessions = page.locator('#change-sessions')
+            expect(sessions).to_be_hidden()
+            breakdown.locator('button[data-change-model]').filter(has_text='demo / retired').click()
+            expect(sessions).to_be_visible()
+            expect(sessions.get_by_role('columnheader')).to_contain_text(['本期', '上期', '差额'])
+            # The only contribution is Alpha's prior session, not Beta's much larger decline.
+            expect(sessions.get_by_role('cell')).to_have_text([
+                re.compile('Alpha prototype'), '0', '37', re.compile(r'^[−-]37$')])
+            self.assertEqual(main_view.all_inner_texts(), before_drill)
+
+    def test_offline_copy_usage_summary(self):
+        with TemporaryDirectory() as folder, _chromium_browser(home=folder) as browser, \
+                patch.dict(os.environ, HOME=folder), browser.new_context(offline=True) as context:
+            page = context.new_page()
+            page.add_init_script("""
+                document.execCommand = () => false; // Disarm legacy clipboard writes too.
+                Object.defineProperty(navigator, 'clipboard', {value: {
+                    async writeText(text) {
+                        if (window.denyTestCopy) throw new DOMException('Denied', 'NotAllowedError');
+                        window.lastTestCopy = text;
+                    }
+                }});
+            """)
+            page.goto(_project_report(Path(folder)).resolve().as_uri())
+            page.locator('#gdate').click()
+            page.locator('[data-date-range="7"]').click()
+            page.locator('#gdate-close').click()
+            page.locator('#gprovider').click()
+            provider = page.locator('#gprovider-options').get_by_label('demo', exact=True)
+            provider.check()
+            page.locator('#gprovider-close').click()
+            page.locator('summary').filter(has_text='项目用量').click()
+            page.locator('#ptab tbody button').filter(has_text='/alpha/app').click()
+
+            # Neither the empty search results nor the zoomed chart shows Alpha's midnight message.
+            page.locator('summary').filter(has_text='消息明细').click()
+            search = page.get_by_label('搜索消息')
+            search.fill('no-matching-message')
+            expect(page.locator('#tab tbody tr')).to_have_count(0)
+            usage_bar = page.locator('#activity-chart').get_by_role('button', name=re.compile(r'\b73\s+token\b', re.I))
+            expect(usage_bar).to_be_visible()
+            page.locator('#trend-zoom-in').click()
+            expect(usage_bar).to_have_count(0)
+            view = page.locator('#gdate, #gprovider, #gproject-clear, #activity-chart, #count, #tab tbody')
+            before_copy = view.all_inner_texts()
+
+            copy = page.locator('button#copy-usage-summary')
+            dialog = page.locator('dialog#summary-copy-dialog')
+
+            def copied_text():
+                copy.click()
+                expect(page.locator('#summary-copy-status')).to_contain_text('已复制')
+                expect(dialog).to_be_hidden()
+                return page.evaluate('window.lastTestCopy')
+
+            summary = copied_text()
+            self.assertNotIn('上期', summary)
+            compare = page.get_by_label('对比上期')
+            compare.check()
+            compared = copied_text()
+            for text in (summary, compared):
+                for date in ('2024-05-08', '2024-05-14'):
+                    self.assertIn(date, text)
+                for metric in (r'(?i)token\D*73(?!\d)', r'消息\D*1(?!\d)',
+                               r'参考费用\D*0(?:\.0+)?(?![\d.])', r'缺价\D*0(?!\d)'):
+                    self.assertRegex(text, metric)
+                self.assertNotRegex(text, r'(?i)alpha|beta|draft|demo|active|retired|来源未知|unknown|<[^>]+>')
+            for date in ('2024-05-01', '2024-05-07'):
+                self.assertIn(date, compared)
+            self.assertRegex(compared, r'(?:[+＋]|增长|增加)\s*36(?!\d)')  # 73 this week, 37 last week
+
+            page.evaluate('window.denyTestCopy = true')
+            copy.press('Enter')
+            expect(dialog).to_be_visible()
+            text = dialog.locator('textarea#summary-copy-text[readonly]')
+            expect(text).to_have_value(compared)
+            expect(text).to_be_focused()
+            self.assertTrue(text.evaluate('el => el.selectionStart === 0 && el.selectionEnd === el.value.length'))
+            dialog.locator('#summary-copy-close').press('Enter')  # No native copy shortcut.
+            expect(dialog).to_be_hidden()
+            self.assertEqual(view.all_inner_texts(), before_copy)
+            expect(provider).to_be_checked()
+            expect(compare).to_be_checked()
+            expect(search).to_have_value('no-matching-message')
+
+            end = page.locator('#gto')
+            page.locator('#gdate').click()
+            end.fill('2024-05-07')  # Reversed.
+            expect(copy).to_be_disabled()
+            end.fill('')  # Valid again, but no complete period to compare.
+            page.locator('#gdate-close').click()
+            page.evaluate('window.denyTestCopy = false')
+            self.assertNotIn('上期', copied_text())
+            page.locator('#gdate').click()
+            end.fill('2024-05-13')  # Valid, but no scoped messages.
+            page.locator('#gdate-close').click()
+            expect(copy).to_be_disabled()
+
     def test_settings_refresh_and_maintenance(self):
         fixture = test_sync.SyncTests()
         fixture.setUp()
@@ -52,13 +235,7 @@ class BrowserIntegrationTests(unittest.TestCase):
             menu._main()
             callbacks = view.call_args.kwargs
             url = report_server.start(page_path, **callbacks)
-            with sync_playwright() as playwright:
-                edge = Path('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')
-                browser_path = os.environ.get('OCU_BROWSER_PATH') or (str(edge) if edge.is_file() else None)
-                launch = {'headless': True}
-                if browser_path:
-                    launch['executable_path'] = browser_path
-                browser = playwright.chromium.launch(**launch)
+            with _chromium_browser() as browser:
                 page = browser.new_page(viewport={'width': 1440, 'height': 900})
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)))
@@ -299,4 +476,3 @@ class BrowserIntegrationTests(unittest.TestCase):
                 self.assertEqual(len(list(csv.reader(io.StringIO(raw.decode('utf-8-sig'))))), 2)
                 readonly.close()
                 self.assertFalse(errors, errors)
-                browser.close()

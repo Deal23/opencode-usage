@@ -173,35 +173,87 @@ document.querySelector('#greset').onclick();
 if (DATA.rows.length !== 3 || selectedFilterValues('gprovider').length || selectedFilterValues('gmodel').length) throw Error('filter reset failed');
 const baseRows=ORIGINAL.rows, zero={...baseRows[0],model:'zero',tot:0,in:0,out:0,cr:0,cost:0,cost_missing:false};
 {
-  const toggle=$('#compare-previous'),box=$('#period-comparison');
-  if(!box.hidden)throw Error('comparison must be opt-in');
+  const toggle=$('#compare-previous'),box=$('#period-comparison'),breakdown=$('#period-breakdown');
+  const ranking=$('#change-models'),contributions=$('#change-sessions');
+  const buttons=()=>[...ranking.innerHTML.matchAll(/<button [^>]*data-change-model="([^"]+)"[^>]*>([^<]*)</g)];
+  function chooseModel(name){
+    const found=buttons().find(match=>match[2]===name);
+    if(!found)throw Error('missing change model button: '+name);
+    ranking.onclick({target:{closest:()=>({dataset:{changeModel:found[1]}})}});
+    if(contributions.hidden)throw Error('contributions did not open: '+name);
+    return contributions.innerHTML;
+  }
+  function expectChange(markup,marker,current,previous,delta,added=false){
+    const rows=markup.split('<tr>').slice(1).map(row=>row.split('</tr>')[0]).filter(row=>row.includes(marker));
+    const values=[current,previous,delta].map(v=>'<td>'+v+'</td>').join('');
+    if(rows.length!==1||!rows[0].includes(values)||rows[0].includes('本期新增')!==added)throw Error('incorrect change for '+marker+': '+rows.join(' | '));
+  }
+  if(!box.hidden||!breakdown.hidden)throw Error('comparison must be opt-in');
   toggle.checked=true;toggle.onchange();
-  if(box.hidden||!box.textContent.includes('完整起止日期'))throw Error('unbounded comparison needs a date range');
+  if(box.hidden||!breakdown.hidden||!box.textContent.includes('完整起止日期'))throw Error('unbounded comparison needs a date range');
   if(previousPeriod('2024-03-01','2024-03-01').from!=='2024-02-29'||previousPeriod('2026-01-01','2026-01-07').from!=='2025-12-25')throw Error('previous calendar interval failed');
   for(const pair of [['2026-01-02','2026-01-01'],['0001-01-01','0001-01-01'],['2024-02-30','2024-03-07'],['','2024-03-07'],['2024-03-01','']])if(previousPeriod(...pair))throw Error('invalid comparison: '+pair);
   const row=(d,model,tot,cost,extra={})=>({...zero,d,t:d+' 12:00',h:12,model,prov:'p',tot,in:tot,out:0,reason:0,cr:0,cw:0,cost,device_ids:['device-a'],...extra});
   const prior=[row('2024-02-23','model',200,8),row('2024-02-29','other',10,2)];
   const current=[row('2024-03-01','model',180,6),row('2024-03-07','other',60,5),row('2024-03-02','other',0,1)];
   ORIGINAL.rows=[...prior,...current,row('2024-02-22','other',900,90),row('2024-03-08','other',900,90),
-    row('2024-02-28','other',900,90,{prov:'q'}),row('2024-03-05','other',900,90,{device_ids:['device-b']})];
+    row('2024-02-28','other',900,90,{prov:'q'}),row('2024-02-28','other',900,90,{device_ids:['device-b']}),row('2024-03-05','other',900,90,{device_ids:['device-b']})];
   $('#gfrom').value='2024-03-01';$('#gto').value='2024-03-07';$('#gdevice').value='device-a';setFilterMode('gprovider','exclude');checkFilter('gprovider','q');
   const expectCompare=(...parts)=>{for(const part of parts)if(!box.innerHTML.includes(part))throw Error('comparison missing '+part+': '+box.innerHTML);};
   expectCompare('上期 2024-02-23 至 2024-02-29','+30（+14.3%）','+¥2.00（+20.0%）','p / other','+50 Token');
   if(DATA.rows.length!==3)throw Error('previous records leaked into current view');
+  if(breakdown.hidden||breakdown.open||!contributions.hidden||contributions.innerHTML)throw Error('comparison must start collapsed without session details');
+  breakdown.open=true;
+  expectChange(ranking.innerHTML,'p / other',60,10,'+50');
+  expectChange(chooseModel('p / other'),'<small>'+esc(zero.sid)+'</small>',60,10,'+50');
   checkFilter('gmodel','model');expectCompare('−20（−10.0%）','−¥2.00（−25.0%）','无正增量');
+  if(!contributions.hidden||contributions.innerHTML||ranking.innerHTML.includes('p / other'))throw Error('model filter left a stale comparison');
   setFilterMode('gmodel','exclude');expectCompare('+50（+500.0%）','+¥4.00（+200.0%）');
   prior[1].cost=0;prior[1].cost_missing=true;applyGlobal();expectCompare('无法比较','上期 1 条缺价');
   prior[1].cost_missing=false;prior[1].tot=prior[1].in=0;applyGlobal();expectCompare('<strong>+60</strong>','<strong>+¥6.00</strong>');
   if(box.innerHTML.includes('%'))throw Error('zero baseline must not show rates');
+  expectChange(ranking.innerHTML,'p / other',60,0,'+60'); // A zero-token baseline is still a record.
   ORIGINAL.rows=[...current,row('2024-02-25','other',40,5),row('2024-02-26','other',1,0,{cost_missing:true})];applyGlobal();expectCompare('<strong>+¥1.00</strong>','上期 1 条缺价');
   ORIGINAL.rows=current;applyGlobal();expectCompare('上期无匹配记录','<strong>+60</strong>');
+  expectChange(ranking.innerHTML,'p / other',60,0,'+60',true);
   toggle.checked=false;restoreFilterState();if(!toggle.checked)throw Error('comparison opt-in not restored');
   ORIGINAL.rows=[...prior,row('2024-02-27','other',10,0,{cost_missing:true})];applyGlobal();expectCompare('本期无匹配记录','无法比较');
   $('#greset').onclick();$('#gfrom').value='2024-03-01';$('#gto').value='2024-03-07';
-  ORIGINAL.rows=[row('2024-03-07','same',30,2,{prov:'q'}),row('2024-03-02','same',10,1),row('2024-02-24','same',20,1,{prov:'q'})];applyGlobal();
+  const day='2024-03-07',oldDay='2024-02-24';
+  const flat=Array.from({length:101},(_,i)=>row(day,'unchanged',1,0,{sid:'flat-'+i}));
+  ORIGINAL.rows=[row(day,'same',30,2,{prov:'q'}),row('2024-03-02','same',10,1),row(oldDay,'same',20,1,{prov:'q'}),...flat,row(oldDay,'unchanged',101,0)];applyGlobal();
+  $('#page-next').onclick();$('#stab-next').onclick();
   const csv=buildFilteredCsv(),rows=DATA.rows;activitySpan=2;toggle.checked=true;toggle.onchange();
   expectCompare('p / same','+10 Token · 2 个模型并列');
-  if(activitySpan!==2||rows!==DATA.rows||csv!==buildFilteredCsv())throw Error('comparison toggle modified current view');
+  breakdown.open=true;expectChange(chooseModel('q / same'),'<small>'+esc(zero.sid)+'</small>',30,20,'+10');
+  if(activitySpan!==2||rows!==DATA.rows||csv!==buildFilteredCsv()||page!==1||tablePages.stab!==1)throw Error('comparison drill-down modified the current view');
+
+  // Same titles, a zero baseline, and a larger opposing change. Other raw pairs share the same session IDs.
+  const msg=(d,sid,tot,model='M<&',prov='<p>')=>row(d,model,tot,0,{sid,title:'<同名>',prov});
+  ORIGINAL.rows=[msg(day,'id<2>',50),msg(oldDay,'id<2>',0),msg(day,'id<1>',30),msg(oldDay,'id<1>',20),msg(day,'id<1>',40),
+    msg(day,'new',12),msg(oldDay,'opposite',100),msg(day,'id<1>',900,'M<&','q'),msg(oldDay,'id<1>',800,'m<&')];applyGlobal();
+  const rawName='&lt;p&gt; / M&lt;&amp;',markup=chooseModel(rawName);
+  expectChange(ranking.innerHTML,rawName,132,120,'+12');
+  expectChange(markup,'id&lt;1&gt;',70,20,'+50');expectChange(markup,'id&lt;2&gt;',50,0,'+50');expectChange(markup,'<small>new</small>',12,0,'+12',true);
+  if(!markup.includes('&lt;同名&gt;')||markup.includes('<同名>')||markup.includes('opposite')||markup.indexOf('id&lt;1&gt;')>markup.indexOf('id&lt;2&gt;'))throw Error('session escaping, direction or deterministic tie failed');
+  expectChange(chooseModel('&lt;p&gt; / m&lt;&amp;'),'id&lt;1&gt;',0,800,'−800'); // Only the previous period saw this exact pair.
+
+  ORIGINAL.rows=[row(day,'down6',25,0,{sid:'opposing-gain'})];
+  for(let i=6;i>=0;i--){
+    ORIGINAL.rows.push(row(day,'up'+i,i===6?1:10,0),row(oldDay,'down6',15,0,{sid:'loss-'+i}));
+    if(i<6)ORIGINAL.rows.push(row(oldDay,'down'+i,50,0));
+  }
+  applyGlobal();expectCompare('p / up0','+10 Token · 6 个模型并列');
+  const expected=['up0','up1','up2','up3','up4','down6','down0','down1','down2','down3'].map(m=>'p / '+m);
+  if(buttons().map(match=>match[2]).join('|')!==expected.join('|')||!ranking.innerHTML.includes('增长模型（最多 5 个）')||!ranking.innerHTML.includes('下降模型（最多 5 个）'))throw Error('top five per direction or tie order failed');
+  const lossIds=[...chooseModel('p / down6').matchAll(/<small>([^<]+)</g)].map(match=>match[1]);
+  if(lossIds.join(',')!=='loss-0,loss-1,loss-2,loss-3,loss-4')throw Error('decline contributors must be the five largest losses, tied by ID');
+  toggle.checked=false;toggle.onchange();
+  if(!breakdown.hidden||breakdown.open||ranking.innerHTML||!contributions.hidden||contributions.innerHTML)throw Error('disabled comparison left stale models or sessions');
+  toggle.checked=true;toggle.onchange();breakdown.open=true;chooseModel('p / up0');$('#gto').value='';$('#gto').onchange();
+  if(!breakdown.hidden||ranking.innerHTML||!contributions.hidden||contributions.innerHTML||!box.textContent.includes('完整起止日期'))throw Error('incomplete dates left a stale breakdown');
+  ORIGINAL.rows=[row(day,'same',10,0),row(oldDay,'same',10,0)];$('#gto').value=day;applyGlobal();
+  if(breakdown.hidden||buttons().length||$('#no-model-change').hidden||!ranking.innerHTML.includes('无变化'))throw Error('missing unchanged-model state');
   ORIGINAL.rows=baseRows;$('#greset').onclick();if(!box.hidden||toggle.checked)throw Error('comparison reset failed');
 }
 ORIGINAL.rows=[...baseRows,zero];applyGlobal();
@@ -471,4 +523,56 @@ reloadOn('2024-05-30');expectRange('2024-05-01','2024-05-30','30');
 for(const id of ['#gdate-clear','#greset']) {
   pick('7');element(id).onclick();reloadOn('2024-06-01');expectRange('','','all');
 }
-console.log('Dashboard script/filter smoke test passed');
+// Project selection must survive reload by exact path, not label, sort position or basename.
+storage.clear();
+const projectRow=(message_id,proj,tot)=>({...embedded.rows[0],message_id,sid:message_id,proj,tot,in:tot,out:0,reason:0,cr:0,cw:0});
+const special='/a/<app> & "q"';
+const projectRows=[projectRow('a',special,9),projectRow('b','/b/<app> & "q"',10),projectRow('c','',2),projectRow('d',null,1),projectRow('literal','未知项目',5)];
+function loadProjects(rows) {
+  return openReport(inlineScript.replace(/^let DATA = .*;/,()=>`let DATA = ${JSON.stringify({...embedded,rows})};`));
+}
+function clickProject(index) {
+  element('#ptab tbody').onclick({target:{closest:()=>({dataset:{projectIndex:String(index)}})}});
+}
+const visibleIds=ctx=>vm.runInContext("DATA.rows.map(r=>r.message_id).join(',')",ctx);
+let report=loadProjects(projectRows);
+assert.doesNotMatch(element('#ptab tbody').innerHTML,/<app>/);assert.match(element('#ptab tbody').innerHTML,/&lt;app&gt;/);
+clickProject(1);assert.equal(visibleIds(report),'a');assert.equal(element('#gproject-clear').title,'清除项目筛选：'+special);
+report=loadProjects(projectRows);assert.equal(visibleIds(report),'a');assert.equal(element('#gproject-clear').hidden,false);
+element('#gproject-clear').onclick();assert.equal(visibleIds(report),'a,b,c,d,literal');
+clickProject(3);assert.equal(visibleIds(report),'c,d'); // Missing paths differ even from a real directory literally named 未知项目.
+report=loadProjects(projectRows);assert.equal(visibleIds(report),'c,d');assert.equal(element('#gproject-clear').hidden,false);
+element('#greset').onclick();clickProject(2);assert.equal(visibleIds(report),'literal');
+report=loadProjects([projectRows[0]]);assert.equal(visibleIds(report),'a');assert.equal(element('#gproject-clear').hidden,true); // Stale project in another report.
+const manyProjects=Array.from({length:102},(_,i)=>projectRow('m'+i,'/p/'+i,i+1));
+report=loadProjects(manyProjects);element('#ptab-next').onclick();clickProject(1);assert.equal(visibleIds(report),'m0'); // Second page in descending order.
+vm.runInContext("Object.defineProperty(globalThis,'sessionStorage',{get(){throw Error('storage denied');}}); $('#gproject-clear').onclick(); restoreFilterState();",report);
+assert.equal(element('#gproject-clear').hidden,true); // Private browsing can still filter without storage.
+// Sharing uses global aggregates, not table text, raw labels or message search results.
+storage.clear();
+const shareRow=(id,d,tot,cost,cost_missing=false)=>({...projectRow('private-msg-'+id,'/private/project',tot),d,t:d+' 12:00',cost,cost_missing,
+  sid:'private-session',title:'private-title',devices:'private-device',device_ids:['private-id'],prov:'private-provider',model:'private-model'});
+const share=loadProjects([shareRow('a','2024-03-01',2000,0),shareRow('old','2024-02-29',1001,2),shareRow('b','2024-03-02',50,0,true),shareRow('zero','2024-01-10',0,0)]);
+const summary=()=>vm.runInContext('buildUsageSummary()',share);
+const scopeDates=(from,to)=>{element('#gfrom').value=from;element('#gto').value=to;element('#gto').onchange();};
+assert.match(summary(),/全部日期（匹配记录：2024-01-10 至 2024-03-02）/);
+scopeDates('2024-03-01','2024-03-03');
+const weekly=summary();assert.match(weekly,/总 Token：2,050 · 消息：2 条/);assert.match(weekly,/¥0\.00（仅已知部分） · 缺价 1 条/);assert.doesNotMatch(weekly,/private|上期/);
+vm.runInContext("$('#q').value='no-match';render();activitySpan=1;",share);assert.equal(summary(),weekly);
+element('#compare-previous').checked=true;element('#compare-previous').onchange();
+assert.match(summary(),/上期：2024-02-27 至 2024-02-29/);assert.match(summary(),/Token \+1,049（\+104\.8%） · 已知参考费用 −¥2\.00$/);assert.doesNotMatch(summary(),/private/);
+scopeDates('2024-03-02','2024-03-02');assert.match(summary(),/无法估算 · 缺价 1 条/);assert.match(summary(),/已知参考费用 无法比较/);
+scopeDates('2024-02-29','2024-02-29');assert.match(summary(),/无匹配记录/);assert.doesNotMatch(summary(),/%/);
+scopeDates('','2024-02-29');assert.match(summary(),/截至 2024-02-29/);assert.doesNotMatch(summary(),/上期/);
+scopeDates('2024-01-10','2024-01-10');assert.equal(element('#copy-usage-summary').disabled,false);assert.match(summary(),/总 Token：0 · 消息：1 条/);assert.match(summary(),/¥0\.00 · 缺价 0 条/);
+
+// A delayed permission refusal must not present yesterday's selection for manual copying.
+let deny;
+share.navigator={clipboard:{writeText:()=>new Promise((resolve,reject)=>{deny=reject;})}};
+const copying=element('#copy-usage-summary').onclick();
+scopeDates('2024-04-04','2024-03-01');assert.equal(element('#copy-usage-summary').disabled,true);assert.equal(summary(),'');
+deny(Error('permission denied'));
+copying.then(()=>{
+  assert.equal(element('#summary-copy-dialog').open,false);assert.equal(element('#summary-copy-text').value,'');
+  console.log('Dashboard script/filter smoke test passed');
+}).catch(error=>{console.error(error);process.exitCode=1;});

@@ -527,16 +527,22 @@ $('#mtab tbody').innerHTML = tablePage('mtab',sortRows(DATA.models,summarySort.m
   <td title="仅计有 token 的消息">${nf(m.messages)}</td><td class="l">${esc(m.model)}</td><td class="l muted">${esc(m.prov)}</td><td>${compactToken(m.input)}</td><td>${compactToken(m.output)}</td><td>${compactToken(m.cache)}</td>
 </tr>`).join('');
 
-// 项目
-const maxP = Math.max(...DATA.projects.map(p => p.total), 1);
-$('#ptab tbody').innerHTML = tablePage('ptab',sortRows(DATA.projects,summarySort.ptab.key,summarySort.ptab.asc)).map((p,i) => `<tr>
-  <td>${tablePages.ptab*100+i+1}</td><td>${compactToken(p.total)}</td><td>${nf(p.sessions)}</td><td>${nf(p.messages)}</td><td class="l" title="${esc(p.name)}">${esc(p.name.replace(/^\/Users\/[^/]+/,'~').slice(0,70))}</td><td class="l">${esc(p.devices)}</td>
+// The page index points to the original project key, not the displayed or truncated path.
+const maxP=DATA.projects.reduce((max,p)=>Math.max(max,p.total),1);
+const projectPage=tablePage('ptab',sortRows(DATA.projects,summarySort.ptab.key,summarySort.ptab.asc));
+const tbody=$('#ptab tbody');
+tbody.innerHTML=projectPage.map((p,i)=>`<tr data-project-index="${i}">
+  <td>${tablePages.ptab*100+i+1}</td><td>${compactToken(p.total)}</td><td>${nf(p.sessions)}</td><td>${nf(p.messages)}</td><td class="l"><button type="button" class="session-button project-link" title="${esc(p.path||'没有记录项目路径')}">${esc(p.name)}</button></td><td class="l">${esc(p.devices)}</td>
   <td><div class="bar"><i style="width:${(p.total/maxP*100).toFixed(1)}%"></i></div></td>
 </tr>`).join('');
+tbody.onclick=event=>{
+  const row=event.target.closest('tr[data-project-index]');
+  if(!row)return;
+  selectedProject=projectPage[Number(row.dataset.projectIndex)].path;
+  applyGlobal();$('#gproject-clear').focus();
+};
 Object.keys(summarySort).forEach(id=>markSort('#'+id,summarySort[id].key,summarySort[id].asc));
-
 }
-renderSummaries();
 
 let searchTimer;
 $('#q').oninput = () => { clearTimeout(searchTimer); searchTimer=setTimeout(()=>{page=0;render();},150); };
@@ -655,19 +661,28 @@ populateFilterMenu('gmodel','模型',[...modelOptions].sort((a,b)=>a[1].localeCo
 });
 const filterStateKey='ocusage-dashboard-filters-v1';
 let datePreset=''; // Only an explicitly selected shortcut follows the report date.
+let selectedProject=null; // null: all projects; empty string: no recorded path.
+const projectPath=row=>row.proj||'';
+const projectName=path=>path||'未知项目';
+function syncProjectChip() {
+  const chip=$('#gproject-clear'),label=selectedProject===null?'':projectName(selectedProject);
+  chip.hidden=selectedProject===null;
+  chip.querySelector('span').textContent=label?'项目：'+label:'';
+  chip.title=label?'清除项目筛选：'+label:'';chip.setAttribute('aria-label',chip.title);
+}
+$('#gproject-clear').onclick=()=>{selectedProject=null;applyGlobal();$('#gdate').focus();};
 function saveFilterState() {
-  if(typeof sessionStorage==='undefined')return;
   try {
-    sessionStorage.setItem(filterStateKey,JSON.stringify({version:1,datePreset,from:$('#gfrom').value,to:$('#gto').value,device:$('#gdevice').value,compare:$('#compare-previous').checked,
+    sessionStorage.setItem(filterStateKey,JSON.stringify({version:1,datePreset,project:selectedProject,from:$('#gfrom').value,to:$('#gto').value,device:$('#gdevice').value,compare:$('#compare-previous').checked,
       providers:{values:selectedFilterValues('gprovider'),mode:selectedFilterMode('gprovider')},
       models:{values:selectedFilterValues('gmodel'),mode:selectedFilterMode('gmodel')}}));
   } catch(e) {}
 }
 function restoreFilterState() {
-  if(typeof sessionStorage==='undefined')return false;
   try {
     const state=JSON.parse(sessionStorage.getItem(filterStateKey)||'null');
     if(!state||state.version!==1)return false;
+    selectedProject=typeof state.project==='string'&&ORIGINAL.rows.some(r=>projectPath(r)===state.project)?state.project:null;
     setDateRange(state.datePreset,state.from,state.to);
     $('#gdevice').value=typeof state.device==='string'?state.device:'';
     $('#compare-previous').checked=state.compare===true;
@@ -694,50 +709,165 @@ function previousPeriod(from,to) {
   return {from:shiftReportDate(from,-days),to:shiftReportDate(from,-1)};
 }
 // Toggling the comparison must not reset chart zoom, table pages or the current CSV.
-let comparisonState;
-function renderPeriodComparison() {
-  const box=$('#period-comparison');box.hidden=!$('#compare-previous').checked;
-  if(box.hidden)return;
-  const {from,to,inScope,now}=comparisonState,prior=previousPeriod(from,to);
-  if(!prior){box.textContent='对比上期：请选择近 7 天、近 30 天或可与上期对比的完整起止日期。';return;}
-  const old={total:0,cost:0,missing:0,count:0,priced:false},byModel=new Map();
-  for(const r of ORIGINAL.rows){
-    if(r.d<prior.from||r.d>prior.to||!inScope(r))continue;
-    old.count++;old.total+=r.tot;old.cost+=r.cost;
-    if(r.cost_missing)old.missing++;else if(r.tot||r.cost)old.priced=true;
-    const key=ledgerModelKey(r);byModel.set(key,(byModel.get(key)||0)+r.tot);
-  }
-  let top=null,growth=0,ties=0;
-  for(const m of DATA.models){
-    const change=m.total-(byModel.get(ledgerModelKey(m))||0);
-    if(change>growth){growth=change;top=m;ties=1;}
-    else if(change===growth&&growth>0){
-      ties++;
-      if(m.prov<top.prov||(m.prov===top.prov&&m.model<top.model))top=m;
-    }
-  }
-  const yuan=n=>'¥'+(n>0&&n<0.0001?n.toPrecision(2):n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4}));
-  const signed=(n,format)=>(n>0?'+':n<0?'−':'')+format(Math.abs(n));
+let comparisonState, rankedChangeModels=[];
+const changeLimit=5;
+const signed=(n,format)=>(n>0?'+':n<0?'−':'')+format(Math.abs(n));
+const yuan=n=>'¥'+(n>0&&n<0.0001?n.toPrecision(2):n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4}));
+const allMissing=s=>s.missing>0&&!s.priced;
+function periodDeltas(now,old,tokenFormat) {
   function delta(a,b,format,allowRate=true){
     // Suppress floating-point noise for money, never round away an integer Token delta.
     const change=format===yuan&&Math.abs(a-b)<=Math.max(a,b)*Number.EPSILON?0:a-b;
     const rate=b>0&&now.count&&old.count&&allowRate?change/b*100:NaN;
     return signed(change,format)+(Number.isFinite(rate)?`（${signed(rate,n=>n.toFixed(1)+'%')}）`:'');
   }
-  const hasMissing=now.missing||old.missing;
-  const allMissing=s=>s.missing>0&&!s.priced;
+  return {tokens:delta(now.total,old.total,tokenFormat),cost:allMissing(now)||allMissing(old)?'无法比较':delta(now.cost,old.cost,yuan,!now.missing&&!old.missing)};
+}
+const byMagnitude=(a,b)=>Math.abs(b.delta)-Math.abs(a.delta);
+const compareRaw=(a,b)=>a<b?-1:a>b?1:0;
+const byModelChange=(a,b)=>byMagnitude(a,b)||compareRaw(a.prov,b.prov)||compareRaw(a.model,b.model);
+const bySessionChange=(a,b)=>byMagnitude(a,b)||compareRaw(a.id,b.id);
+function keepTopChange(ranked,row,order) {
+  if(ranked.length===changeLimit && order(row,ranked[changeLimit-1])>=0)return;
+  ranked.push(row);ranked.sort(order);
+  if(ranked.length>changeLimit)ranked.pop();
+}
+function changeTable(label,firstHeading,rows,firstCell) {
+  const body=rows.map(r=>`<tr><td>${firstCell(r)}${r.previous===null?'<small>本期新增</small>':''}</td><td>${nf(r.current)}</td><td>${nf(r.previous??0)}</td><td>${signed(r.delta,nf)}</td></tr>`).join('');
+  return `<div class="scroll" tabindex="0" role="region" aria-label="${esc(label)}"><table><thead><tr><th>${esc(firstHeading)}</th><th>本期 Token</th><th>上期 Token</th><th>差额</th></tr></thead><tbody>${body}</tbody></table></div>`;
+}
+function renderChangeModels(up,down) {
+  rankedChangeModels=[...up,...down];
+  $('#no-model-change').hidden=rankedChangeModels.length>0;
+  const button=m=>`<button type="button" class="session-button" data-change-model="${rankedChangeModels.indexOf(m)}" aria-controls="change-sessions" aria-pressed="false">${esc(m.prov)} / ${esc(m.model)}</button>`;
+  const group=(label,rows)=>`<section><h3>${label}（最多 ${changeLimit} 个）</h3>${rows.length?changeTable(label,'供应商 / 模型',rows,button):`<p>无${label}。</p>`}</section>`;
+  $('#change-models').innerHTML=rankedChangeModels.length
+    ? `<p>按 Token 差额绝对值从大到小排列；并列按供应商、模型名排序。点选模型可查看贡献会话。</p><div class="model-split">${group('增长模型',up)}${group('下降模型',down)}</div>`
+    : '<p>本期与上期各模型的 Token 用量均无变化。</p>';
+}
+function renderChangeSessions(model) {
+  const {from,to,inScope}=comparisonState,prior=previousPeriod(from,to),sessions=new Map();
+  // The periods are adjacent. Aggregate only this raw provider/model pair, and only on click.
+  for(const r of ORIGINAL.rows){
+    if(r.prov!==model.prov||r.model!==model.model||r.d<prior.from||r.d>to||!inScope(r))continue;
+    let s=sessions.get(r.sid);
+    if(!s){s={id:r.sid,title:'',current:0,previous:null};sessions.set(r.sid,s);}
+    if(r.title && (!s.title||r.d>=from))s.title=r.title;
+    if(r.d<from)s.previous=(s.previous??0)+r.tot;else s.current+=r.tot;
+  }
+  const ranked=[],direction=model.delta>0?'增长':'下降';
+  for(const s of sessions.values()){
+    s.delta=s.current-(s.previous??0);
+    if(Math.sign(s.delta)===Math.sign(model.delta))keepTopChange(ranked,s,bySessionChange);
+  }
+  const panel=$('#change-sessions'),name=s=>`${esc(s.title||'未命名会话')}<small>${esc(s.id)}</small>`;
+  panel.innerHTML=`<h3>${esc(model.prov)} / ${esc(model.model)} · 贡献会话</h3><p>仅列该模型用量${direction}的会话，按 Token 差额绝对值排序，最多 ${changeLimit} 个；并列按会话 ID 排序。</p>`+changeTable(direction+'贡献会话','会话',ranked,name);
+  panel.hidden=false;
+}
+$('#change-models').onclick=event=>{
+  const button=event.target.closest('button[data-change-model]');
+  if(!button)return;
+  const model=rankedChangeModels[Number(button.dataset.changeModel)];
+  if(!model)return;
+  $('#change-models').querySelectorAll('button[data-change-model]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)));
+  renderChangeSessions(model);
+};
+function renderPeriodComparison() {
+  comparisonState.previous=null;
+  resetSummaryCopy(); // A filter or the comparison toggle changed, including while permission was pending.
+  const box=$('#period-comparison'),breakdown=$('#period-breakdown'),sessions=$('#change-sessions');
+  box.hidden=!$('#compare-previous').checked;
+  const {from,to,inScope,now}=comparisonState,prior=!box.hidden && previousPeriod(from,to);
+  sessions.hidden=true;sessions.innerHTML='';breakdown.hidden=!prior;
+  if(!prior){
+    breakdown.open=false;rankedChangeModels=[];$('#change-models').innerHTML='';
+    box.textContent=box.hidden?'':'对比上期：请选择近 7 天、近 30 天或可与上期对比的完整起止日期。';
+    return;
+  }
+  const old={total:0,cost:0,missing:0,count:0,priced:false},byModel=new Map();
+  for(const m of DATA.models)byModel.set(ledgerModelKey(m),{prov:m.prov,model:m.model,current:m.total,previous:null});
+  for(const r of ORIGINAL.rows){
+    if(r.d<prior.from||r.d>prior.to||!inScope(r))continue;
+    old.count++;old.total+=r.tot;old.cost+=r.cost;
+    if(r.cost_missing)old.missing++;else if(r.tot||r.cost)old.priced=true;
+    const key=ledgerModelKey(r);
+    let m=byModel.get(key);
+    if(!m){m={prov:r.prov,model:r.model,current:0,previous:null};byModel.set(key,m);}
+    // null means no matching record; a recorded zero is not new usage.
+    m.previous=(m.previous??0)+r.tot;
+  }
+  let growth=0,ties=0;
+  const up=[],down=[];
+  for(const m of byModel.values()){
+    m.delta=m.current-(m.previous??0);
+    if(!m.delta)continue;
+    keepTopChange(m.delta>0?up:down,m,byModelChange);
+    if(m.delta>growth){growth=m.delta;ties=1;}
+    else if(m.delta===growth)ties++;
+  }
+  const top=up[0];
+  comparisonState.previous={range:prior,totals:old};
+  const hasMissing=now.missing||old.missing,changes=periodDeltas(now,old,compactToken);
   const costValue=s=>!s.count?'无记录':allMissing(s)?'缺价':yuan(s.cost);
-  const costDelta=allMissing(now)||allMissing(old)?'无法比较':delta(now.cost,old.cost,yuan,!hasMissing);
   const metric=(label,value,detail)=>`<div class="activity-stat"><span>${label}</span><strong>${esc(value)}</strong><span>${esc(detail)}</span></div>`;
   const notes=[];
   if(!now.count||!old.count)notes.push(`${!now.count?'本期无匹配记录。':''}${!old.count?'上期无匹配记录。':''}`);
   if(hasMissing)notes.push(`本期 ${nf(now.missing)} 条、上期 ${nf(old.missing)} 条缺价；只比较已知费用，不计算费用变化率。`);
   box.innerHTML=`本期 ${esc(from)} 至 ${esc(to)} · 上期 ${prior.from} 至 ${prior.to}<div class="activity-stats">`+
-    metric('Token 变化',delta(now.total,old.total,compactToken),`本期 ${compactToken(now.total)} / 上期 ${compactToken(old.total)}`)+
-    metric('已知参考费用变化',costDelta,`本期 ${costValue(now)} / 上期 ${costValue(old)}`)+
+    metric('Token 变化',changes.tokens,`本期 ${compactToken(now.total)} / 上期 ${compactToken(old.total)}`)+
+    metric('已知参考费用变化',changes.cost,`本期 ${costValue(now)} / 上期 ${costValue(old)}`)+
     metric('Token 增量最大的模型',top?`${top.prov} / ${top.model}`:'无正增量',top?`较上期 +${compactToken(growth)} Token${ties>1?' · '+nf(ties)+' 个模型并列':''}`:'')+
     '</div>'+notes.join(' ');
+  renderChangeModels(up,down);
 }
+
+// Only dates and aggregates belong in the clipboard; never copy visible DOM, filter values or rows.
+function buildUsageSummary() {
+  const {from,to,now,previous}=comparisonState;
+  if(!now.count)return '';
+  let range;
+  if(from&&to)range=`${from} 至 ${to}`;
+  else {
+    let first=DATA.rows[0].d,last=first;
+    for(const {d} of DATA.rows){if(d<first)first=d;if(d>last)last=d;}
+    range=(from?`自 ${from} 起`:to?`截至 ${to}`:'全部日期')+`（匹配记录：${first}${last===first?'':' 至 '+last}）`;
+  }
+  const offset=DATA.timezone_offset,zone=Number.isFinite(offset)?`UTC${offset>=0?'+':''}${offset}`:'报表时区';
+  const fee=allMissing(now)?'无法估算':yuan(now.cost)+(now.missing?'（仅已知部分）':'');
+  const lines=['OCU 用量摘要（当前筛选）',`日期：${range} · ${zone}`,
+    `总 Token：${nf(now.total)} · 消息：${nf(now.count)} 条 · 活跃 ${nf(DATA.days.length)} 天`,
+    `参考费用（非账单）：${fee} · 缺价 ${nf(now.missing)} 条`];
+  if(previous){
+    const {range:prior,totals:old}=previous,changes=periodDeltas(now,old,nf);
+    lines.push(`上期：${prior.from} 至 ${prior.to}${old.count?'':'（无匹配记录）'}${old.missing?' · 缺价 '+nf(old.missing)+' 条':''}`,
+      `较上期：Token ${changes.tokens} · 已知参考费用 ${changes.cost}`);
+  }
+  return lines.join('\n');
+}
+const copyButton=$('#copy-usage-summary'),copyStatus=$('#summary-copy-status'),copyDialog=$('#summary-copy-dialog'),copyText=$('#summary-copy-text');
+let copyRevision=0;
+function resetSummaryCopy() {
+  copyRevision++;copyButton.disabled=!comparisonState.now.count;copyStatus.textContent='';
+  if(copyDialog.open)copyDialog.close();
+  copyText.value='';
+}
+copyButton.onclick=async()=>{
+  const text=buildUsageSummary();if(!text)return;
+  const revision=++copyRevision;
+  copyStatus.textContent='';
+  try {
+    await navigator.clipboard.writeText(text);
+    if(revision===copyRevision)copyStatus.textContent='用量摘要已复制。';
+  } catch {
+    if(revision!==copyRevision)return;
+    copyText.value=text;
+    if(!copyDialog.open)copyDialog.showModal();
+    copyText.focus();copyText.select();
+  }
+};
+$('#summary-copy-close').onclick=()=>copyDialog.close();
+copyDialog.onclose=()=>{if(!copyDialog.open)copyText.value='';};
+
 function setDateRange(preset,from='',to='') {
   datePreset=['7','30','month'].includes(preset)?preset:'';
   if(datePreset){
@@ -778,17 +908,19 @@ function applyGlobal() {
   const providers=new Set(selectedFilterValues('gprovider')),selectedModels=new Set(selectedFilterValues('gmodel'));
   const excludeProviders=selectedFilterMode('gprovider')==='exclude',excludeModels=selectedFilterMode('gmodel')==='exclude';
   const matches=(value,selected,exclude)=>!selected.size||(exclude?!selected.has(value):selected.has(value));
-  const inScope=r=>(!device||(r.device_ids||[]).includes(device))&&matches(r.prov,providers,excludeProviders)&&matches(modelKey(r.model,r.prov),selectedModels,excludeModels);
+  const inScope=r=>(selectedProject===null||projectPath(r)===selectedProject)&&
+    (!device||(r.device_ids||[]).includes(device))&&matches(r.prov,providers,excludeProviders)&&
+    matches(modelKey(r.model,r.prov),selectedModels,excludeModels);
   const rows=invalidDates?[]:ORIGINAL.rows.filter(r=>(!from||r.d>=from)&&(!to||r.d<=to)&&inScope(r));
   const hasUsageOrCost=r=>r.tot || r.cost || r.cost_missing;
   const empty=!rows.some(hasUsageOrCost),noData=!ORIGINAL.rows.some(hasUsageOrCost);
   const readOnly=$('#readonly-banner').hidden===false;
   $('#filter-empty').hidden=!empty;
   $('#filter-empty-title').textContent=invalidDates?'日期范围无效':noData?'暂无用量数据':'没有符合筛选条件的数据';
-  $('#filter-empty-note').textContent=invalidDates?'开始日期不能晚于结束日期，请重新选择。':noData?(readOnly?'此报告暂无数据；请在 OCU 主菜单刷新报告并采集用量。':'请在 OCU 主菜单刷新报告并采集用量。'):'请调整日期、设备、供应商或模型条件。';
+  $('#filter-empty-note').textContent=invalidDates?'开始日期不能晚于结束日期，请重新选择。':noData?(readOnly?'此报告暂无数据；请在 OCU 主菜单刷新报告并采集用量。':'请在 OCU 主菜单刷新报告并采集用量。'):'请调整项目、日期、设备、供应商或模型条件。';
   $('#empty-reset').hidden=noData;$('#empty-refresh').hidden=!(noData&&!readOnly);$('#empty-refresh').disabled=readOnly;
   $('#export-status').textContent='';
-  syncDatePresets();
+  syncDatePresets();syncProjectChip();
   const models=new Map(),sessions=new Map(),projects=new Map(),daily=new Map(),hours=new Map(),devices=new Map();
   let total=0,cost=0,missing=0,priced=false;
   rows.forEach(r=>{
@@ -806,7 +938,7 @@ function applyGlobal() {
       if(!daily.has(r.d))daily.set(r.d,{date:r.d,total:0,cost:0,missing:0,input:0,output:0,reasoning:0,cache_read:0,cache_write:0});
       const d=daily.get(r.d);d.total+=r.tot;d.cost+=r.cost;d.missing+=r.cost_missing?1:0;d.input+=r.in;d.output+=r.out;d.reasoning+=r.reason;d.cache_read+=r.cr;d.cache_write+=r.cw;
     }
-    const proj=r.proj||'未知目录';if(!projects.has(proj))projects.set(proj,{name:proj,total:0,messages:0,sessions:new Set(),devices:new Set()});
+    const proj=projectPath(r);if(!projects.has(proj))projects.set(proj,{path:proj,name:projectName(proj),total:0,messages:0,sessions:new Set(),devices:new Set()});
     const p=projects.get(proj);p.total+=r.tot;p.messages++;p.sessions.add(r.sid);p.devices.add(r.devices);
     if(r.tot) {
       const weekday=(new Date(r.d+'T00:00:00Z').getUTCDay()+6)%7,hkey=r.d+'/'+r.h;
@@ -833,7 +965,7 @@ function applyGlobal() {
 $('#gdevice').onchange=applyGlobal;
 $('#compare-previous').onchange=()=>{renderPeriodComparison();saveFilterState();};
 $('#greset').onclick=()=>{
-  setDateRange('all');$('#gdevice').value='';
+  setDateRange('all');$('#gdevice').value='';selectedProject=null;
   $('#compare-previous').checked=false;
   ['gprovider','gmodel'].forEach(id=>{filterOptions(id).querySelectorAll('input[type=checkbox]').forEach(input=>{input.checked=input.hasAttribute('data-filter-all');});$('#'+id+'-mode').value='include';syncFilterMenu(id);$('#'+id+'-search').value='';updateFilterSearch(id);});
   ['gprovider','gmodel'].forEach(id=>{if($('#'+id+'-dialog').open)$('#'+id+'-dialog').close();});

@@ -65,25 +65,25 @@ class SnapshotExportTests(unittest.TestCase):
             home = Path(tmp)
             ledger = home/'ledger.db'
             folder = home/'exports'
-            config = {'device_name': 'local', 'compress_exports': True}
+            config = {'device_name': 'local'}
             with closing(core.connect(ledger)):
                 pass
-            old = folder/'usage-local-20260101-120000.snapshot.json'
-            core.export(ledger, 'local', old)
-            unknown = folder/'keep.snapshot.json.gz'
-            damaged = folder/'usage-local-20260101-120001.snapshot.json.gz'
-            unknown.write_bytes(b'user file')
-            damaged.write_bytes(b'not gzip')
-            with patch.object(core, 'DEFAULT_LEDGER', ledger), patch.object(menu, 'notice'), patch.object(actions, 'notice'), \
-                 patch('opencode_usage.automation.refresh', side_effect=lambda *a, **kw: dict(ok=True, errors=[])):
-                result = menu.refresh(config, 'local', home)
+            with patch.object(actions, 'notice'):
+                old = Path(actions.auto_export(home, ledger, 'local', config)['export'])
+                unknown = folder/'keep.snapshot.json.gz'
+                damaged = folder/'usage-local-20260101-120001.snapshot.json.gz'
+                unknown.write_bytes(b'user file')
+                damaged.write_bytes(b'not gzip')
+                config['compress_exports'] = True
+                result = actions.auto_export(home, ledger, 'local', config)
                 compressed = Path(result['export'])
                 self.assertEqual(result['export_info'], {'format': 'gzip', 'bytes': compressed.stat().st_size})
                 self.assertTrue(compressed.name.endswith('.snapshot.json.gz'))
                 self.assertEqual(core.read_snapshot(compressed)['device'], 'local')
                 self.assertFalse(old.exists())
+                self.assertTrue(actions.auto_export(home, ledger, 'local', config)['export_reused'])
                 config['compress_exports'] = False
-                plain = Path(menu.refresh(config, 'local', home)['export'])
+                plain = Path(actions.auto_export(home, ledger, 'local', config)['export'])
             self.assertEqual(plain.suffix, '.json')
             self.assertFalse(compressed.exists())
             self.assertEqual(unknown.read_bytes(), b'user file')
@@ -106,6 +106,67 @@ class SnapshotExportTests(unittest.TestCase):
             self.assertTrue(any('默认导出目录' in err for err in result['errors']))
             self.assertEqual({p.name for p in exchange.iterdir()}, {'local.snapshot.json', 'local.status.json'})
             self.assertEqual(core.read_snapshot(exchange/'local.snapshot.json')['sessions'], [])
+
+    def test_custom_export_reuses_verified_file_across_cli_sync_but_never_prunes(self):
+        from opencode_usage import automation, interaction
+        with TemporaryDirectory() as tmp, patch.object(actions, 'notice'):
+            root = Path(tmp)
+            home, folder = root/'home', root/'chosen'
+            folder.mkdir()
+            config = dict(device_name='local', export_dir=str(folder), auto_discover_db=False)
+            ledger = home/'ledger.db'
+            row = dict(zip(core.FIELDS, ('m', 's', 1000, 'p', 'm', 1, 0, 0, 0, 0, 0)))
+            core.store([row], ledger)
+            with patch.object(Path, 'home', return_value=root), patch.object(core, 'DEFAULT_LEDGER', ledger):
+                first = Path(menu.refresh(config, 'local', home)['export'])
+                before = first.read_bytes(), first.stat().st_mtime_ns
+                cli = automation.refresh(config, 'local', home, open_report=False)
+                self.assertNotIn('export', cli)  # CLI sync still doesn't make a full private export.
+                self.assertEqual(cli['timings_ms']['local_export'], 0)
+                config = interaction.configuration(home)  # Simulate reopening the menu.
+                second = menu.refresh(config, 'local', home)
+                self.assertTrue(second['export_reused'])
+                self.assertEqual(Path(second['export']), first)
+                self.assertEqual((first.read_bytes(), first.stat().st_mtime_ns), before)
+                with closing(core.connect(ledger)) as db, db:
+                    core.metadata_schema(db)
+                    db.execute("INSERT INTO session_meta(session_id,title) VALUES ('s','new title')")
+                third = menu.refresh(config, 'local', home)
+                self.assertFalse(third['export_reused'])  # Same row count, different metadata.
+                latest = Path(third['export'])
+                self.assertEqual(core.read_snapshot(latest)['sessions'][0]['title'], 'new title')
+                self.assertEqual(set(folder.iterdir()), {first, latest})
+                self.assertEqual(first.read_bytes(), before[0])
+                config['exchange'] = str(folder)
+                with self.assertRaisesRegex(ValueError, '交换目录'):
+                    actions.auto_export(home, ledger, 'local', config)  # No cache hit in a newly shared folder.
+                del config['exchange']
+                config.pop('export_dir')
+                moved = actions.auto_export(home, ledger, 'local', config)
+                self.assertFalse(moved['export_reused'])
+                self.assertEqual(Path(moved['export']).parent, (home/'exports').resolve())
+                self.assertEqual(set(folder.iterdir()), {first, latest})
+
+    def test_modified_or_missing_auto_export_is_never_reused_or_pruned(self):
+        with TemporaryDirectory() as tmp, patch.object(actions, 'notice'):
+            home = Path(tmp); ledger = home/'ledger.db'
+            config = {'device_name': 'local'}
+            core.store([], ledger)
+            def export():
+                return actions.auto_export(home, ledger, 'local', config)
+            first = Path(export()['export'])
+            changed = core.read_snapshot(first)
+            changed['device_name'] = 'edited'  # Intentionally leave the old content_hash header.
+            core.atomic_json(first, changed)
+            before = first.read_bytes()
+            second = export()
+            self.assertFalse(second['export_reused'])
+            self.assertEqual(first.read_bytes(), before)
+            Path(second['export']).unlink()
+            third = export()
+            self.assertFalse(third['export_reused'])
+            self.assertTrue(Path(third['export']).is_file())
+            self.assertEqual(first.read_bytes(), before)
 
     def test_retry_queue_keeps_both_snapshot_formats(self):
         from opencode_usage.workspace import inbox, organize_inbox, snapshot_files

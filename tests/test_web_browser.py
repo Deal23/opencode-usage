@@ -48,7 +48,7 @@ class BrowserIntegrationTests(unittest.TestCase):
                 fake_sessions.clear()
                 return {}
             raise AssertionError(f'unexpected session API call: {method} {path}')
-        with patch.object(core, 'DEFAULT_LEDGER', ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('opencode_usage.sessions.list_sessions', side_effect=lambda: list(fake_sessions)), patch('opencode_usage.sessions.active_ids', return_value=set()), patch('opencode_usage.sessions.api', side_effect=fake_api):
+        with patch.object(core, 'DEFAULT_LEDGER', ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('opencode_usage.sessions.list_sessions', side_effect=lambda: list(fake_sessions)), patch('opencode_usage.sessions.active_ids', return_value=set()), patch('opencode_usage.sessions.api', side_effect=fake_api):
             menu._main()
             callbacks = view.call_args.kwargs
             url = report_server.start(page_path, **callbacks)

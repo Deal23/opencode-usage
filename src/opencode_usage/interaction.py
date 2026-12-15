@@ -39,6 +39,20 @@ def configuration(home):
     return data
 
 
+def save_configuration(home, config):
+    """Refresh progress must not rewrite unchanged user preferences."""
+    path = home/'menu-config.json'
+    try:
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(saved, dict):
+            raise ValueError('菜单配置必须是 JSON 对象')
+        if saved == config:
+            return
+    except FileNotFoundError:
+        pass
+    core.atomic_json(path, config)
+
+
 def _identity_value(path):
     """Read a non-empty identity without letting corrupt state escape as KeyError/TypeError."""
     try:
@@ -64,11 +78,13 @@ def identity(config, home, confirm):
         local = configured or str(uuid.uuid4())
         core.atomic_json(path, {'id': local})
     owner = home / 'workspace-owner.json'
-    if owner.exists() and _identity_value(owner) != local:
+    owned = owner.exists()
+    if owned and _identity_value(owner) != local:
         raise ValueError('此工作目录属于其他设备，已阻止写入。请在 ~/.config/ocusage/workspace.json 指向本机独立目录；其他设备数据通过快照导入。')
     if configured and configured != local:
         raise ValueError('工作目录设备身份与本机不符，已阻止写入。请使用本机独立工作目录。')
-    core.atomic_json(owner, {'id': local})
+    if not owned:
+        core.atomic_json(owner, {'id': local})
     return local
 
 

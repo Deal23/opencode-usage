@@ -2,8 +2,9 @@
 """Install a checkout into a private environment, without touching usage data."""
 import argparse
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import shlex
 import subprocess
 import sys
 import unicodedata
@@ -113,9 +114,14 @@ def update_checkout(source, installed=None):
 def windows_launcher(target, executable, name):
     content = f'@echo off\n"%~dp0..\\share\\ocusage-app\\Scripts\\{name}.exe" %*\n'
     legacy = f'@echo off\n"{executable}" %*\n'
+    if target.is_symlink():
+        raise RuntimeError(f'入口指向其他程序，未覆盖：{target}')
     if target.exists():
         # Older Windows installers produced CRCRLF, decoded as blank lines.
-        existing = target.read_text(encoding='utf-8', errors='replace')
+        with target.open(encoding='utf-8', errors='replace', newline='') as stream:
+            existing = stream.read()
+        if existing in (content, content.replace('\n', '\r\n')):
+            return None  # Already current; don't rewrite it.
         normalized = '\n'.join(line for line in existing.splitlines() if line.strip()) + '\n'
         if normalized not in (content, legacy):
             raise RuntimeError(f'入口已存在且内容不同，未覆盖：{target}')
@@ -124,13 +130,15 @@ def windows_launcher(target, executable, name):
 
 def write_windows_launcher(target, executable, name):
     content = windows_launcher(target, executable, name)
-    with target.open('w', encoding='utf-8', newline='') as stream:
-        stream.write(content.replace('\n', '\r\n'))
+    if content is not None:
+        with target.open('w', encoding='utf-8', newline='') as stream:
+            stream.write(content.replace('\n', '\r\n'))
 
 
 def main():
     parser = argparse.ArgumentParser(description="一键安装/更新 OCU（不清空台账）")
     parser.add_argument("--update", action="store_true", help="将 main 解析为提交后按固定 SHA 快进更新；需要 Git 和仓库访问权限")
+    parser.add_argument("--no-path", action="store_true", help="安装启动入口，但不修改 shell 配置或 Windows 用户 PATH")
     args = parser.parse_args()
     if sys.version_info < (3, 9):
         parser.error("需要 Python 3.9 或更高版本")
@@ -167,39 +175,67 @@ def main():
                 raise RuntimeError(f"入口指向其他程序，未覆盖：{target}")
         else:
             target.symlink_to(executable)
-    if windows:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
-            try:
-                value, kind = winreg.QueryValueEx(key, "Path")
-            except FileNotFoundError:
-                value, kind = "", winreg.REG_EXPAND_SZ
-            if str(commands).casefold() not in [p.casefold() for p in value.split(";")]:
-                winreg.SetValueEx(key, "Path", 0, kind, str(commands) + ";" + value)
-        print("安装完成。重新登录或打开刷新了环境变量的终端后运行 ocu。")
-        import ctypes
-        from ctypes import wintypes
-        send = ctypes.windll.user32.SendMessageTimeoutW
-        send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
-                         wintypes.LPCWSTR, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
-        send(0xFFFF, 0x001A, 0, 'Environment', 2, 1000, None)
-        print(f'PowerShell 立即启动：& "{bindir / "ocu.exe"}"')
-    else:
-        shell = Path(os.environ.get("SHELL", "/bin/bash")).name
-        rc = shell_rc_path()
-        if rc is None:
-            print(f"安装完成。请自行将 {commands} 加入 PATH。")
-        else:
-            line = 'export PATH="$HOME/.local/bin:$PATH"'
-            text = rc.read_text(encoding='utf-8') if rc.exists() else ""
-            if line not in text.splitlines():
-                with rc.open("a", encoding='utf-8') as f:
-                    f.write("\n# OCU command entry\n" + line + "\n")
-            print(f"安装完成。新终端运行 ocu；当前终端执行：source {rc}")
     subprocess.run([str(python), '-m', 'opencode_usage', '--version'], check=True)
-    print(f"立即启动：{commands / ('ocu.cmd' if windows else 'ocu')}")
+    if args.no_path:
+        print("安装完成。已跳过 PATH 配置。")
+    elif windows:
+        configure_windows_path(commands)
+        print("安装完成。重新登录或打开刷新了环境变量的终端后运行 ocu。")
+    else:
+        configure_unix_path(commands)
+    if windows:
+        exe = str(bindir / 'ocu.exe').replace("'", "''")
+        print(f"PowerShell 立即启动：& '{exe}'")
+        print(f'cmd 立即启动："{commands / "ocu.cmd"}"')
+    else:
+        print(f"立即启动：{shlex.quote(str(commands / 'ocu'))}")
     print(f'程序位置：{app}')
     print('现有台账、工作目录指针及设备身份保持不变。')
+
+
+def configure_windows_path(commands):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+        try:
+            value, kind = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            value, kind = "", winreg.REG_EXPAND_SZ
+        entries = value.split(';')
+        if kind == winreg.REG_EXPAND_SZ and '%' in value:
+            entries.extend(winreg.ExpandEnvironmentStrings(value).split(';'))
+        if PureWindowsPath(commands) in (PureWindowsPath(p.strip('"')) for p in entries if p):
+            return
+        winreg.SetValueEx(key, "Path", 0, kind, str(commands) + (";" + value if value else ""))
+
+    import ctypes
+    from ctypes import wintypes
+    send = ctypes.windll.user32.SendMessageTimeoutW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                     wintypes.LPCWSTR, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+    send(0xFFFF, 0x001A, 0, 'Environment', 2, 1000, None)
+
+
+def configure_unix_path(commands):
+    # Compare actual directories (including symlink aliases), not shell expressions:
+    # a literal '~' or '$HOME' in the environment is not expanded during command lookup.
+    for entry in os.get_exec_path():
+        try:
+            matches = commands.samefile(entry or os.curdir)
+        except OSError:
+            continue  # Missing/inaccessible entries are not effective.
+        if matches:
+            print("安装完成。命令目录已在当前 PATH 中，未修改 shell 配置。")
+            return
+    rc = shell_rc_path()
+    if rc is None:
+        print(f"安装完成。如需使用短命令，请自行将 {commands} 加入 PATH。")
+        return
+    line = b'export PATH="$HOME/.local/bin:$PATH"'
+    text = rc.read_bytes() if rc.exists() else b""
+    if not any(entry.strip() == line for entry in text.splitlines()):
+        with rc.open("ab") as f:
+            f.write(b"\n# OCU command entry\n" + line + b"\n")
+    print(f"安装完成。新终端运行 ocu；当前终端执行：source {shlex.quote(str(rc))}")
 
 
 def shell_rc_path():
@@ -215,11 +251,11 @@ def validate_launchers(commands, bindir, windows):
     for name in ('ocu', 'ocusage'):
         target = commands / (name + '.cmd' if windows else name)
         executable = bindir / (name + '.exe' if windows else name)
-        if target.is_symlink():
-            if windows or target.resolve() != executable.resolve():
-                raise RuntimeError(f'入口指向其他程序，未覆盖：{target}')
-        elif windows:
+        if windows:
             windows_launcher(target, executable, name)
+        elif target.is_symlink():
+            if target.resolve() != executable.resolve():
+                raise RuntimeError(f'入口指向其他程序，未覆盖：{target}')
         elif target.exists():
             raise RuntimeError(f'入口已存在且不是符号链接，未覆盖：{target}')
 

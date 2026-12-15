@@ -222,7 +222,6 @@ class TextboardTests(unittest.TestCase):
         core.atomic_json(self.home/'menu-config.json', {'device_name': 'local', 'check_updates': False})
         with patch.object(core, 'DEFAULT_LEDGER', self.ledger), \
              patch('opencode_usage.menu.identity', return_value='local'), \
-             patch('opencode_usage.menu.ensure_linux_path'), \
              patch('opencode_usage.menu.prompt', side_effect=['T', '0']), \
              patch.object(menu, 'refresh') as refresh, \
              patch.object(actions, 'view_textboard') as view, \

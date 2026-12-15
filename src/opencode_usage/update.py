@@ -664,8 +664,6 @@ def install(home=None, mode=None, cleanup_result=None):
             notice(f'程序已更新，但工作目录清理未完成：{exc}；请检查工作目录及 backups。', 'warn')
             if cleanup_result is not None:
                 cleanup_result.append(f'清理未完成：{exc}')
-    from .shell import ensure_linux_path
-    ensure_linux_path()
     notice("更新完成 · 请重新运行 ocu · 台账和报表已保留", "ok")
     return True
 

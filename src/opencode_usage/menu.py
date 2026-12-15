@@ -7,14 +7,12 @@ import sys
 
 from . import core
 from . import __version__, update
-from .shell import ensure_linux_path
 from .terminal import menu, notice, prompt, paint
 from .interaction import (compression_enabled, configuration, discover, identity, local_source_enabled,
                           save_backup_compression, state, update_device_name, validate_source)
 from .sync import import_snapshot
 from .actions import show_report
 from . import actions, safety, web_actions
-from .files import snapshot_file_info
 from .paths import export_directory, local_path
 from .workspace import state_path, organize_state, inbox, snapshot_files
 
@@ -132,25 +130,8 @@ def refresh(config, device, home, interactive=True, open_report=None):
         if kind == 'source':
             return ask_path('未找到数据库，请指定本机 OpenCode 数据库（不可用时仍同步其他设备）', value)
         return import_device_name(value, config)
-    result = run_refresh(config, device, home, request_input=ask if interactive else None, open_report=False)
-    ledger = core.DEFAULT_LEDGER
-    if ledger.is_file():
-        try:
-            folder = export_directory(home, config)
-            dest = folder/actions.export_filename(config['device_name'], config.get('compress_exports', False), directory=folder)
-            core.export(ledger, device, dest, config['device_name'], include_metadata=True)
-            if not config.get('export_dir'):
-                actions.prune_exports(home, dest)
-            result['export_info'] = snapshot_file_info(dest)
-            notice(f"已导出完整累计快照（{actions.snapshot_storage_label(result['export_info'])}）：{dest}", 'ok')
-            notice('快照包含已有会话标题和项目路径，请仅交给可信设备。', 'warn')
-            result['export'] = str(dest)
-        except (ValueError, OSError, sqlite3.Error) as exc:
-            result['ok'] = False
-            result['errors'].append(f'export: {exc}')
-            notice(f'本地快照导出未完成：{exc}；已保存的数据和报告保留。', 'warn')
-        core.atomic_json(state_path(home, 'last-sync.json'), result)
-    return result
+    return run_refresh(config, device, home, request_input=ask if interactive else None,
+                       open_report=False, local_export=True)
 
 
 def main():
@@ -677,7 +658,6 @@ def data_menu(home, config, device):
 
 
 def _main():
-    ensure_linux_path()
     home = core.DEFAULT_LEDGER.parent
     config_path = home / "menu-config.json"
     try:

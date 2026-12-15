@@ -301,7 +301,9 @@ function moveChartFocus(event) {
   const options=[...event.currentTarget.querySelectorAll('[data-day]')],index=options.indexOf(target);
   if(index<0 || !options.length)return false;
   if(event.currentTarget!==$('#activity-heatmap') && !['ArrowLeft','ArrowRight'].includes(event.key))return false;
-  const step=event.currentTarget===$('#activity-heatmap')?(event.key==='ArrowUp'?-7:event.key==='ArrowDown'?7:1):(event.key==='ArrowLeft'?-1:1);
+  const step=event.currentTarget===$('#activity-heatmap')
+    ? {ArrowLeft:-7,ArrowRight:7,ArrowUp:-1,ArrowDown:1}[event.key]
+    : (event.key==='ArrowLeft'?-1:1);
   const next=options[Math.max(0,Math.min(options.length-1,index+step))];next.focus();event.preventDefault();return true;
 }
 $('#activity-heatmap').onkeydown=event=>{if(!moveChartFocus(event))openHeatmapDay(event);};
@@ -652,10 +654,11 @@ populateFilterMenu('gmodel','模型',[...modelOptions].sort((a,b)=>a[1].localeCo
   $('#'+id+'-dialog').onclose=()=>$('#'+id).setAttribute('aria-expanded','false');
 });
 const filterStateKey='ocusage-dashboard-filters-v1';
+let datePreset=''; // Only an explicitly selected shortcut follows the report date.
 function saveFilterState() {
   if(typeof sessionStorage==='undefined')return;
   try {
-    sessionStorage.setItem(filterStateKey,JSON.stringify({version:1,from:$('#gfrom').value,to:$('#gto').value,device:$('#gdevice').value,compare:$('#compare-previous').checked,
+    sessionStorage.setItem(filterStateKey,JSON.stringify({version:1,datePreset,from:$('#gfrom').value,to:$('#gto').value,device:$('#gdevice').value,compare:$('#compare-previous').checked,
       providers:{values:selectedFilterValues('gprovider'),mode:selectedFilterMode('gprovider')},
       models:{values:selectedFilterValues('gmodel'),mode:selectedFilterMode('gmodel')}}));
   } catch(e) {}
@@ -665,7 +668,7 @@ function restoreFilterState() {
   try {
     const state=JSON.parse(sessionStorage.getItem(filterStateKey)||'null');
     if(!state||state.version!==1)return false;
-    $('#gfrom').value=typeof state.from==='string'?state.from:'';$('#gto').value=typeof state.to==='string'?state.to:'';
+    setDateRange(state.datePreset,state.from,state.to);
     $('#gdevice').value=typeof state.device==='string'?state.device:'';
     $('#compare-previous').checked=state.compare===true;
     ['gprovider','gmodel'].forEach(id=>{
@@ -735,38 +738,36 @@ function renderPeriodComparison() {
     metric('Token 增量最大的模型',top?`${top.prov} / ${top.model}`:'无正增量',top?`较上期 +${compactToken(growth)} Token${ties>1?' · '+nf(ties)+' 个模型并列':''}`:'')+
     '</div>'+notes.join(' ');
 }
-function syncDatePresets() {
-  const from=$('#gfrom').value,to=$('#gto').value,latest=latestReportDate();
-  const ranges={all:!from&&!to,'7':!!latest&&from===shiftReportDate(latest,-6)&&to===latest,'30':!!latest&&from===shiftReportDate(latest,-29)&&to===latest,month:!!latest&&from===latest.slice(0,7)+'-01'&&to===latest};
-  let label='全部日期';
-  document.querySelectorAll('.date-presets button').forEach(button=>{
-    const active=!!ranges[button.dataset.dateRange];
-    button.setAttribute('aria-pressed',String(active));
-    if(active)label=button.dataset.dateRange==='all'?'全部日期':button.textContent;
-  });
-  if((from||to)&&!ranges['7']&&!ranges['30']&&!ranges['month']){
-    const short=value=>value.slice(5).replace('-','/');
-    label=from&&to?`${short(from)} – ${short(to)}`:from?`自 ${short(from)}`:`至 ${short(to)}`;
+function setDateRange(preset,from='',to='') {
+  datePreset=['7','30','month'].includes(preset)?preset:'';
+  if(datePreset){
+    to=latestReportDate();
+    from=to && (datePreset==='month'?to.slice(0,7)+'-01':shiftReportDate(to,1-Number(datePreset)));
   }
+  $('#gfrom').value=typeof from==='string'?from:'';
+  $('#gto').value=typeof to==='string'?to:'';
+}
+function syncDatePresets() {
+  const from=$('#gfrom').value,to=$('#gto').value,selected=datePreset||(!from&&!to?'all':'');
+  let label=from&&to?`${shortDate(from)} – ${shortDate(to)}`:from?`自 ${shortDate(from)}`:to?`至 ${shortDate(to)}`:'全部日期';
+  document.querySelectorAll('.date-presets button').forEach(button=>{
+    const active=button.dataset.dateRange===selected;
+    button.setAttribute('aria-pressed',String(active));
+    if(active && datePreset)label=button.textContent;
+  });
   const trigger=$('#gdate');
   trigger.querySelector('span').textContent=label;
   trigger.title=`日期筛选：${from||'不限'} 至 ${to||'不限'}`;
   trigger.setAttribute('aria-label',`日期筛选：${label}`);
 }
-function applyDatePreset(range) {
-  const latest=latestReportDate();
-  if(range==='all'||!latest){$('#gfrom').value='';$('#gto').value='';}
-  else if(range==='month'){$('#gfrom').value=latest.slice(0,7)+'-01';$('#gto').value=latest;}
-  else {$('#gfrom').value=shiftReportDate(latest,-Number(range)+1);$('#gto').value=latest;}
-  applyGlobal();
-}
+function applyDatePreset(range) {setDateRange(range);applyGlobal();}
 document.querySelectorAll('.date-presets button').forEach(button=>button.onclick=()=>applyDatePreset(button.dataset.dateRange));
 $('#gdate').onclick=()=>{
   if($('#gdate-dialog').open)return;
   $('#gdate').setAttribute('aria-expanded','true');$('#gdate-dialog').showModal();
 };
 $('#gdate-close').onclick=()=>$('#gdate-dialog').close();
-$('#gdate-clear').onclick=()=>{$('#gfrom').value='';$('#gto').value='';applyGlobal();};
+$('#gdate-clear').onclick=()=>applyDatePreset('all');
 $('#gdate-dialog').onclose=()=>$('#gdate').setAttribute('aria-expanded','false');
 // Device IDs keep identically named machines distinct.
 $('#gdevice').innerHTML += (ORIGINAL.devices||[]).map(d=>`<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
@@ -828,10 +829,11 @@ function applyGlobal() {
   tablePages.mtab=tablePages.ptab=tablePages.stab=0;
   renderSummaries();renderModelDistribution('#model-distribution','total',n=>compactToken(n)+' token');renderModelDistribution('#model-cost-distribution','cost',(n,missing)=>costLabel(n,missing));drawActivity();page=0;render();saveFilterState();
 }
-['gfrom','gto','gdevice'].forEach(id=>$('#'+id).onchange=applyGlobal);
+['gfrom','gto'].forEach(id=>$('#'+id).onchange=()=>{datePreset='';applyGlobal();});
+$('#gdevice').onchange=applyGlobal;
 $('#compare-previous').onchange=()=>{renderPeriodComparison();saveFilterState();};
 $('#greset').onclick=()=>{
-  ['gfrom','gto','gdevice'].forEach(id=>$('#'+id).value='');
+  setDateRange('all');$('#gdevice').value='';
   $('#compare-previous').checked=false;
   ['gprovider','gmodel'].forEach(id=>{filterOptions(id).querySelectorAll('input[type=checkbox]').forEach(input=>{input.checked=input.hasAttribute('data-filter-all');});$('#'+id+'-mode').value='include';syncFilterMenu(id);$('#'+id+'-search').value='';updateFilterSearch(id);});
   ['gprovider','gmodel'].forEach(id=>{if($('#'+id+'-dialog').open)$('#'+id+'-dialog').close();});

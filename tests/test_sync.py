@@ -66,16 +66,27 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(len(snapshot['records']), 1)
         self.assertTrue((self.home/'reports/report.txt').is_file())
         self.assertFalse(result['ok'])  # Missing source is reported, saved history is still exported.
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.actions.open_path'), patch('sys.stdout', io.StringIO()):
+        exported = Path(result['export'])
+        before = exported.read_bytes(), exported.stat().st_mtime_ns
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.actions.open_path'), \
+             patch.object(core, 'atomic_json', wraps=core.atomic_json) as writes, patch('sys.stdout', io.StringIO()):
             second = menu.refresh(config, 'local', self.home, interactive=False)
-        self.assertNotEqual(result['export'], second['export'])
-        self.assertFalse(Path(result['export']).exists())
-        self.assertTrue(Path(second['export']).is_file())
+        self.assertFalse(result['export_reused'])
+        self.assertTrue(second['export_reused'])
+        self.assertEqual(result['export'], second['export'])
+        self.assertEqual((exported.read_bytes(), exported.stat().st_mtime_ns), before)
+        written = [Path(call.args[0]) for call in writes.call_args_list]
+        status = state_path(self.home, 'last-sync.json')
+        self.assertEqual(written.count(status), 1)
+        self.assertNotIn(self.home/'menu-config.json', written)
+        self.assertNotIn(exported, written)
+        self.assertEqual(json.loads(status.read_text(encoding='utf-8')), second)
+        self.assertGreaterEqual(second['timings_ms']['total'], second['timings_ms']['local_export'])
 
     def test_menu_refresh_reports_export_failure(self):
         core.store([self.row], self.ledger)
         config = {'device_name': 'local', 'db': str(self.home/'missing.db')}
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch.object(core, 'export', side_effect=OSError('disk full')), patch('opencode_usage.actions.open_path'), patch('sys.stdout', io.StringIO()) as output:
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch.object(menu.actions, 'auto_export', side_effect=OSError('disk full')), patch('opencode_usage.actions.open_path'), patch('sys.stdout', io.StringIO()) as output:
             result = menu.refresh(config, 'local', self.home, interactive=False)
         self.assertFalse(result['ok'])
         self.assertTrue(any('export:' in error for error in result['errors']))
@@ -246,7 +257,7 @@ class SyncTests(unittest.TestCase):
 
     def test_view_report_does_not_refresh_or_sync(self):
         core.atomic_json(self.home/'menu-config.json', {'device_name': 'local', 'check_updates': False})
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['v', '3']), patch.object(menu, 'session_menu', return_value=['opencode']), patch('opencode_usage.menu.refresh') as refresh, patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.prompt', side_effect=['v', '3']), patch.object(menu, 'session_menu', return_value=['opencode']), patch('opencode_usage.menu.refresh') as refresh, patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
             self.assertEqual(menu._main(), ['opencode'])
         self.assertEqual(view.call_args.args, (self.home,))
         self.assertFalse(view.call_args.kwargs['active']())
@@ -256,7 +267,7 @@ class SyncTests(unittest.TestCase):
 
     def test_web_settings_validate_and_backup_restore_requires_confirmation(self):
         core.atomic_json(self.home/'menu-config.json', {'device_name': 'local', 'check_updates': False})
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
             menu._main()
             callback = view.call_args.kwargs['settings']
             with self.assertRaises(ValueError):
@@ -271,7 +282,7 @@ class SyncTests(unittest.TestCase):
 
     def test_web_update_requires_confirmation_and_blocks_further_operations(self):
         core.atomic_json(self.home/'menu-config.json', {'device_name': 'local', 'check_updates': False})
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('opencode_usage.menu.update.install', return_value=True) as install, patch('sys.stdout', io.StringIO()):
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('opencode_usage.menu.update.install', return_value=True) as install, patch('sys.stdout', io.StringIO()):
             menu._main()
             callback = view.call_args.kwargs['settings']
             with self.assertRaises(ValueError):
@@ -304,7 +315,7 @@ class SyncTests(unittest.TestCase):
         core.atomic_json(self.home/'menu-config.json', {'device_name': 'local', 'check_updates': False})
         shared = self.home/'shared-prices.json'
         core.atomic_json(shared, [])
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
             menu._main()
             callback = view.call_args.kwargs['settings']
             callback('price-file-save', {'path': str(shared)})
@@ -322,7 +333,7 @@ class SyncTests(unittest.TestCase):
         core.store([self.row], self.ledger)
         snapshot = self.home/'external.snapshot.json'
         core.export(self.ledger, 'local', snapshot, 'local')
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('sys.stdout', io.StringIO()):
             menu._main()
             callback = view.call_args.kwargs['settings']
             preview = callback('import-preview', {'path': str(snapshot)})
@@ -341,7 +352,7 @@ class SyncTests(unittest.TestCase):
         from tempfile import TemporaryDirectory
         core.atomic_json(self.home/'menu-config.json', {'device_name': 'local', 'check_updates': False})
         core.store([self.row], self.ledger)
-        with TemporaryDirectory() as folder, patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('opencode_usage.workspace.pointer', return_value=Path(folder)/'workspace.json'), patch('sys.stdout', io.StringIO()):
+        with TemporaryDirectory() as folder, patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.prompt', side_effect=['v', '0']), patch('opencode_usage.actions.view_report') as view, patch('opencode_usage.workspace.pointer', return_value=Path(folder)/'workspace.json'), patch('sys.stdout', io.StringIO()):
             menu._main()
             callback = view.call_args.kwargs['settings']
             destination = Path(folder)/'migrated'
@@ -372,23 +383,25 @@ class SyncTests(unittest.TestCase):
         from opencode_usage.actions import export_filename
         self.assertRegex(export_filename('我的电脑: Y7000/Win'), r'^usage-我的电脑_ Y7000_Win-\d{8}-\d{6}\.snapshot\.json$')
 
-    def test_export_retention_requires_success_and_preserves_unknown_files(self):
-        from opencode_usage.actions import prune_exports
+    def test_export_retention_requires_success_and_preserves_untracked_copies(self):
+        from opencode_usage.actions import auto_export
         core.store([self.row], self.ledger)
         folder = self.home/'exports'
-        old = folder/'usage-20261113T044309971618Z.snapshot.json'
-        latest = folder/'usage-我的电脑-20261113-163025.snapshot.json'
-        core.export(self.ledger, 'local', old)
-        with self.assertRaises(OSError):
-            prune_exports(self.home, latest)
-        self.assertTrue(old.exists())
-        core.export(self.ledger, 'local', latest)
-        unknown = folder/'personal.json'
-        unknown.write_text('keep', encoding='utf-8')
-        prune_exports(self.home, latest)
+        config = {'device_name': 'local'}
+        with patch('opencode_usage.actions.notice'):
+            old = Path(auto_export(self.home, self.ledger, 'local', config)['export'])
+            copy = folder/'usage-local-20261113-163025.snapshot.json'
+            saved = old.read_bytes()
+            copy.write_bytes(saved)  # A valid, identically signed snapshot is not a rotation receipt.
+            core.store([dict(self.row, input=self.row['input']+1)], self.ledger)
+            with patch.object(core, 'atomic_json', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                auto_export(self.home, self.ledger, 'local', config)
+            self.assertEqual(old.read_bytes(), saved)
+            self.assertEqual(config['last_auto_export']['path'], str(old))
+            latest = Path(auto_export(self.home, self.ledger, 'local', config)['export'])
         self.assertFalse(old.exists())
-        self.assertTrue(latest.exists())
-        self.assertTrue(unknown.exists())
+        self.assertTrue(latest.is_file())
+        self.assertEqual(copy.read_bytes(), saved)
 
     def test_safe_cleanup_only_removes_obsolete_report_after_success(self):
         from opencode_usage import actions
@@ -455,7 +468,7 @@ class SyncTests(unittest.TestCase):
 
     def test_empty_startup_does_not_create_unused_directories(self):
         core.atomic_json(self.home/'menu-config.json', {'device_name': 'local', 'check_updates': False})
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', return_value='0'), patch('sys.stdout', io.StringIO()):
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.prompt', return_value='0'), patch('sys.stdout', io.StringIO()):
             menu.main()
         for folder in ('imports', 'exports', 'reports'):
             self.assertFalse((self.home/folder).exists())
@@ -650,7 +663,7 @@ class SyncTests(unittest.TestCase):
     def test_settings_stay_open_and_refresh_needs_no_extra_prompt(self):
         core.atomic_json(self.home/'menu-config.json', {'device_name': 'local', 'check_updates': False})
         # Enter settings, inspect report settings, return, refresh, quit.
-        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.ensure_linux_path'), patch('opencode_usage.menu.prompt', side_effect=['4', '3', '0', '0', '1', '0']) as ask, patch('opencode_usage.menu.refresh') as refresh, patch('opencode_usage.menu.menu') as main_menu, patch('opencode_usage.actions.open_directory'), patch('sys.stdout', io.StringIO()):
+        with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.menu.identity', return_value='local'), patch('opencode_usage.menu.prompt', side_effect=['4', '3', '0', '0', '1', '0']) as ask, patch('opencode_usage.menu.refresh') as refresh, patch('opencode_usage.menu.menu') as main_menu, patch('opencode_usage.actions.open_directory'), patch('sys.stdout', io.StringIO()):
             menu._main()
         self.assertEqual(ask.call_count, 6)
         self.assertEqual(main_menu.call_count, 3)

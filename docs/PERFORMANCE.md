@@ -9,7 +9,7 @@ ocusage sync --no-open --json
 ocusage doctor --json
 ```
 
-刷新结果的 `timings_ms` 会写入 `.state/last-sync.json` 和同步日志，阶段包括 `backup`、`setup`、`collect`、`local_diff`、`import`、`publish`、`reference_costs`、`report` 和 `total`。诊断结果包含源库、台账、备份与报告的检查耗时。耗时用于趋势观察，不适合作为跨机器性能排名。
+刷新结果的 `timings_ms` 会写入 `.state/last-sync.json` 和同步日志，阶段包括 `backup`、`setup`、`collect`、`local_diff`、`import`、`publish`、`reference_costs`、`report`、`local_export` 和 `total`。`local_export` 计入菜单/网页刷新校验、复用或生成本地完整快照的时间；CLI 同步不执行这一步。诊断结果包含源库、台账、备份与报告的检查耗时。耗时用于趋势观察，不适合作为跨机器性能排名。
 
 `ocusage doctor --json` 的 `scale` 可区分以下几种占用；规模指标读取失败不会把正常诊断变成失败：
 
@@ -72,6 +72,10 @@ PYTHONPATH=src python3 scripts/performance_baseline.py --rows 100000 --rows 5000
 - 单独测试浏览器：将 10 万条合成消息按 30 秒间隔分布到约 35 天，不附加设备来源，生成 38.1 MB 的 HTML。在 macOS 的真实 Edge 断网模式下，从打开文件到 `load` 后核对全部行数耗时 0.46 秒。选好近 7 天后，勾选“对比上期”并完成布局耗时约 4 毫秒；本期 17,440 条消息没有变化。
 
 这是单机单次样本，不代表低内存设备或真实云盘速度。0.2.10 保留完整离线明细。
+
+### 重复刷新的导出写入量
+
+用同一份 10 万条合成消息连续刷新菜单两次，自定义导出目录中只有一份 28.1 MB 的普通 JSON 快照。第二次刷新后，文件路径、SHA256 和修改时间均未改变。复用仍会核对现有文件和台账内容；这里省掉的是一次完整快照写入，不是跳过采集、报告或备份。
 
 ## 何时进入下一阶段
 

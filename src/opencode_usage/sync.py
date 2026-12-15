@@ -178,7 +178,7 @@ def current_exchange_snapshot(path, data):
     raise ValueError('两种交换快照内容不同，等待发布心跳确认')
 
 
-def _read_publication(path, device, repair_receipt=None):
+def read_publication(path, device, repair_receipt=None):
     """Return only verified receipt fields, or None if this slot needs a rewrite."""
     if path.is_symlink() or not path.is_file():
         raise ValueError(f'自动发布目标不是普通文件：{path.name}')
@@ -224,7 +224,7 @@ def _retire_previous(path, device, previous, beat):
         before = path.lstat()
         if before.st_nlink != 1:
             return
-        data = _read_publication(path, device)
+        data = read_publication(path, device)
         if (data is None or data['exported_at'] != previous.get('exported_at') or
                 data['content_hash'] != previous.get('content_hash')):
             return
@@ -235,31 +235,23 @@ def _retire_previous(path, device, previous, beat):
         path.unlink()
 
 
-def _file_stamp(path):
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns, info.st_mtime_ns
-
-
 def _publish_snapshot(ledger, device, config, destination, repair_receipt):
-    before = _file_stamp(destination)
-    current = _read_publication(destination, device, repair_receipt) if before is not None else None
+    before = files.file_stamp(destination)
+    current = read_publication(destination, device, repair_receipt) if before is not None else None
     data = core.export_data(ledger, device, config['device_name'], include_metadata=config.get('sync_metadata', False),
                             local_only=not config.get('relay_history', False))
     digest = data['content_hash']
     # The exchange client may replace the file while we read it or build the export.
-    if _file_stamp(destination) != before:
+    if files.file_stamp(destination) != before:
         raise ValueError(f'自动发布目标已发生变化，请重试：{destination.name}')
     if current is not None and current['content_hash'] == digest:
         return current
 
     core.atomic_json(destination, data, compress=destination.suffix == '.gz')
     del data  # Don't hold the ledger export while parsing its on-disk replacement.
-    before = _file_stamp(destination)
-    current = _read_publication(destination, device)
-    if current is None or current['content_hash'] != digest or _file_stamp(destination) != before:
+    before = files.file_stamp(destination)
+    current = read_publication(destination, device)
+    if current is None or current['content_hash'] != digest or files.file_stamp(destination) != before:
         raise ValueError(f'新发布快照验证失败：{destination.name}')
     return current
 

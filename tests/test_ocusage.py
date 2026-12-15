@@ -76,11 +76,10 @@ class UsageTests(unittest.TestCase):
         ocusage.atomic_json(home/'menu-config.json', {'device_name': 'test', 'db': str(self.db), 'check_updates': False, 'exchange': str(self.dir/'exchange')})
         with patch.object(ocusage, 'DEFAULT_LEDGER', home/'ledger.db'), \
              patch('opencode_usage.menu.identity', return_value='test'), \
-             patch('opencode_usage.menu.ensure_linux_path'), \
              patch('builtins.input', side_effect=['1', '', '0']), \
              patch('opencode_usage.core.collect', side_effect=sqlite3.OperationalError('disk I/O error')), \
-             patch('opencode_usage.menu.show_report') as report, \
-             patch('opencode_usage.core.export') as export, \
+             patch('opencode_usage.actions.show_report') as report, \
+             patch('opencode_usage.actions.auto_export') as export, \
              patch('sys.stdout', io.StringIO()) as output:
             menu.main()
             report.assert_not_called()
@@ -110,7 +109,7 @@ class UsageTests(unittest.TestCase):
         with patch.object(ocusage, 'DEFAULT_LEDGER', ledger), patch.object(ocusage, 'DEFAULT_DB', self.db), \
              patch.object(Path, 'home', return_value=self.dir), patch.dict('os.environ', XDG_DATA_HOME=str(self.dir)), \
              patch('sys.stdin.isatty', return_value=True), patch('sys.stdout', io.StringIO()), \
-             patch.object(menu, 'ensure_linux_path'), patch.object(menu, 'setup_exchange') as exchange:
+             patch.object(menu, 'setup_exchange') as exchange:
             with patch.object(menu, 'prompt', side_effect=['Test', 'n', '1', '0']):
                 menu._main()
             exchange.assert_not_called()
@@ -146,7 +145,7 @@ class UsageTests(unittest.TestCase):
             with self.subTest(name=name), patch.object(ocusage, 'DEFAULT_LEDGER', home/'ledger.db'), \
                  patch.object(ocusage, 'DEFAULT_DB', suggested), patch.object(Path, 'home', return_value=self.dir), \
                  patch.dict('os.environ', XDG_DATA_HOME=str(self.dir)), patch('sys.stdin.isatty', return_value=True), \
-                 patch.object(menu, 'ensure_linux_path'), patch('sys.stdout', io.StringIO()), \
+                 patch('sys.stdout', io.StringIO()), \
                  patch.object(menu, 'prompt', side_effect=['Test', answer, '0']):
                 menu._main()
                 selected = interaction.discover(interaction.configuration(home))
@@ -281,6 +280,9 @@ class UsageTests(unittest.TestCase):
             home = self.dir / 'work'
             home.mkdir()
             self.assertEqual(identity({'device': 'mac'}, home, lambda _: True), 'mac')
+            with patch.object(ocusage, 'atomic_json') as writes:
+                self.assertEqual(identity({'device': 'mac'}, home, lambda _: False), 'mac')
+                writes.assert_not_called()  # Normal startup checks ownership without rewriting it.
             with self.assertRaises(ValueError):
                 identity({'device': 'windows'}, home, lambda _: True)
             owner = home / 'workspace-owner.json'
@@ -350,27 +352,21 @@ class UsageTests(unittest.TestCase):
             size = sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in ('W', 'F') else 1 for c in line)
             self.assertLessEqual(size, 38)
 
-    def test_linux_path_written_once(self):
-        from opencode_usage import shell
-        with patch.object(shell.sys, "platform", "linux"), patch.object(shell.Path, "home", return_value=self.dir), patch.dict(shell.os.environ, {"SHELL": "/bin/bash", "PATH": "/usr/bin"}):
-            shell.ensure_linux_path()
-            shell.ensure_linux_path()
-        text = (self.dir / ".bashrc").read_text()
-        self.assertEqual(text.count('export PATH="$HOME/.local/bin:$PATH"'), 1)
-
-    def test_linux_path_notice_supports_cp1252(self):
+    def test_linux_menu_leaves_shell_profiles_alone(self):
         import io
-        from opencode_usage import shell
-        raw = io.BytesIO()
-        stream = io.TextIOWrapper(raw, encoding='cp1252', errors='strict')
-        with patch.object(shell.sys, 'platform', 'linux'), \
-             patch.object(shell.Path, 'home', return_value=self.dir), \
-             patch.dict(shell.os.environ, {'SHELL': '/bin/bash', 'PATH': '/usr/bin'}), \
-             patch('sys.stdout', stream):
-            shell.ensure_linux_path()
-        stream.flush()
-        self.assertTrue(raw.getvalue())
-        self.assertIn('source', raw.getvalue().decode('cp1252'))
+        from opencode_usage import menu, shell
+        ocusage.atomic_json(self.dir/'menu-config.json', {'device_name': 'test', 'check_updates': False})
+        zshrc = self.dir/'.zshrc'
+        zshrc.write_bytes(b'# personal zsh config\n')
+        for login_shell in ('bash', 'zsh'):
+            with self.subTest(login_shell=login_shell), patch.object(sys, 'platform', 'linux'), \
+                 patch.dict('os.environ', HOME=str(self.dir), USERPROFILE=str(self.dir), ZDOTDIR=str(self.dir),
+                            SHELL='/bin/' + login_shell, PATH='/usr/bin'), \
+                 patch.object(menu, 'prompt', return_value='0'), patch('sys.stdout', io.StringIO()):
+                menu._main()
+                shell.ensure_linux_path()  # Also safe if an older updater imports the legacy hook.
+            self.assertFalse((self.dir/'.bashrc').exists())
+            self.assertEqual(zshrc.read_bytes(), b'# personal zsh config\n')
 
     def test_archive_download_retry_and_traversal_rejection(self):
         from opencode_usage import update

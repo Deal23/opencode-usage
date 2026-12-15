@@ -260,10 +260,15 @@ def _aliases_ledger(target, ledger):
     return False
 
 
-def export(ledger, device, dest, device_name=None, include_metadata=False, local_only=False):
+def export_target(ledger, dest):
     dest = Path(dest).expanduser()
     if _aliases_ledger(dest.resolve(), local_path(ledger).resolve()):
         raise ValueError(f'输出不能覆盖台账或其 SQLite 事务文件：{dest}')
+    return dest
+
+
+def export(ledger, device, dest, device_name=None, include_metadata=False, local_only=False):
+    dest = export_target(ledger, dest)
     data = export_data(ledger, device, device_name, include_metadata, local_only)
     if not (dest.is_file() and _matches_export(dest, data['content_hash'])):
         atomic_json(dest, data, compress=dest.suffix.lower() == '.gz')

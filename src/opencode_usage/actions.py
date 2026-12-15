@@ -11,8 +11,9 @@ import sys
 import webbrowser
 
 from . import core
-from .files import snapshot_file_info
-from .interaction import state
+from .files import file_stamp, snapshot_file_info
+from .interaction import compression_enabled, state
+from .paths import export_directory
 from .terminal import notice
 from .workspace import state_path
 
@@ -42,22 +43,73 @@ def export_snapshot(home, device, device_name, destination=None, include_metadat
     return dest.resolve()
 
 
-def prune_exports(home, latest):
-    """Retain the successful replacement, never prune external or unknown files."""
-    folder, latest = Path(home)/'exports', Path(latest)
-    if folder.is_symlink() or latest.is_symlink() or latest.parent.resolve() != folder.resolve():
-        return
-    core.read_snapshot(latest)
-    for path in folder.iterdir():
-        if path.resolve() == latest.resolve() or path.is_symlink() or not path.is_file():
-            continue
-        if not re.fullmatch(r'usage-(?:(?:.+-)?\d{8}-\d{6}(?:-[0-9a-f]{32})?|\d{8}T\d{12}Z)\.snapshot\.json(?:\.gz)?', path.name):
-            continue
-        try:
-            core.read_snapshot(path)
-            path.unlink()
-        except (ValueError, OSError) as exc:
-            notice(f'旧导出未清理：{path.name} · {exc}', 'warn')
+AUTO_EXPORT_NAME = re.compile(r'usage-(?:(?:.+-)?\d{8}-\d{6}(?:-[0-9a-f]{32})?|\d{8}T\d{12}Z)\.snapshot\.json(?:\.gz)?')
+
+
+def _export_version(path, device):
+    """Read and verify once, without treating a declared content hash as proof."""
+    from .sync import read_publication
+    before = file_stamp(path)
+    info = read_publication(path, device)
+    if not info or before is None or file_stamp(path) != before:
+        raise ValueError(f'快照无有效导出时间或在校验时发生变化：{path.name}')
+    return info, before
+
+
+def _previous_export(receipt, folder, device, managed):
+    if not isinstance(receipt, dict) or not isinstance(receipt.get('path'), str) or receipt.get('managed') is not managed:
+        return None, None
+    path = Path(receipt['path'])
+    if path.parent != folder or not AUTO_EXPORT_NAME.fullmatch(path.name):
+        return None, None
+    try:
+        info, stamp = _export_version(path, device)
+        if all(info[key] == receipt.get(key) for key in ('content_hash', 'exported_at')):
+            return path, stamp
+    except (OSError, ValueError):
+        pass  # Never adopt or remove an unverified file, even if its name looks right.
+    return None, None
+
+
+def auto_export(home, ledger, device, config):
+    """Reuse unchanged full exports. Never scan a directory to decide what to delete."""
+    from .safety import _redirects_path
+    folder = export_directory(home, config)  # Recheck privacy even on a cache hit.
+    compressed = compression_enabled(config, 'compress_exports')
+    managed = not config.get('export_dir')
+    receipt = config.get('last_auto_export')
+    previous, stamp = _previous_export(receipt, folder, device, managed)
+    data = core.export_data(ledger, device, config['device_name'], include_metadata=True)
+    digest = data['content_hash']
+    reused = (previous is not None and (previous.suffix == '.gz') == compressed
+              and receipt['content_hash'] == digest and file_stamp(previous) == stamp)
+    if reused:
+        dest = previous
+    else:
+        dest = core.export_target(ledger, folder/export_filename(config['device_name'], compressed, directory=folder))
+        if dest.exists() or dest.is_symlink():
+            raise ValueError(f'导出目标已存在，未覆盖：{dest}')
+        exported_at = data['exported_at']
+        core.atomic_json(dest, data, compress=compressed)
+        del data  # Release the ledger payload before reading back the saved file.
+        current, new_stamp = _export_version(dest, device)
+        if current['content_hash'] != digest or current['exported_at'] != exported_at:
+            raise ValueError(f'新导出内容校验失败，已保留旧快照：{dest.name}')
+        saved = dict(path=str(dest), managed=managed, content_hash=digest, exported_at=exported_at)
+        core.atomic_json(Path(home)/'menu-config.json', dict(config, last_auto_export=saved))
+        config['last_auto_export'] = saved
+        if managed and previous is not None:
+            try:
+                if (not _redirects_path((Path(home)/'exports').lstat()) and previous.lstat().st_nlink == 1
+                        and file_stamp(dest) == new_stamp and file_stamp(previous) == stamp):
+                    previous.unlink()
+            except OSError as exc:
+                notice(f'旧导出未清理：{previous.name} · {exc}', 'warn')
+    info = snapshot_file_info(dest)
+    label = '内容未变，已复用完整累计快照' if reused else '已导出完整累计快照'
+    notice(f'{label}（{snapshot_storage_label(info)}）：{dest}', 'ok')
+    notice('快照包含已有会话标题和项目路径，请仅交给可信设备。', 'warn')
+    return dict(export=str(dest), export_info=info, export_reused=reused)
 
 
 def snapshot_storage_label(info):

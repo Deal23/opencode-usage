@@ -42,7 +42,8 @@ const elements = new Map();
 function element(selector) {
   if (!elements.has(selector)) elements.set(selector, {
     selector,value:'',innerHTML:'',textContent:'',dataset:{},children:[],open:false,checked:false,filterAll:false,classList:{toggle(){},add(){}},
-    setAttribute(){},hasAttribute(name){return name==='data-filter-all'&&this.filterAll===true;},addEventListener(){},
+    attributes:{},setAttribute(name,value){this.attributes[name]=String(value);},getAttribute(name){return this.attributes[name]??null;},
+    hasAttribute(name){return name==='data-filter-all'&&this.filterAll===true;},addEventListener(){},
     insertAdjacentHTML(position,markup){
       if(!markup.includes('<label><input'))return;
       this.labels=[];
@@ -82,8 +83,14 @@ const storage=new Map();
 const sessionStorage={getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,String(value)),removeItem:key=>storage.delete(key)};
 let frameId=0;
 const requestAnimationFrame=callback=>{callback();return ++frameId;};
-const context = vm.createContext({document, console, sessionStorage, requestAnimationFrame, setTimeout, clearTimeout, setInterval, clearInterval});
-vm.runInContext(inlineScript,context);
+function openReport(script=inlineScript) {
+  // A reload gets fresh DOM and script state, but stays in the same tab.
+  elements.clear();
+  const context=vm.createContext({document, console, sessionStorage, requestAnimationFrame, setTimeout, clearTimeout, setInterval, clearInterval});
+  vm.runInContext(script,context);
+  return context;
+}
+const context=openReport();
 vm.runInContext(`
 const savedSync=DATA.sync, savedDevices=DATA.devices;
 DATA.sync={devices:{'device-a':{name:'device-a',exported_at:'2026-11-12T14:12:57.783123+00:00',received_at:'2026-11-13T05:23:14.309563+00:00',stale:false}}};
@@ -250,6 +257,20 @@ if(!calendar.includes('url(#calendar-scale)') || !calendar.includes('每日 toke
 activitySpan=1;activityOffset=0;drawActivity();
 if(!document.querySelector('#activity-summary').textContent.includes('18') || !document.querySelector('#activity-insights').innerHTML.includes('1 / 365 天') || !document.querySelector('#activity-heatmap').innerHTML.includes('2026-01-02')) throw Error('calendar affected by trend zoom');
 activitySpan=0;activityOffset=0;drawActivity();
+function checkArrows(id,moves) {
+  const chart=$(id),queryAll=chart.querySelectorAll;
+  let focused,prevented;
+  const cells=[...chart.innerHTML.matchAll(/data-day="([^"]+)"/g)].map(([,day])=>({closest(){return this;},matches:s=>s==='[data-day]',focus(){focused=day;}}));
+  chart.querySelectorAll=s=>s==='[data-day]'?cells:[];
+  for(const [index,key,expected] of moves){
+    focused=null;prevented=false;
+    chart.onkeydown({type:'keydown',currentTarget:chart,target:cells[index],key,preventDefault(){prevented=true;}});
+    if(focused!==expected || prevented!==!!expected)throw Error(id+' '+key+' at '+index+' focused '+focused+' instead of '+expected);
+  }
+  chart.querySelectorAll=queryAll;
+}
+checkArrows('#activity-heatmap',[[7,'ArrowLeft','2026-01-01'],[7,'ArrowRight','2026-01-15'],[7,'ArrowUp','2026-01-07'],[7,'ArrowDown','2026-01-09'],[2,'ArrowLeft','2026-01-01'],[363,'ArrowRight','2026-12-31']]);
+checkArrows('#activity-chart',[[1,'ArrowLeft','2026-01-01'],[1,'ArrowRight','2026-01-03'],[1,'ArrowDown',null]]);
 let calendarPrevented=false;
 document.querySelector('#activity-heatmap').onkeydown({type:'keydown',key:'Enter',preventDefault:()=>{calendarPrevented=true;},target:{closest:()=>({dataset:{day:'2026-01-02'}})}});
 if(!calendarPrevented || !document.querySelector('#activity-dialog').open) throw Error('calendar keyboard selection failed');
@@ -415,4 +436,39 @@ summarySort.mtab={key:'cost',asc:false};tablePages.mtab=0;renderSummaries();
 if(!document.querySelector('#mtab tbody').innerHTML.includes('<td>1</td><td>1</td>') || !document.querySelector('#mtab tbody').innerHTML.includes('model105')) throw Error('model ranking sort or numbering failed: '+document.querySelector('#mtab tbody').innerHTML.slice(0,500));
 `,context);
 assert.ok(elements.has('#page-label'));
+
+// Shift the single-day fixture (including its aggregates) between same-tab reloads.
+function reloadOn(day) {
+  const data=day?JSON.stringify(embedded).replaceAll('1970-01-01',day):JSON.stringify({...embedded,rows:[],days:[],daily:[],activity_hours:[],models:[],sessions:[],projects:[],devices:[]});
+  openReport(inlineScript.replace(/^let DATA = .*;/,()=>`let DATA = ${data};`));
+}
+const dateButtons=()=>document.querySelectorAll('.date-presets button');
+const pick=range=>dateButtons().find(b=>b.dataset.dateRange===range).onclick();
+function expectRange(from,to,range) {
+  assert.deepEqual([element('#gfrom').value,element('#gto').value],[from,to]);
+  const pressed=dateButtons().filter(b=>b.getAttribute('aria-pressed')==='true');
+  assert.deepEqual(pressed.map(b=>b.dataset.dateRange),range?[range]:[]);
+  if(range)assert.equal(element('#gdate span').textContent,range==='all'?'全部日期':pressed[0].textContent);
+}
+storage.set('ocusage-dashboard-filters-v1',JSON.stringify({version:1,from:'2024-03-01',to:'2024-03-07',compare:true,providers:{values:['p']}}));
+reloadOn('2024-03-07');expectRange('2024-03-01','2024-03-07',null); // Legacy dates, not a shortcut.
+reloadOn('2024-03-08');expectRange('2024-03-01','2024-03-07',null);
+for(const [range,day,nextStart] of [['7','2024-03-07','2024-03-27'],['30','2024-03-30','2024-03-04'],['month','2024-03-07','2024-04-01']]) {
+  reloadOn(day);pick(range);expectRange('2024-03-01',day,range); // Overlaps another preset.
+  element('#gdevice').value='device-a';element('#gdevice').onchange();
+  reloadOn('2024-04-02');expectRange(nextStart,'2024-04-02',range);
+}
+assert.equal(element('#gdevice').value,'device-a');
+assert.match(element('#count').textContent,/^1 条/);
+assert.match(element('#period-comparison').innerHTML,/本期 2024-04-01 至 2024-04-02 · 上期 2024-03-30 至 2024-03-31/);
+const from=element('#gfrom');from.value='2024-03-31';from.onchange();from.value='2024-04-01';from.onchange();
+expectRange('2024-04-01','2024-04-02',null);
+assert.equal(element('#gdate span').textContent,'04/01 – 04/02');
+reloadOn('2024-05-01');expectRange('2024-04-01','2024-04-02',null);
+pick('30');reloadOn(null);expectRange('','','30');
+assert.equal(element('#filter-empty-title').textContent,'暂无用量数据');
+reloadOn('2024-05-30');expectRange('2024-05-01','2024-05-30','30');
+for(const id of ['#gdate-clear','#greset']) {
+  pick('7');element(id).onclick();reloadOn('2024-06-01');expectRange('','','all');
+}
 console.log('Dashboard script/filter smoke test passed');

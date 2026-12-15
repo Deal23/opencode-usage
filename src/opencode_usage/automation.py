@@ -11,13 +11,13 @@ from xml.sax.saxutils import escape
 
 from . import core, profiling
 from .interaction import (LedgerDiff, configuration, discover, identity, local_source_enabled,
-                          validate_device_name, validate_source)
+                          save_configuration, validate_device_name, validate_source)
 from .locking import WorkspaceLockBusy, workspace_lock
 from .workspace import state_path, organize_state, inbox, snapshot_files
 
 
 REFRESH_TIMING_STAGES = ('backup', 'setup', 'collect', 'local_diff', 'import',
-                         'publish', 'reference_costs', 'report', 'total')
+                         'publish', 'reference_costs', 'report', 'local_export', 'total')
 DIAGNOSE_TIMING_STAGES = ('source', 'ledger', 'exchange', 'backup', 'report', 'total')
 SCALE_METRIC_FIELDS = ('ledger_exists', 'ledger_bytes', 'ledger_rows', 'ledger_free_bytes',
                        'report_exists', 'report_html_bytes', 'backup_count', 'backup_bytes')
@@ -245,12 +245,12 @@ def run(args):
     return result
 
 
-def refresh(config, device, home, request_input=None, open_report=None):
-    """Shared refresh workflow; optional callbacks keep terminal input in the menu."""
+def refresh(config, device, home, request_input=None, open_report=None, *, local_export=False):
+    """Shared refresh; only an interactive frontend requests a full local export."""
     timings = profiling.StageTimer(REFRESH_TIMING_STAGES)
     with LedgerDiff(core.DEFAULT_LEDGER) as ledger_diff:
         return _refresh(config, device, home, ledger_diff, request_input=request_input,
-                        open_report=open_report, timings=timings)
+                        open_report=open_report, timings=timings, local_export=local_export)
 
 
 def _finish_refresh(result, home, timings):
@@ -260,12 +260,11 @@ def _finish_refresh(result, home, timings):
     return result
 
 
-def _refresh(config, device, home, ledger_diff, request_input=None, open_report=None, timings=None):
+def _refresh(config, device, home, ledger_diff, request_input=None, open_report=None, timings=None, *, local_export=False):
     from . import actions, dashboard, safety, sync
     if timings is None:
         timings = profiling.StageTimer(REFRESH_TIMING_STAGES)
     ledger = core.DEFAULT_LEDGER
-    config_path = home/'menu-config.json'
     collect_local = local_source_enabled(config)
     with timings.stage('backup'):
         safety.backup(home, 'refresh')
@@ -312,7 +311,7 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
                 actions.notice(f'本次源数据库：{db.resolve()}')
         if db is not None and db.is_file():
             config['db'] = str(db.resolve())
-        core.atomic_json(config_path, config)
+        save_configuration(home, config)
         collection_path = state_path(home, 'collection-status.json')
         previous = json.loads(collection_path.read_text(encoding='utf-8')) if collection_path.exists() else {}
         now = datetime.now(timezone.utc).isoformat()
@@ -354,7 +353,7 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
                 merged = sync.accept(home, saved, data, ledger, aliases.get(data['device']) if data['version'] == 1 else None)
                 metadata_updated += merged['metadata_updated']
                 config.pop('processed_snapshots', None)
-                core.atomic_json(config_path, config)
+                save_configuration(home, config)
             except (ValueError, OSError, sqlite3.Error) as exc:
                 failures += 1
                 errors.append(f'import {saved.name}: {exc}')
@@ -368,7 +367,7 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
                 errors.append(f'import: 设备状态读取失败：{exc}')
                 actions.notice(f'设备状态读取失败：{exc}；已合并用量保留。', 'warn')
     config['pending_snapshots'] = config['last_failures'] = failures
-    core.atomic_json(config_path, config)
+    save_configuration(home, config)
     if not ledger.is_file():
         advice = '请修复源数据库读取问题后重新刷新。' if collect_local else '请先导入快照，或在 设置 → 高级 → 数据源 指定数据库。'
         actions.notice('尚无可用台账，本次不生成报告或导出。' + advice, 'warn')
@@ -414,4 +413,12 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
         at=datetime.now(timezone.utc).isoformat())
     if published is not None:
         result['published'] = published
+    if local_export:
+        with timings.stage('local_export'):
+            try:
+                result.update(actions.auto_export(home, ledger, device, config))
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                result['ok'] = False
+                errors.append(f'export: {exc}')
+                actions.notice(f'本地快照导出未完成：{exc}；已保存的数据和报告保留。', 'warn')
     return _finish_refresh(result, home, timings)

@@ -1,4 +1,4 @@
-// Lightweight DOM contract smoke test. Real browser layout remains a manual check.
+// Lightweight DOM contract smoke test. Playwright covers the rendered layout.
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
@@ -12,8 +12,8 @@ assert.doesNotMatch(html, /<link\b[^>]*rel=["']stylesheet["']|<script\b[^>]*\bsr
 assert.doesNotMatch(html, /@@(?:CSS|SCRIPT|DATA)@@/, 'dashboard template tokens should be rendered');
 assert.match(html, /\.activity-layout\{display:grid/, 'dashboard CSS asset was not inlined');
 assert.match(inlineScript, /^let DATA = .*;\nconst ORIGINAL = DATA;/, 'inline-script data contract changed');
-assert.match(html, /<details class="card sync-panel" open><summary>本机会话<\/summary>/, 'local sessions should be expanded');
-assert.ok(html.indexOf('<summary>本机会话</summary>') > html.indexOf('id="activity-chart"') && html.indexOf('<summary>本机会话</summary>') < html.indexOf('<summary>模型用量</summary>'), 'local sessions should follow daily activity');
+assert.match(html, /<details\b[^>]*id="local-sessions"[^>]*\bopen\b[^>]*><summary>本机会话<\/summary>/, 'local sessions should default to expanded');
+assert.ok(html.indexOf('<summary>本机会话</summary>') > html.indexOf('id="tab"'), 'local management should not interrupt filtered usage details');
 assert.ok(!/id="(?:fprov|fmodel|from|to)"/.test(html), 'duplicate detail filters remain');
 assert.ok(!html.includes('项目 / agent'), 'unsupported search hint remains');
 assert.match(html, /id="gprovider-dialog-title">筛选供应商<\/h2>/, 'provider filter dialog title missing');
@@ -34,6 +34,10 @@ assert.ok(!html.includes('不受上方全局筛选影响') && !html.includes('�
 assert.match(html, /id="gdate-dialog-title">日期筛选<\/h2>/, 'date filter dialog title missing');
 assert.ok(html.includes('id="gdate-clear"') && html.includes('id="gdate-close"'), 'date filter actions missing');
 assert.ok(html.includes('for="q"') && html.includes('id="count" role="status"'), 'message search label/live region missing');
+for(const [option,action] of [['settings-updates','settings-save'],['snapshot-metadata','export-snapshot']]) {
+  const index=html.indexOf(`id="${option}"`);
+  assert.ok(index>=0 && index<html.indexOf(`id="${action}"`), `${option} should precede the action that applies it`);
+}
 assert.ok(html.includes('id="gfrom" aria-describedby="date-error"') && html.includes('id="gto" aria-describedby="date-error"'), 'date error association missing');
 assert.ok((html.match(/class="scroll five-rows" tabindex="0" role="region"/g)||[]).length>=5, 'scroll regions are not focusable');
 const embedded=JSON.parse(html.match(/let DATA = (.*);\nconst ORIGINAL = DATA;/)[1]);
@@ -91,6 +95,8 @@ function openReport(script=inlineScript) {
   return context;
 }
 const context=openReport();
+element('#view-local').onclick();
+assert.equal(element('#local-sessions').open,true,'the local sessions shortcut should open the disclosure');
 vm.runInContext(`
 const savedSync=DATA.sync, savedDevices=DATA.devices;
 DATA.sync={devices:{'device-a':{name:'device-a',exported_at:'2026-11-12T14:12:57.783123+00:00',received_at:'2026-11-13T05:23:14.309563+00:00',stale:false}}};

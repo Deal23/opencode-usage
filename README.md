@@ -34,7 +34,7 @@ OpenCode Usage（OCU）在本地汇总 OpenCode 的使用记录，可在终端�
 
 ### 网页看板
 
-![网页看板中的每日用量趋势与模型分布](docs/images/dashboard.png)
+![网页看板：顶部筛选范围和本期用量，中间并列展示每日趋势与活跃时段，下方按项目、模型和会话查看明细](docs/images/dashboard.png)
 
 ## 相关文档
 

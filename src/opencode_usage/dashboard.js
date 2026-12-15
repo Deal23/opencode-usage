@@ -42,6 +42,8 @@ async function loadManagedSessions() {
   $('#manage-status').textContent='点击会话改名，点击目录打开。';
 }
 async function refreshManagedSessions(){try{await loadManagedSessions();}catch(e){manageReady=false;managedSessions=[];renderCurrent();$('#manage-status').textContent=e.message;}}
+// Focus the disclosure instead of navigating to a fragment: the local server uses the URL hash.
+$('#view-local').onclick=()=>{const panel=$('#local-sessions');panel.open=true;panel.querySelector('summary').focus();};
 $('#refresh-report').onclick=async()=>{
   const button=$('#refresh-report'), status=$('#refresh-status');
   button.disabled=true;status.textContent='正在刷新报告…';

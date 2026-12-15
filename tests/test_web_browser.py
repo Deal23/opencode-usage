@@ -31,7 +31,7 @@ def _chromium_browser(*, home=None):
             yield browser
 
 
-def _project_report(home):
+def _project_report(home, *, beta_project='/beta/app', device_name=None):
     def message(sid, day, model, tokens, provider='demo'):
         ms = int(datetime(2024, 5, day, tzinfo=timezone.utc).timestamp() * 1000)
         return dict(message_id=f'{sid}-{day}-{provider}', session_id=sid, created_ms=ms, provider=provider,
@@ -40,15 +40,18 @@ def _project_report(home):
     ledger, report = home/'ledger.db', home/'report.html'
     core.atomic_json(home/'report-settings.json', {'timezone_offset': 0, 'free_providers': ['demo']})
     # The latest seven days are May 8–14; both apps used the retired model in the prior week.
-    core.store([message('alpha', 14, 'active', 73), message('draft', 7, 'retired', 37),
-                message('beta', 14, 'retired', 7000), message('beta', 7, 'retired', 9000),
-                message('loose', 14, 'unassigned', 5), message('alpha', 14, 'active', 8000, 'other')], ledger)
+    rows = [message('alpha', 14, 'active', 73), message('draft', 7, 'retired', 37),
+            message('beta', 14, 'retired', 7000), message('beta', 7, 'retired', 9000),
+            message('loose', 14, 'unassigned', 5), message('alpha', 14, 'active', 8000, 'other')]
+    sources = {r['message_id']: [{'id': 'beta-device', 'name': device_name}] for r in rows
+               if device_name and r['session_id'] == 'beta'}
+    core.store(rows, ledger, sources)
     with closing(sqlite3.connect(ledger)) as db, db:
         dashboard.metadata_schema(db)
         db.executemany('INSERT INTO session_meta(session_id,title,project) VALUES (?,?,?)', [
             ('alpha', 'Alpha rollout', '/alpha/app'), ('draft', 'Alpha prototype', '/alpha/app'),
-            ('beta', 'Beta outlier', '/beta/app'), ('loose', 'No recorded path', None)])
-    local = {'会话ID': 'local', '会话标题': 'Local scratchpad', '目录': '/beta/app', '模型': 'other/offline',
+            ('beta', 'Beta outlier', beta_project), ('loose', 'No recorded path', None)])
+    local = {'会话ID': 'local', '会话标题': 'Local scratchpad', '目录': beta_project, '模型': 'other/offline',
              '总token': 11, '已记录花费CNY': 0, '状态': '未归档', '最近更新北京时间': '2024-05-01 08:00'}
     with patch.object(Path, 'home', return_value=home):
         dashboard.render(ledger, report, local_sessions=[local])
@@ -114,6 +117,90 @@ class BrowserIntegrationTests(unittest.TestCase):
             expect(sessions.get_by_role('cell')).to_have_text([
                 re.compile('Alpha prototype'), '0', '37', re.compile(r'^[−-]37$')])
             self.assertEqual(main_view.all_inner_texts(), before_drill)
+
+    def test_offline_responsive_layout_and_keyboard_flow(self):
+        with TemporaryDirectory() as folder, _chromium_browser(home=folder) as browser, \
+                patch.dict(os.environ, HOME=folder), browser.new_context(offline=True) as context:
+            page = context.new_page()
+            long_name = 'sampleworkstation' * 20  # No convenient line breaks.
+            project = f'/example/{long_name}/app'
+            report = _project_report(Path(folder), beta_project=project, device_name=long_name)
+            fragment = '#offline-layout-test'
+            page.goto(report.resolve().as_uri() + fragment)
+            filters = [page.locator('#' + key) for key in ('gdate', 'gdevice', 'gprovider', 'gmodel')]
+            date, device = filters[:2]
+            device.select_option('beta-device')
+            date.press('Enter')
+            page.locator('[data-date-range="7"]').click()
+            page.locator('#gdate-close').click()
+            page.locator('#compare-previous').check()
+
+            tables = ['ptab', 'mtab', 'stab', 'tab', 'currenttab']
+            summaries = {key: page.locator(f'details:has(#{key}) > summary') for key in tables}
+            for key in ('ptab', 'tab'):
+                if not page.locator('#' + key).is_visible():
+                    summaries[key].press('Enter')
+            page.locator('#ptab tbody button').press('Enter')  # Select the long path by keyboard.
+            chip = page.locator('#gproject-clear')
+            expect(chip).to_be_focused()
+
+            for width, columns in ((1440, 4), (375, 2)):
+                with self.subTest(width=width):
+                    page.set_viewport_size({'width': width, 'height': 900})
+                    boxes = [control.bounding_box() for control in filters]
+                    for i, box in enumerate(boxes):
+                        if i % columns:
+                            left = boxes[i - 1]
+                            self.assertAlmostEqual(box['y'], left['y'], delta=2)
+                            self.assertLessEqual(left['x'] + left['width'], box['x'] + 1)
+                        if columns == 4:
+                            self.assertAlmostEqual(box['height'], boxes[0]['height'], delta=2)
+                    if columns == 2:
+                        self.assertLessEqual(boxes[0]['y'] + boxes[0]['height'], boxes[2]['y'] + 1)
+                    for box in [*boxes, chip.bounding_box()]:
+                        self.assertGreaterEqual(box['x'], -1)
+                        self.assertLessEqual(box['x'] + box['width'], width + 1)
+                    self.assertLessEqual(page.evaluate('''Math.max(document.body.scrollWidth,
+                        document.documentElement.scrollWidth) - document.documentElement.clientWidth'''), 1)
+
+            # The fixture's original-cost KPI is recognizable without relying on card classes or captions.
+            kpi = page.get_by_text(re.compile(r'^\$\s*[\d.,]+$'))
+            order = ['period-comparison', 'period-breakdown', *tables]
+            self.assertEqual(kpi.locator('xpath=following::*[@id]').evaluate_all(
+                '(nodes, ids) => nodes.map(n => n.id).filter(id => ids.includes(id))', order), order)
+            landmarks = [kpi, page.locator('#period-comparison'), page.locator('#period-breakdown'), *summaries.values()]
+            tops = []
+            for landmark in landmarks:
+                expect(landmark).to_be_visible()
+                tops.append(landmark.bounding_box()['y'])
+            self.assertTrue(all(a < b for a, b in zip(tops, tops[1:])), tops)
+
+            # Reaching the far edge of a wide table must not pan the page.
+            last_header = page.locator('#tab th[data-k]').last
+            last_header.focus()
+            expect(last_header).to_be_in_viewport()
+            self.assertEqual(page.evaluate('window.scrollX'), 0)
+
+            local = page.locator('details#local-sessions')
+            if local.evaluate('panel => panel.open'):
+                local.locator(':scope > summary').press('Enter')
+            expect(page.locator('#currenttab')).to_be_hidden()
+            triggers = page.locator('#gdate, #gprovider, #gmodel, #gproject-clear')
+            before_jump = triggers.all_inner_texts()
+            page.locator('button#view-local').press('Enter')
+            heading = page.locator('#local-sessions[open] > summary')
+            expect(heading).to_be_focused()
+            expect(heading).to_be_in_viewport()
+            self.assertEqual(page.evaluate('location.hash'), fragment)
+            self.assertEqual(triggers.all_inner_texts(), before_jump)
+            expect(device).to_have_value('beta-device')
+            expect(page.locator('#compare-previous')).to_be_checked()
+
+            chip.press('Enter')
+            expect(date).to_be_focused()
+            for control in filters[1:]:
+                page.keyboard.press('Tab')
+                expect(control).to_be_focused()
 
     def test_offline_copy_usage_summary(self):
         with TemporaryDirectory() as folder, _chromium_browser(home=folder) as browser, \

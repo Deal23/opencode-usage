@@ -610,11 +610,10 @@ class BrowserIntegrationTests(unittest.TestCase):
                 export_dir = home/'web-exports'
                 export_dir.mkdir()
                 self.assertFalse(page.locator('#sync-compress').is_checked())
-                self.assertFalse(page.locator('#export-compress').is_checked())
+                self.assertTrue(page.locator('#export-compress').is_checked())
                 self.assertFalse(page.locator('#backup-compress').is_checked())
                 self.assertIn('旧版 OCU 无法恢复压缩备份', page.locator('#backup-compress-note').inner_text())
                 page.locator('#export-dir').fill(str(export_dir))
-                page.locator('#export-compress').check()
                 page.locator('#export-dir-save').click()
                 page.locator('.group-status').get_by_text('本地快照导出设置已保存', exact=False).wait_for()
                 page.locator('#snapshot-metadata').uncheck()

@@ -10,8 +10,12 @@ from . import core
 from .paths import local_path
 
 
+DEFAULT_COMPRESS_EXPORTS = True
+
+
 def compression_enabled(config, key):
-    enabled = config.get(key, False)
+    """Only local exports default to gzip; exchange snapshots and backups stay opt-in."""
+    enabled = config.get(key, DEFAULT_COMPRESS_EXPORTS if key == 'compress_exports' else False)
     if type(enabled) is not bool:
         raise ValueError(f'压缩设置 {key} 必须为 true 或 false')
     return enabled

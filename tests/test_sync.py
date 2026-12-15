@@ -67,6 +67,8 @@ class SyncTests(unittest.TestCase):
         self.assertTrue((self.home/'reports/report.txt').is_file())
         self.assertFalse(result['ok'])  # Missing source is reported, saved history is still exported.
         exported = Path(result['export'])
+        self.assertTrue(exported.name.endswith('.snapshot.json.gz'))
+        self.assertEqual(result['export_info']['format'], 'gzip')
         before = exported.read_bytes(), exported.stat().st_mtime_ns
         with patch.object(core, 'DEFAULT_LEDGER', self.ledger), patch('opencode_usage.actions.open_path'), \
              patch.object(core, 'atomic_json', wraps=core.atomic_json) as writes, patch('sys.stdout', io.StringIO()):
@@ -381,27 +383,104 @@ class SyncTests(unittest.TestCase):
 
     def test_export_filename_keeps_device_and_portable_timestamp(self):
         from opencode_usage.actions import export_filename
-        self.assertRegex(export_filename('我的电脑: Y7000/Win'), r'^usage-我的电脑_ Y7000_Win-\d{8}-\d{6}\.snapshot\.json$')
+        self.assertRegex(export_filename('我的电脑: Y7000/Win'), r'^usage-我的电脑_ Y7000_Win-\d{8}-\d{6}\.snapshot\.json\.gz$')
 
-    def test_export_retention_requires_success_and_preserves_untracked_copies(self):
+    def test_export_retention_requires_success_and_preserves_named_archives(self):
         from opencode_usage.actions import auto_export
         core.store([self.row], self.ledger)
-        folder = self.home/'exports'
-        config = {'device_name': 'local'}
+        folder = (self.home/'exports').resolve()
+        config = {'device_name': 'local', 'compress_exports': False}
         with patch('opencode_usage.actions.notice'):
             old = Path(auto_export(self.home, self.ledger, 'local', config)['export'])
-            copy = folder/'usage-local-20261113-163025.snapshot.json'
             saved = old.read_bytes()
-            copy.write_bytes(saved)  # A valid, identically signed snapshot is not a rotation receipt.
+            archive = folder/'archive.snapshot.json'
+            archive.write_bytes(saved)
+            legacy = folder/'usage-local-20261113-163025.snapshot.json'
+            legacy.write_bytes(saved)  # Older auto-named snapshot, not in the receipt anymore.
+            config['compress_exports'] = True
             core.store([dict(self.row, input=self.row['input']+1)], self.ledger)
-            with patch.object(core, 'atomic_json', side_effect=OSError('disk full')), self.assertRaises(OSError):
+            write = core.atomic_json
+            def fail_receipt(path, data, **kwargs):
+                if path.name == 'menu-config.json':
+                    raise OSError('disk full')
+                write(path, data, **kwargs)
+            with patch.object(core, 'atomic_json', side_effect=fail_receipt), self.assertRaises(OSError):
                 auto_export(self.home, self.ledger, 'local', config)
             self.assertEqual(old.read_bytes(), saved)
+            self.assertEqual(legacy.read_bytes(), saved)
             self.assertEqual(config['last_auto_export']['path'], str(old))
             latest = Path(auto_export(self.home, self.ledger, 'local', config)['export'])
-        self.assertFalse(old.exists())
-        self.assertTrue(latest.is_file())
-        self.assertEqual(copy.read_bytes(), saved)
+        self.assertEqual(set(folder.iterdir()), {latest, archive})
+        self.assertEqual(archive.read_bytes(), saved)
+        self.assertEqual(core.read_snapshot(latest)['records'][0]['input'], self.row['input']+1)
+
+    def test_reused_export_cleans_verified_history_only(self):
+        from opencode_usage.actions import auto_export
+        core.store([self.row], self.ledger)
+        config = {'device_name': 'local'}
+        with patch('opencode_usage.actions.notice'):
+            latest = Path(auto_export(self.home, self.ledger, 'local', config)['export'])
+            before = latest.read_bytes(), latest.stat().st_mtime_ns
+            folder, data = latest.parent, core.read_snapshot(latest)
+            old = dict(data, exported_at='2020-01-01T00:00:00+00:00')
+            for ext in ('.json', '.json.gz'):
+                core.atomic_json(folder/('usage-local-20200101-000000.snapshot'+ext), old, compress=ext.endswith('.gz'))
+            other = folder/'usage-local-20200101-000001.snapshot.json'
+            foreign = dict(old, device='other-device')
+            core.atomic_json(other, dict(foreign, content_hash=core.content_hash(foreign)))
+            damaged = folder/'usage-local-20200101-000002.snapshot.json'
+            core.atomic_json(damaged, dict(old, content_hash='wrong'))
+            future = folder/'usage-local-20990101-000000.snapshot.json'
+            core.atomic_json(future, dict(data, exported_at='2099-01-01T00:00:00+00:00'))
+            result = auto_export(self.home, self.ledger, 'local', config)
+        self.assertTrue(result['export_reused'])
+        self.assertEqual((latest.read_bytes(), latest.stat().st_mtime_ns), before)
+        self.assertEqual(set(folder.iterdir()), {latest, other, damaged, future})
+
+    def test_export_retention_does_not_follow_links(self):
+        import os
+        from opencode_usage.actions import auto_export
+        core.store([self.row], self.ledger)
+        config = {'device_name': 'local', 'compress_exports': False}
+        with patch('opencode_usage.actions.notice'):
+            latest = Path(auto_export(self.home, self.ledger, 'local', config)['export'])
+            archive = self.home/'archive.json'
+            archive.write_bytes(latest.read_bytes())
+            linked = latest.parent/'usage-local-20200101-000000.snapshot.json'
+            alias = latest.parent/'usage-local-20200101-000001.snapshot.json'
+            try:
+                os.link(archive, linked)
+                alias.symlink_to(archive)
+            except OSError as exc:
+                self.skipTest(f'Links unavailable: {exc}')
+            auto_export(self.home, self.ledger, 'local', config)
+            self.assertTrue(alias.is_symlink())
+            self.assertTrue(linked.samefile(archive))
+            # A redirected managed folder must not grant permission to clean its target.
+            elsewhere = self.home/'elsewhere'
+            latest.parent.rename(elsewhere)
+            latest.parent.symlink_to(elsewhere, target_is_directory=True)
+            core.store([dict(self.row, input=99)], self.ledger)
+            auto_export(self.home, self.ledger, 'local', config)
+            self.assertTrue((elsewhere/latest.name).is_file())
+
+    def test_replaced_latest_is_not_used_to_authorize_cleanup(self):
+        from opencode_usage import actions
+        core.store([self.row], self.ledger)
+        config = {'device_name': 'local', 'compress_exports': False}
+        with patch.object(actions, 'notice'):
+            latest = Path(actions.auto_export(self.home, self.ledger, 'local', config)['export'])
+            old = latest.parent/'usage-local-20200101-000000.snapshot.json'
+            old.write_bytes(latest.read_bytes())
+            verify = actions._export_version
+            def replace_after_read(path, device):
+                info = verify(path, device)
+                if path == old:
+                    latest.write_bytes(b'cloud conflict')
+                return info
+            with patch.object(actions, '_export_version', side_effect=replace_after_read), self.assertRaisesRegex(ValueError, '发生变化'):
+                actions.auto_export(self.home, self.ledger, 'local', config)
+        self.assertTrue(old.is_file())
 
     def test_safe_cleanup_only_removes_obsolete_report_after_success(self):
         from opencode_usage import actions

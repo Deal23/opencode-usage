@@ -8,13 +8,13 @@ CLI `ocusage export --ledger <台账> --device <设备ID> --output <文件>` 同
 
 CLI 导出时由目标文件名决定是否压缩，例如 `ocusage export --ledger ledger.db --device <设备ID> --output usage.snapshot.json.gz`；`report` 可直接读取压缩快照。压缩不改变内容哈希、元数据隐私范围或去重规则。
 
-`menu-config.json` 中的三个压缩开关相互独立，都是布尔值，默认 `false`：
+`menu-config.json` 中的三个压缩开关相互独立。缺少对应设置时才使用默认值；已有的 `"compress_exports": false` 继续生效。
 
-| 设置 | 开启后写入 | 默认写入 |
-|---|---|---|
-| `compress_exports` | 本地自动命名的快照 `.snapshot.json.gz` | `.snapshot.json` |
-| `compress_snapshots` | 本机向交换目录发布的快照 `.snapshot.json.gz` | `.snapshot.json` |
-| `compress_backups` | 新建的台账备份 `.db.gz`，配套 `.db.json` | `.db`，配套 `.json` |
+| 设置 | 默认值 | 开启时写入 | 关闭时写入 |
+|---|---|---|---|
+| `compress_exports`（本地自动命名快照） | `true` | `.snapshot.json.gz` | `.snapshot.json` |
+| `compress_snapshots`（交换快照） | `false` | `.snapshot.json.gz` | `.snapshot.json` |
+| `compress_backups`（新建台账备份） | `false` | `.db.gz`，配套 `.db.json` | `.db`，配套 `.json` |
 
 这些开关只决定写入格式。接收快照的设备从 0.2.7 起能直接读取 JSON 和 gzip；仍有更早版本接收时，请发布普通 JSON。读取压缩台账备份则需要 0.2.8 或以上，见[备份与恢复](DATA_FLOW.md#备份与恢复)。
 

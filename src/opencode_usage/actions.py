@@ -6,19 +6,20 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import webbrowser
 
 from . import core
 from .files import file_stamp, snapshot_file_info
-from .interaction import compression_enabled, state
+from .interaction import DEFAULT_COMPRESS_EXPORTS, compression_enabled, state
 from .paths import export_directory
 from .terminal import notice
 from .workspace import state_path
 
 
-def export_filename(device_name, compressed=False, directory=None):
+def export_filename(device_name, compressed=DEFAULT_COMPRESS_EXPORTS, directory=None):
     """Generate a portable name, avoiding existing files in the chosen directory."""
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', device_name).strip(' .')[:80] or 'device'
     base = f'usage-{name}-{datetime.now():%Y%m%d-%H%M%S}'
@@ -31,7 +32,7 @@ def export_filename(device_name, compressed=False, directory=None):
     return base + suffix
 
 
-def export_snapshot(home, device, device_name, destination=None, include_metadata=True, compressed=False):
+def export_snapshot(home, device, device_name, destination=None, include_metadata=True, compressed=DEFAULT_COMPRESS_EXPORTS):
     """Export a manual snapshot without replacing or pruning existing files."""
     from .paths import local_path
     dest = local_path(destination) if destination else Path(home)/'manual-exports'
@@ -71,9 +72,37 @@ def _previous_export(receipt, folder, device, managed):
     return None, None
 
 
-def auto_export(home, ledger, device, config):
-    """Reuse unchanged full exports. Never scan a directory to decide what to delete."""
+def _prune_exports(home, device, receipt, latest_stamp, verified):
+    """Retire older local snapshots only in the dedicated workspace exports directory."""
     from .safety import _redirects_path
+    folder = Path(home)/'exports'
+    latest = Path(receipt['path'])
+    cutoff = datetime.fromisoformat(receipt['exported_at'])
+    try:
+        if _redirects_path(folder.lstat()) or folder.resolve() != latest.parent:
+            return
+        for path in latest.parent.iterdir():
+            if path == latest or not AUTO_EXPORT_NAME.fullmatch(path.name):
+                continue
+            try:
+                entry = path.lstat()
+                if not stat.S_ISREG(entry.st_mode) or _redirects_path(entry) or entry.st_nlink != 1:
+                    continue
+                info, stamp = verified[path] if path in verified else _export_version(path, device)
+                if stamp == latest_stamp or datetime.fromisoformat(info['exported_at']) > cutoff:
+                    continue
+                if _redirects_path(folder.lstat()) or file_stamp(latest) != latest_stamp:
+                    return  # A cloud client may have replaced the directory or the retained file.
+                if path.lstat().st_nlink == 1 and file_stamp(path) == stamp:
+                    path.unlink()
+            except (OSError, ValueError, RecursionError) as exc:
+                notice(f'旧导出未清理：{path.name} · {exc}', 'warn')
+    except OSError as exc:
+        notice(f'旧导出未清理：{folder} · {exc}', 'warn')
+
+
+def auto_export(home, ledger, device, config):
+    """Reuse unchanged full exports and keep the latest verified managed snapshot."""
     folder = export_directory(home, config)  # Recheck privacy even on a cache hit.
     compressed = compression_enabled(config, 'compress_exports')
     managed = not config.get('export_dir')
@@ -84,7 +113,8 @@ def auto_export(home, ledger, device, config):
     reused = (previous is not None and (previous.suffix == '.gz') == compressed
               and receipt['content_hash'] == digest and file_stamp(previous) == stamp)
     if reused:
-        dest = previous
+        dest, new_stamp = previous, stamp
+        del data
     else:
         dest = core.export_target(ledger, folder/export_filename(config['device_name'], compressed, directory=folder))
         if dest.exists() or dest.is_symlink():
@@ -98,13 +128,12 @@ def auto_export(home, ledger, device, config):
         saved = dict(path=str(dest), managed=managed, content_hash=digest, exported_at=exported_at)
         core.atomic_json(Path(home)/'menu-config.json', dict(config, last_auto_export=saved))
         config['last_auto_export'] = saved
-        if managed and previous is not None:
-            try:
-                if (not _redirects_path((Path(home)/'exports').lstat()) and previous.lstat().st_nlink == 1
-                        and file_stamp(dest) == new_stamp and file_stamp(previous) == stamp):
-                    previous.unlink()
-            except OSError as exc:
-                notice(f'旧导出未清理：{previous.name} · {exc}', 'warn')
+    if managed:
+        # Avoid re-reading the previous full snapshot during normal rotation.
+        verified = {previous: (receipt, stamp)} if previous is not None else {}
+        _prune_exports(home, device, config['last_auto_export'], new_stamp, verified)
+    if file_stamp(dest) != new_stamp:
+        raise ValueError(f'完整快照在校验后发生变化，请重新刷新：{dest.name}')
     info = snapshot_file_info(dest)
     label = '内容未变，已复用完整累计快照' if reused else '已导出完整累计快照'
     notice(f'{label}（{snapshot_storage_label(info)}）：{dest}', 'ok')

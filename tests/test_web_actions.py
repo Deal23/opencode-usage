@@ -26,26 +26,28 @@ class BrowserCompressionSettingsTests(unittest.TestCase):
     def test_preferences_are_independent_and_legacy_payloads_preserve_them(self):
         settings = self.call('settings-get')
         self.assertIs(settings['compress_snapshots'], False)
-        self.assertIs(settings['compress_exports'], False)
+        self.assertIs(settings['compress_exports'], True)
         self.assertIs(settings['compress_backups'], False)
         self.assertFalse(self.config_path.exists())
 
         self.call('sync-save', **self.sync, compress_snapshots=True)
-        self.assertIs(self.call('settings-get')['compress_exports'], False)
-        self.call('export-dir-save', path=str(self.home), compress_exports=True)
-        self.call('export-dir-save', path='')
+        self.assertIs(self.call('settings-get')['compress_exports'], True)
+        self.call('export-dir-save', path=str(self.home))  # Older dashboard omits the flag.
+        self.assertIs(self.call('settings-get')['compress_exports'], True)
+        self.call('export-dir-save', path='', compress_exports=False)
         self.call('sync-save', **self.sync)
         saved = json.loads(self.config_path.read_text(encoding='utf-8'))
         self.assertNotIn('export_dir', saved)
-        self.assertIs(saved['compress_exports'], True)
+        self.assertIs(saved['compress_exports'], False)
         self.assertIs(saved['compress_snapshots'], True)
 
+        self.call('export-dir-save', path='')  # Omitting the flag must not undo an opt-out.
         self.call('sync-save', **self.sync, compress_snapshots=False)
         settings = self.call('settings-get')
-        self.assertIs(settings['compress_exports'], True)
+        self.assertIs(settings['compress_exports'], False)
         self.assertIs(settings['compress_snapshots'], False)
-        self.call('export-dir-save', path='', compress_exports=False)
-        self.assertIs(self.call('settings-get')['compress_exports'], False)
+        self.call('export-dir-save', path='', compress_exports=True)
+        self.assertIs(self.call('settings-get')['compress_exports'], True)
 
     def test_maintenance_save_is_independent_of_general_sync_and_export_settings(self):
         self.call('export-dir-save', path='', compress_exports=True)

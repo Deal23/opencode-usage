@@ -56,7 +56,7 @@ def manual_export(home, device, config, destination, complete):
         folder = export_directory(home, config, 'manual-exports')
         destination = folder if config.get('export_dir') else None
     return actions.export_snapshot(home, device, config['device_name'], destination or None, complete,
-                                   compressed=config.get('compress_exports', False))
+                                   compressed=compression_enabled(config, 'compress_exports'))
 
 
 def merge_files(paths, home, config):
@@ -163,7 +163,8 @@ def preferences(home, config):
     while True:
         notice(f"[1] 启动检查更新：{'开' if config.get('check_updates', True) else '关'}")
         notice(f"[2] 默认快照导出目录：{config.get('export_dir') or '工作目录默认位置'}")
-        notice(f"[3] 压缩本地导出（gzip）：{'开' if config.get('compress_exports') else '关'}")
+        compressed = compression_enabled(config, 'compress_exports')
+        notice(f"[3] 压缩本地导出（gzip）：{'开' if compressed else '关'}")
         notice('[0] 返回')
         choice = prompt('选择要修改的项目：').strip()
         if choice == '0':
@@ -184,7 +185,7 @@ def preferences(home, config):
             else:
                 continue
         elif choice == '3':
-            config['compress_exports'] = not config.get('compress_exports', False)
+            config['compress_exports'] = not compressed
         else:
             notice('请选择 0–3。', 'warn')
             continue
@@ -646,7 +647,8 @@ def data_menu(home, config, device):
                 complete = export_mode()
                 if complete is not None:
                     notice(f"默认导出目录：{config.get('export_dir') or home/'manual-exports'}")
-                    notice(f"导出到目录时使用{'压缩 JSON（.json.gz）' if config.get('compress_exports') else '普通 JSON'}；指定 .json.gz 文件可单次压缩。")
+                    compressed = compression_enabled(config, 'compress_exports')
+                    notice(f"导出到目录时使用{'压缩 JSON（.json.gz）' if compressed else '普通 JSON'}；指定文件时以 .json 或 .json.gz 后缀为准。")
                     value = prompt('导出文件路径或已有目录（回车使用默认目录）：').strip()
                     dest = manual_export(home, device, config, value, complete)
                     notice(actions.export_summary(dest, complete))

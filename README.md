@@ -1,6 +1,6 @@
 # OpenCode Usage
 
-[![测试状态](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml) · 当前版本 **0.2.11** · Python 3.9+ · Windows / macOS / Linux
+[![测试状态](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml) · 当前版本 **0.2.12** · Python 3.9+ · Windows / macOS / Linux
 
 OpenCode Usage（OCU）在本地汇总 OpenCode 的使用记录，可在终端或浏览器中查看各设备、模型和会话的 Token 用量与参考费用。运行时仅依赖 Python 标准库。
 

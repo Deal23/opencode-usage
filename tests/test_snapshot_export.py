@@ -17,6 +17,7 @@ class SnapshotExportTests(unittest.TestCase):
             with patch.object(core, 'DEFAULT_LEDGER', ledger):
                 default = actions.export_snapshot(home, 'device', 'local')
                 self.assertEqual(default.parent, (home/'manual-exports').resolve())
+                self.assertTrue(default.name.endswith('.snapshot.json.gz'))
                 self.assertEqual(core.read_snapshot(default)['device'], 'device')
                 custom = home/'custom.snapshot.json'
                 actions.export_snapshot(home, 'device', 'local', str(custom), False)
@@ -33,7 +34,7 @@ class SnapshotExportTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             home = Path(tmp)
             ledger = home/'ledger.db'
-            config = {'device_name': 'local', 'compress_exports': True}
+            config = {'device_name': 'local'}
             row = dict(zip(core.FIELDS, ('m', 's', 1700000000000, 'p', 'model', 10, 2, 0, 0, 0, 0)))
             core.store([row], ledger, {'m': [{'id': 'device', 'name': 'local'}]})
             with closing(core.connect(ledger)) as db, db:
@@ -51,6 +52,9 @@ class SnapshotExportTests(unittest.TestCase):
                 self.assertEqual(plain.read_bytes()[:1], b'{')
                 self.assertEqual(core.read_snapshot(plain)['content_hash'], core.read_snapshot(auto)['content_hash'])
                 config['compress_exports'] = False
+                uncompressed = menu.manual_export(home, 'device', config, '', False)
+                self.assertTrue(uncompressed.name.endswith('.snapshot.json'))
+                self.assertEqual(uncompressed.read_bytes()[:1], b'{')
                 explicit = menu.manual_export(home, 'device', config, str(home/'manual.snapshot.json.gz'), True)
                 full, usage = core.read_snapshot(explicit), core.read_snapshot(auto)
                 self.assertEqual(usage['sessions'], [])
@@ -65,11 +69,12 @@ class SnapshotExportTests(unittest.TestCase):
             home = Path(tmp)
             ledger = home/'ledger.db'
             folder = home/'exports'
-            config = {'device_name': 'local'}
+            config = {'device_name': 'local', 'compress_exports': False}
             with closing(core.connect(ledger)):
                 pass
             with patch.object(actions, 'notice'):
                 old = Path(actions.auto_export(home, ledger, 'local', config)['export'])
+                self.assertEqual(old.suffix, '.json')
                 unknown = folder/'keep.snapshot.json.gz'
                 damaged = folder/'usage-local-20260101-120001.snapshot.json.gz'
                 unknown.write_bytes(b'user file')
@@ -157,7 +162,7 @@ class SnapshotExportTests(unittest.TestCase):
             first = Path(export()['export'])
             changed = core.read_snapshot(first)
             changed['device_name'] = 'edited'  # Intentionally leave the old content_hash header.
-            core.atomic_json(first, changed)
+            core.atomic_json(first, changed, compress=True)
             before = first.read_bytes()
             second = export()
             self.assertFalse(second['export_reused'])
@@ -197,16 +202,19 @@ class SnapshotExportTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             home = Path(tmp)
             config = {'device_name': 'local'}
-            with patch.object(menu, 'notice'), patch.object(menu, 'prompt', side_effect=['3', '0']):
+            with patch.object(menu, 'notice') as notice, patch.object(menu, 'prompt', side_effect=['3', '0']):
                 menu.preferences(home, config)
-            self.assertTrue(config['compress_exports'])
+            notice.assert_any_call('[3] 压缩本地导出（gzip）：开')
+            notice.assert_any_call('[3] 压缩本地导出（gzip）：关')
+            config = menu.configuration(home)  # Reopening preserves the explicit opt-out.
+            self.assertIs(config['compress_exports'], False)
             with patch.object(menu, 'notice'), patch.object(menu, 'prompt', side_effect=['7', 'n', '0']):
                 menu.sync_preferences(home, config)
             self.assertFalse(config.get('compress_snapshots', False))
             with patch.object(menu, 'notice'), patch.object(menu, 'prompt', side_effect=['7', 'y', '0']):
                 menu.sync_preferences(home, config)
             self.assertTrue(config['compress_snapshots'])
-            self.assertTrue(config['compress_exports'])
+            self.assertIs(config['compress_exports'], False)
 
     def test_configured_default_and_missing_directory(self):
         with TemporaryDirectory() as tmp:

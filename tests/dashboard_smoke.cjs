@@ -95,6 +95,15 @@ function openReport(script=inlineScript) {
   return context;
 }
 const context=openReport();
+// The unfiltered browser view must match the six cards rendered before JS runs.
+const initialKpis=[...html.matchAll(/<div class="kpi"><div class="k-label">([^<]*)<\/div><div class="k-value">([^<]*)<\/div><div class="k-sub">([^<]*)<\/div><\/div>/g)];
+assert.equal(initialKpis.length,6);
+assert.match(initialKpis[4][1],/CNY/);assert.match(initialKpis[5][1],/USD/);
+for(const [selector,column] of [['.k-value',2],['.k-sub',3]]) {
+  assert.deepEqual(document.querySelectorAll(selector).map(el=>el.textContent),initialKpis.map(match=>match[column]));
+}
+assert.equal(element('#manage-status').textContent,'','the page banner is enough for read-only sessions');
+assert.equal(element('#local-scope-note').hidden,true);
 element('#view-local').onclick();
 assert.equal(element('#local-sessions').open,true,'the local sessions shortcut should open the disclosure');
 vm.runInContext(`
@@ -160,7 +169,7 @@ document.querySelector('#greset').onclick();
 if (document.querySelector('#gprovider-mode').value!=='include' || document.querySelector('#gmodel-mode').value!=='include') throw Error('filter mode reset failed');
 checkFilter('gprovider','p');checkFilter('gmodel','other');
 if (DATA.rows.length !== 0 || DATA.models.length !== 0) throw Error('empty filter failed');
-if (document.querySelector('#filter-empty').hidden || !document.querySelector('#filter-empty-title').textContent.includes('没有符合')) throw Error('empty state failed');
+if (document.querySelector('#filter-empty').hidden || !document.querySelector('#filter-empty-title').textContent.includes('没有符合') || document.querySelector('#filter-empty-note').textContent || document.querySelector('#local-scope-note').hidden) throw Error('empty filtered state failed');
 if (document.querySelector('#activity-chart').innerHTML !== '') throw Error('stale chart');
 document.querySelector('#empty-reset').onclick();
 if (!document.querySelector('#filter-empty').hidden) throw Error('empty state reset failed');
@@ -173,7 +182,7 @@ if (document.querySelector('#gfrom').value!=='1970-01-01') throw Error('month pr
 document.querySelector('#gdate-clear').onclick();
 if (DATA.rows.length!==3 || document.querySelector('#gfrom').value || document.querySelector('#gto').value) throw Error('date clear failed');
 document.querySelector('#gfrom').value='1970-01-02';document.querySelector('#gto').value='1970-01-01';applyGlobal();
-if (DATA.rows.length!==0 || document.querySelector('#date-error').hidden || !document.querySelector('#filter-empty-title').textContent.includes('日期范围无效')) throw Error('date validation failed');
+if (DATA.rows.length!==0 || document.querySelector('#date-error').hidden || !document.querySelector('#filter-empty-title').textContent.includes('日期范围无效') || !document.querySelector('#filter-empty-note').textContent.includes('开始日期不能晚于结束日期')) throw Error('date validation failed');
 document.querySelector('#gdate-close').onclick();
 document.querySelector('#greset').onclick();
 if (DATA.rows.length !== 3 || selectedFilterValues('gprovider').length || selectedFilterValues('gmodel').length) throw Error('filter reset failed');
@@ -197,6 +206,7 @@ const baseRows=ORIGINAL.rows, zero={...baseRows[0],model:'zero',tot:0,in:0,out:0
   if(!box.hidden||!breakdown.hidden)throw Error('comparison must be opt-in');
   toggle.checked=true;toggle.onchange();
   if(box.hidden||!breakdown.hidden||!box.textContent.includes('完整起止日期'))throw Error('unbounded comparison needs a date range');
+  if(!$('#local-scope-note').hidden)throw Error('comparison alone is not a scope filter');
   if(previousPeriod('2024-03-01','2024-03-01').from!=='2024-02-29'||previousPeriod('2026-01-01','2026-01-07').from!=='2025-12-25')throw Error('previous calendar interval failed');
   for(const pair of [['2026-01-02','2026-01-01'],['0001-01-01','0001-01-01'],['2024-02-30','2024-03-07'],['','2024-03-07'],['2024-03-01','']])if(previousPeriod(...pair))throw Error('invalid comparison: '+pair);
   const row=(d,model,tot,cost,extra={})=>({...zero,d,t:d+' 12:00',h:12,model,prov:'p',tot,in:tot,out:0,reason:0,cr:0,cw:0,cost,device_ids:['device-a'],...extra});
@@ -251,8 +261,10 @@ const baseRows=ORIGINAL.rows, zero={...baseRows[0],model:'zero',tot:0,in:0,out:0
   }
   applyGlobal();expectCompare('p / up0','+10 Token · 6 个模型并列');
   const expected=['up0','up1','up2','up3','up4','down6','down0','down1','down2','down3'].map(m=>'p / '+m);
-  if(buttons().map(match=>match[2]).join('|')!==expected.join('|')||!ranking.innerHTML.includes('增长模型（最多 5 个）')||!ranking.innerHTML.includes('下降模型（最多 5 个）'))throw Error('top five per direction or tie order failed');
-  const lossIds=[...chooseModel('p / down6').matchAll(/<small>([^<]+)</g)].map(match=>match[1]);
+  if(buttons().map(match=>match[2]).join('|')!==expected.join('|')||!ranking.innerHTML.includes('增长模型（前 5）')||!ranking.innerHTML.includes('下降模型（前 5）'))throw Error('top five per direction or tie order failed');
+  const losses=chooseModel('p / down6');
+  if(!losses.includes('下降贡献会话（前 5）'))throw Error('contribution heading lost direction or limit');
+  const lossIds=[...losses.matchAll(/<small>([^<]+)</g)].map(match=>match[1]);
   if(lossIds.join(',')!=='loss-0,loss-1,loss-2,loss-3,loss-4')throw Error('decline contributors must be the five largest losses, tied by ID');
   toggle.checked=false;toggle.onchange();
   if(!breakdown.hidden||breakdown.open||ranking.innerHTML||!contributions.hidden||contributions.innerHTML)throw Error('disabled comparison left stale models or sessions');
@@ -266,6 +278,9 @@ ORIGINAL.rows=[...baseRows,zero];applyGlobal();
 if(DATA.models.some(model=>model.model==='zero'))throw Error('zero-token model appeared after reset');
 ORIGINAL.rows=[zero];applyGlobal();
 if(DATA.daily.length || DATA.sessions.length || DATA.models.length || !document.querySelectorAll('.k-sub')[0].textContent.includes('0 个活跃日'))throw Error('zero-token active day/session semantics failed');
+$('#readonly-banner').hidden=true;applyGlobal();
+if($('#empty-refresh').hidden || $('#empty-refresh').disabled || $('#filter-empty-note').textContent)throw Error('interactive empty report needs only the refresh action');
+$('#readonly-banner').hidden=false;
 const fee={...baseRows[0],message_id:'fee',sid:'mixed',model:'mixed',in:0,out:0,reason:0,cr:0,cw:0,tot:0,original_cost:2,cost:14,cost_missing:false};
 const usage={...fee,message_id:'used',in:10,tot:10,original_cost:0,cost:3};
 const feeOnly={...fee,message_id:'solo',sid:'solo',model:'MIXED',d:'1970-01-02',original_cost:3,cost:21};
@@ -275,15 +290,29 @@ for(const groups of [DATA.models,DATA.sessions,DATA.daily])if(groups.length!==2 
 if(document.querySelectorAll('.k-value')[4].textContent!=='¥38.00' || DATA.days.length!==1 || DATA.activity_hours.length!==1)throw Error('mixed charge headline/activity mismatch');
 document.querySelector('#gfrom').value=feeOnly.d;applyGlobal();
 if(!document.querySelector('#filter-empty').hidden || DATA.days.length || !document.querySelectorAll('.k-sub')[3].textContent.startsWith('0 个') || !document.querySelector('#activity-insights').innerHTML.includes('无用量'))throw Error('cost-only date shown as empty or active');
-if(modelDistributionGroups('total').length || modelDistributionGroups('cost')[0]?.value!==21 || !document.querySelector('#activity-summary').textContent.includes('¥21.00'))throw Error('cost-only group lost or ranked by tokens');
+const [hoursView,calendarView]=document.querySelectorAll('#heatmap-controls button');
+if($('#activity-summary').textContent!=='')throw Error('default heatmap repeats overview totals');
+calendarView.onclick();
+if(modelDistributionGroups('total').length || modelDistributionGroups('cost')[0]?.value!==21 || !$('#activity-summary').textContent.includes('¥21.00'))throw Error('cost-only group lost or ranked by tokens');
+hoursView.onclick();
+if($('#activity-summary').textContent!=='')throw Error('returning to the hourly heatmap left a year summary');
 if(!buildFilteredCsv().includes(',3,21,已知,') || document.querySelectorAll('.k-value')[4].textContent!=='¥21.00')throw Error('cost-only CSV and headline disagree');
 document.querySelector('#gfrom').value='';
-ORIGINAL.rows=baseRows.map(row=>row.prov==='p'?{...row,cost:0,cost_missing:true}:{...row,cost_missing:false});applyGlobal();
+ORIGINAL.rows=baseRows.map(row=>({...row,cost:row.prov==='q'&&row.model==='model'?12:0,cost_missing:row.prov==='p'}));applyGlobal();
+function expectCostKpi(value,note){
+  const notes=document.querySelectorAll('.k-sub');
+  if(document.querySelectorAll('.k-value')[4].textContent!==value || notes[4].textContent!==note || notes[5].textContent!=='')throw Error('incorrect cost KPI: expected '+value+' / '+note);
+}
+expectCostKpi('¥12.00','1 条缺价未计入');
 if(DATA.models.find(model=>model.prov==='p').missing!==1 || DATA.sessions[0].missing!==1 || DATA.devices.find(device=>device.id==='device-a').missing!==1 || DATA.daily[0].missing!==1)throw Error('missing-price aggregates failed: '+JSON.stringify({models:DATA.models,sessions:DATA.sessions,devices:DATA.devices,daily:DATA.daily}));
 if(!document.querySelector('#mtab tbody').innerHTML.includes('缺价') || !document.querySelector('#model-cost-distribution').innerHTML.includes('缺价'))throw Error('missing-price rendering failed');
 document.querySelector('#model-cost-distribution').onclick({target:{closest:()=>({dataset:{modelIndex:'0'}})}});
 if(!document.querySelector('#model-dialog-rows').innerHTML.includes('缺价'))throw Error('missing-price model dialog failed');
 document.querySelector('#model-dialog-close').onclick();
+checkFilter('gprovider','p');expectCostKpi('缺价','1 条缺价未计入');
+setFilterMode('gprovider','exclude');expectCostKpi('¥12.00','');
+checkFilter('gmodel','other');expectCostKpi('¥0.00','');
+document.querySelector('#greset').onclick();expectCostKpi('¥12.00','1 条缺价未计入');
 ORIGINAL.rows=baseRows;applyGlobal();
 checkFilter('gprovider','p');saveFilterState();const persisted=sessionStorage.getItem(filterStateKey);document.querySelector('#greset').onclick();sessionStorage.setItem(filterStateKey,persisted);restoreFilterState();applyGlobal();
 if(DATA.rows.length!==1 || DATA.rows[0].prov!=='p')throw Error('filter state restore failed');
@@ -292,7 +321,7 @@ document.querySelector('#gdevice').value='device-a';applyGlobal();
 if (DATA.rows.some(r=>!r.device_ids.includes('device-a'))) throw Error('device filter failed');
 document.querySelector('#gdevice').value='';applyGlobal();
 document.querySelector('#q').value='does-not-exist';render();
-if(filtered().length!==0) throw Error('detail search failed');
+if(filtered().length!==0 || !$('#local-scope-note').hidden) throw Error('detail search should not change global scope');
 document.querySelector('#q').value='';render();
 const beforeCsv=DATA;
 DATA={...DATA,rows:[{...ORIGINAL.rows[0],message_id:'=formula',title:'needle, "quoted"\\nline',cost:0,cost_missing:true}]};
@@ -414,7 +443,7 @@ chartElement.onpointermove({clientX:220});chartElement.onpointerup({clientX:220,
 if(hourSpan!==24 || activitySpan!==1) throw Error('single day box zoom failed');
 hourSpan=0;hourOffset=0;
 DATA={...DATA,rows:[],daily:[],activity_hours:[]};drawActivity();
-if(document.querySelector('#activity-chart').innerHTML!=='') throw Error('empty filtered window failed');
+if(document.querySelector('#activity-chart').innerHTML!=='' || document.querySelector('#activity-summary').textContent!=='无匹配数据') throw Error('empty filtered window failed');
 DATA=saved;activitySpan=0;activityOffset=0;activitySelected='';applyGlobal();
 DATA={...DATA,rows:[{d:'2026-01-02',h:5,tot:10,cost:2},{d:'2026-01-02',h:6,tot:20,cost:3}],daily:[{date:'2026-01-02',total:30,cost:5}],activity_hours:[]};
 activitySpan=1;activityOffset=0;hourSpan=0;hourOffset=0;drawActivity();
@@ -474,10 +503,16 @@ DATA={...DATA,models};
  if(compactToken(999)!=='999' || compactToken(1500)!=='1.50 K' || compactToken(2000000)!=='2.00 M' || compactToken(3000000000)!=='3.00 B' || compactToken(1200000000000)!=='1.20 T' || compactToken(999999999)!=='1.00 B') throw Error('token unit formatting failed');
  DATA={...DATA,daily:[{date:'2026-01-02',total:999000000000,cost:0}],activity_hours:[],rows:[]};activitySpan=0;activityOffset=0;drawActivity();
  if(activityLeft<84 || activityWidth!==850-activityLeft-65 || chartX({clientX:activityLeft})!==0 || chartX({clientX:activityLeft+activityWidth})!==1) throw Error('token axis margin or interaction geometry failed');
- DATA={...DATA,current_sessions:[{'会话ID':'ses_a','会话标题':'<title>','总token':2,'已记录花费CNY':0,'目录':'/a'},{'会话ID':'ses_other','总token':1,'已记录花费CNY':0}]};
+ DATA={...DATA,current_sessions:[{'会话ID':'ses_a','会话标题':'<title>','总token':2,'已记录花费CNY':0,'目录':'/a/<b>'},{'会话ID':'ses_other','总token':1,'已记录花费CNY':0}]};
+ renderCurrent();
+ const offlineHTML=$('#currenttab tbody').innerHTML;
+ if(offlineHTML.includes('只读') || offlineHTML.includes('data-action=') || !offlineHTML.includes('title="ses_a"') || !offlineHTML.includes('title="/a/&lt;b&gt;"'))throw Error('offline session metadata or actions incorrect');
  managedSessions=[{id:'ses_a',title:'a'}];manageReady=true;renderCurrent();
  const currentHTML=document.querySelector('#currenttab tbody').innerHTML;
  if(!currentHTML.includes('data-action="rename"') || !currentHTML.includes('data-action="open"') || !currentHTML.includes('未匹配') || !currentHTML.includes('&lt;title&gt;')) throw Error('inline session actions failed');
+ for(const attr of ['aria-label="重命名会话：&lt;title&gt;"','title="重命名会话：ses_a"','aria-label="打开目录：/a/&lt;b&gt;"','title="打开目录：/a/&lt;b&gt;"'])if(!currentHTML.includes(attr))throw Error('missing session action metadata: '+attr);
+ $('#manage-delete').onclick();if(!$('#manage-status').textContent.includes('勾选'))throw Error('missing deletion selection feedback');
+ $('#manage-cancel').onclick();if($('#manage-status').textContent!=='')throw Error('idle session hint after cancelling selection');
  const shareModels=DATA.models;
  DATA={...DATA,models:[{prov:'p',model:'a',total:60,input:0,output:0,cache:0,cost:0,missing:0,messages:1,share:60},{prov:'p',model:'b',total:40,input:0,output:0,cache:0,cost:0,missing:0,messages:1,share:40}]};renderSummaries();
  if(!document.querySelector('#mtab tbody').innerHTML.includes('width:60.0%'))throw Error('model share bar is not actual share');
@@ -525,6 +560,8 @@ assert.equal(element('#gdate span').textContent,'04/01 – 04/02');
 reloadOn('2024-05-01');expectRange('2024-04-01','2024-04-02',null);
 pick('30');reloadOn(null);expectRange('','','30');
 assert.equal(element('#filter-empty-title').textContent,'暂无用量数据');
+assert.match(element('#filter-empty-note').textContent,/OCU 主菜单/);
+assert.equal(element('#empty-refresh').hidden,true);
 reloadOn('2024-05-30');expectRange('2024-05-01','2024-05-30','30');
 for(const id of ['#gdate-clear','#greset']) {
   pick('7');element(id).onclick();reloadOn('2024-06-01');expectRange('','','all');
@@ -547,6 +584,7 @@ clickProject(1);assert.equal(visibleIds(report),'a');assert.equal(element('#gpro
 report=loadProjects(projectRows);assert.equal(visibleIds(report),'a');assert.equal(element('#gproject-clear').hidden,false);
 element('#gproject-clear').onclick();assert.equal(visibleIds(report),'a,b,c,d,literal');
 clickProject(3);assert.equal(visibleIds(report),'c,d'); // Missing paths differ even from a real directory literally named 未知项目.
+assert.equal(element('#local-scope-note').hidden,false,'an empty project path is still a scope filter');
 report=loadProjects(projectRows);assert.equal(visibleIds(report),'c,d');assert.equal(element('#gproject-clear').hidden,false);
 element('#greset').onclick();clickProject(2);assert.equal(visibleIds(report),'literal');
 report=loadProjects([projectRows[0]]);assert.equal(visibleIds(report),'a');assert.equal(element('#gproject-clear').hidden,true); // Stale project in another report.
@@ -563,6 +601,8 @@ const summary=()=>vm.runInContext('buildUsageSummary()',share);
 const scopeDates=(from,to)=>{element('#gfrom').value=from;element('#gto').value=to;element('#gto').onchange();};
 assert.match(summary(),/全部日期（匹配记录：2024-01-10 至 2024-03-02）/);
 scopeDates('2024-03-01','2024-03-03');
+assert.equal(element('kpi4').textContent,'¥0.00','known zero alongside a missing price is not an all-missing total');
+assert.match(element('kpisub4').textContent,/1 条缺价/);
 const weekly=summary();assert.match(weekly,/总 Token：2,050 · 消息：2 条/);assert.match(weekly,/¥0\.00（仅已知部分） · 缺价 1 条/);assert.doesNotMatch(weekly,/private|上期/);
 vm.runInContext("$('#q').value='no-match';render();activitySpan=1;",share);assert.equal(summary(),weekly);
 element('#compare-previous').checked=true;element('#compare-previous').onchange();

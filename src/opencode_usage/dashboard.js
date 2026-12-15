@@ -39,7 +39,7 @@ async function loadManagedSessions() {
   reconcileManagedSessions(managedSessions);
   manageReady=true;
   renderCurrent();
-  $('#manage-status').textContent='点击会话改名，点击目录打开。';
+  $('#manage-status').textContent='';
 }
 async function refreshManagedSessions(){try{await loadManagedSessions();}catch(e){manageReady=false;managedSessions=[];renderCurrent();$('#manage-status').textContent=e.message;}}
 // Focus the disclosure instead of navigating to a fragment: the local server uses the URL hash.
@@ -86,7 +86,7 @@ async function loadPrices(){
   priceMissing.forEach((g,i)=>select.add(new Option(`${g.provider} / ${g.model} · ${g.messages} 条 · ${g.tokens.toLocaleString()} token`,String(i))));
   $('#price-rules').textContent=JSON.stringify(data.rules,null,2);
   $('#prices-panel').hidden=false;
-  $('#prices-status').textContent=priceMissing.length?'选择缺价模型可自动填入供应商、模型和最早日期。':'暂无缺价模型；也可手动输入新规则。';
+  $('#prices-status').textContent=priceMissing.length?`${nf(priceMissing.length)} 个缺价模型`:'暂无缺价模型';
 }
 $('#prices-load').onclick=async()=>{try{await loadPrices();}catch(e){$('#prices-panel').hidden=false;$('#prices-status').textContent=e.message;}};
 $('#price-missing').onchange=event=>{if(event.target.value==='')return;const g=priceMissing[Number(event.target.value)];if(!g)return;$('#price-provider').value=g.provider;$('#price-model').value=g.model;$('#price-date').value=g.first;$('#prices-status').textContent=`${g.first} 至 ${g.last} · 涉及：${g.fields.join('、')}。`};
@@ -135,7 +135,7 @@ $('#export-snapshot').onclick=()=>runSetting('export-snapshot','export-snapshot'
 $('#backup-settings-save').onclick=()=>runSetting('backup-settings-save','backup-settings-save',{compress_backups:$('#backup-compress').checked});
 $('#import-snapshot').onclick=async()=>{const button=$('#import-snapshot');button.disabled=true;try{const path=await manageRequest('choose-snapshot');if(!path)return;const result=await manageRequest('import-preview',{path}), p=result.preview;if(!await askAction("导入快照",`来源：${p.device}\n新增 ${p.added} · 更新 ${p.updated} · 重复 ${p.same}\n确认导入？`))return;let alias='';if(result.legacy){alias=await askAction('快照来源','输入旧快照来源设备名称：',{input:true,value:p.device});if(!alias)return;}const done=await manageRequest('import-confirm',{path,digest:result.digest,alias});settingsStatus($('#import-snapshot')).textContent=done.message;}catch(e){settingsStatus($('#import-snapshot')).textContent=e.message;}finally{button.disabled=false;}};
 $('#settings-actions').onclick=async event=>{const button=event.target.closest('button[data-action]');if(!button)return;button.disabled=true;settingsStatus($('#settings-actions')).textContent='正在处理…';try{let data={};if(button.dataset.action==='backup-restore'){const list=(await manageRequest('backup-list')).backups;if(!list.length){settingsStatus($('#settings-actions')).textContent='暂无备份。';return;}const value=await askAction('选择备份',list.map((name,i)=>`${i+1}. ${name}`).join('\n'),{input:true,placeholder:'输入备份编号'});if(value===null)return;if(!/^[1-9]\d*$/.test(value)||Number(value)>list.length)throw Error('备份编号无效。');if(await askAction('恢复备份','恢复会回退台账，当前台账将先备份。输入 RESTORE 确认。',{input:true,placeholder:'RESTORE'})!=='RESTORE')return;data={name:list[Number(value)-1],confirm:'RESTORE'};}const result=await manageRequest(button.dataset.action,data);settingsStatus($('#settings-actions')).textContent=result.message;}catch(e){settingsStatus($('#settings-actions')).textContent=e.message;}finally{button.disabled=false;}};
-function selectionMode(enabled){selectingSessions=enabled;selectedSessions.clear();$('#manage-delete').hidden=enabled;$('#manage-confirm').hidden=!enabled;$('#manage-cancel').hidden=!enabled;renderCurrent();$('#manage-status').textContent=enabled?'勾选要删除的会话。':'点击会话改名，点击目录打开。';}
+function selectionMode(enabled){selectingSessions=enabled;selectedSessions.clear();$('#manage-delete').hidden=enabled;$('#manage-confirm').hidden=!enabled;$('#manage-cancel').hidden=!enabled;renderCurrent();$('#manage-status').textContent=enabled?'勾选要删除的会话。':'';}
 $('#manage-delete').onclick=()=>{if(manageReady) selectionMode(true);else $('#manage-status').textContent='请先连接会话。';};
 $('#manage-cancel').onclick=()=>selectionMode(false);
 $('#currenttab').onchange=event=>{const box=event.target.closest('input[data-index]');if(!box)return;const item=managedSessions[Number(box.dataset.index)];if(!item)return;if(box.checked)selectedSessions.add(item.id);else selectedSessions.delete(item.id);$('#manage-status').textContent=`已选择 ${selectedSessions.size} 个会话。`;};
@@ -261,7 +261,7 @@ function drawCalendar(days) {
     if(inRange) svg+=`<rect x="${x}" y="${y}" width="10" height="17" rx="2" fill="#5468ed" fill-opacity="${alpha}" data-day="${key}" role="button" tabindex="${key===calendarFocus?0:-1}" aria-label="${key}，${compactToken(value.total)} token，查看会话"><title>${key}：${compactToken(value.total)} token，${costLabel(value.cost,value.missing)} · 点击查看会话</title></rect>`;
   }
   const scaleX=45, scaleW=629;
-  svg+=`<text x="${scaleX}" y="174" style="font-size:10px">每日 token 用量 · 点击日期查看会话</text><rect x="${scaleX}" y="181" width="${scaleW}" height="8" rx="4" fill="url(#calendar-scale)"/><text x="${scaleX}" y="206" style="font-size:10px">0</text><text x="${scaleX+scaleW/2}" y="206" text-anchor="middle" style="font-size:10px">${compactToken(max/2)}</text><text x="${scaleX+scaleW}" y="206" text-anchor="end" style="font-size:10px">${compactToken(max)}</text></svg>`;
+  svg+=`<text x="${scaleX}" y="174" style="font-size:10px">每日 token</text><rect x="${scaleX}" y="181" width="${scaleW}" height="8" rx="4" fill="url(#calendar-scale)"/><text x="${scaleX}" y="206" style="font-size:10px">0</text><text x="${scaleX+scaleW/2}" y="206" text-anchor="middle" style="font-size:10px">${compactToken(max/2)}</text><text x="${scaleX+scaleW}" y="206" text-anchor="end" style="font-size:10px">${compactToken(max)}</text></svg>`;
   $('#activity-heatmap').innerHTML=svg;
   const firstDate=String(calendarYear)+'-01-01', lastDate=String(calendarYear)+'-12-31';
   const rangeStart=from && from>firstDate?from:firstDate, rangeEnd=to && to<lastDate?to:lastDate;
@@ -323,13 +323,9 @@ function drawActivity() {
   const byDate=new Map(daily.map(r=>[r.date,r])), days=[];
   for(let t=start;t<=end;t+=86400000) {const date=new Date(t).toISOString().slice(0,10);days.push(byDate.get(date)||{date,total:0,cost:0});}
   const sumTokens=days.reduce((s,d)=>s+d.total,0), sumCost=days.reduce((s,d)=>s+d.cost,0), sumMissing=days.reduce((s,d)=>s+(d.missing||0),0);
-  $('#activity-summary').textContent=`${days[0].date} 至 ${days[days.length-1].date} · 总 token：${compactToken(sumTokens)} · 参考花费：${costLabel(sumCost,sumMissing)}`;
   const peakDay=days.reduce((best,d)=>d.total>best.total?d:best,days[0]);
   $('#activity-stats').innerHTML=`<div class="activity-stat"><span>日均 token（含无用量日期）</span><strong>${compactToken(Math.round(sumTokens/days.length))}</strong></div><div class="activity-stat"><span>日均参考花费</span><strong>${costLabel(sumCost/days.length,sumMissing)}</strong></div><div class="activity-stat"><span>最高用量日</span><strong>${peakDay.total ? peakDay.date.slice(5).replace('-','/')+' · '+compactToken(peakDay.total) : '无用量'}</strong></div>`;
   const firstDate=days[0].date, lastDate=days[days.length-1].date;
-  const globalCount=Math.round((Date.parse(DATA.daily[DATA.daily.length-1].date+'T00:00:00Z')-Date.parse(DATA.daily[0].date+'T00:00:00Z'))/dayMs)+1;
-  const globalTokens=DATA.daily.reduce((sum,d)=>sum+d.total,0);
-  renderActivityInsights(DATA.daily,globalCount,globalTokens,DATA.rows);
   const w=850,h=260,R=65,T=20,B=38;
   const nice = n => {if(!n)return 1; const p=10**Math.floor(Math.log10(n/4)), v=n/4;return [1,2,5,10].map(x=>x*p).find(x=>x>=v)};
   let chartDays=days;
@@ -360,6 +356,9 @@ function drawActivity() {
   $('#activity-chart').innerHTML=svg+'<rect id="activity-selection" y="20" height="202" fill="#4f5fdc" fill-opacity="0.2" stroke="#4f5fdc" visibility="hidden" pointer-events="none"/></svg>';
   if($('#activity-dialog').open) {if(heatmapView==='calendar' || (activitySelected>=firstDate && activitySelected<=lastDate) || (hourSpan && chartDays.some(d=>d.date===activitySelected))) showActivityDay(activitySelected,activitySelectedHour); else $('#activity-dialog').close();}
   if(heatmapView==='calendar') {drawCalendar(daily);return;}
+  $('#activity-summary').textContent='';
+  const globalTokens=activitySpan===totalDays?sumTokens:daily.reduce((sum,d)=>sum+d.total,0);
+  renderActivityInsights(daily,totalDays,globalTokens,DATA.rows);
   const matrix=Array.from({length:7},()=>Array(24).fill(0));
   DATA.activity_hours.forEach(r=>{matrix[r.weekday][r.hour]+=r.total;});
   const max=Math.max(0,...matrix.flat()), hw=850,hh=260, ml=55,mr=20,mt=20,mb=80,cw=(hw-ml-mr)/24,ch=(hh-mt-mb)/7;
@@ -369,10 +368,8 @@ function drawActivity() {
   matrix.forEach((row,y)=>{heat+=`<text x="${ml-8}" y="${mt+(y+.65)*ch}" text-anchor="end">${week[y]}</text>`;row.forEach((value,x)=>{const alpha=max ? 0.91*value/max : 0;heat+=`<rect x="${ml+x*cw+1}" y="${mt+y*ch+1}" width="${cw-2}" height="${ch-2}" rx="3" fill="#fff" stroke="#e9edf5"/><rect x="${ml+x*cw+1}" y="${mt+y*ch+1}" width="${cw-2}" height="${ch-2}" rx="3" fill="#5468ed" fill-opacity="${alpha}"><title>${week[y]} ${x}:00 — ${compact(value)} token</title></rect>`;});});
   for(let x=0;x<24;x++) heat+=`<text x="${ml+(x+.5)*cw}" y="${mt+7*ch+18}" text-anchor="middle">${x}</text>`;
   const scaleX=ml, scaleY=hh-37, scaleW=hw-ml-mr;
-  heat+=`<text x="${scaleX}" y="${scaleY-8}">token 用量（每个星期 × 小时的累计值）</text><rect x="${scaleX}" y="${scaleY}" width="${scaleW}" height="10" rx="5" fill="url(#heat-scale)"/><text x="${scaleX}" y="${scaleY+26}">0</text><text x="${scaleX+scaleW/2}" y="${scaleY+26}" text-anchor="middle">${compact(max/2)}</text><text x="${scaleX+scaleW}" y="${scaleY+26}" text-anchor="end">${compact(max)}</text>`;
+  heat+=`<text x="${scaleX}" y="${scaleY-8}">累计 token</text><rect x="${scaleX}" y="${scaleY}" width="${scaleW}" height="10" rx="5" fill="url(#heat-scale)"/><text x="${scaleX}" y="${scaleY+26}">0</text><text x="${scaleX+scaleW/2}" y="${scaleY+26}" text-anchor="middle">${compact(max/2)}</text><text x="${scaleX+scaleW}" y="${scaleY+26}" text-anchor="end">${compact(max)}</text>`;
   $('#activity-heatmap').innerHTML=heat+'</svg>';
-  const globalMissing=DATA.daily.reduce((sum,d)=>sum+(d.missing||0),0);
-  $('#activity-summary').textContent=`星期／小时汇总 ${DATA.daily[0].date} 至 ${DATA.daily[DATA.daily.length-1].date} · 总 token：${compactToken(globalTokens)} · 参考花费：${costLabel(DATA.daily.reduce((sum,d)=>sum+d.cost,0),globalMissing)}`;
 }
 function showActivityDay(date,hour=null) {
   activitySelected=date; activitySelectedHour=hour;
@@ -491,10 +488,11 @@ function renderCurrent() {
     return (typeof x === 'number' ? x-y : String(x).localeCompare(String(y))) * direction;
   });
   $('#currenttab tbody').innerHTML = tablePage('currenttab',rows).map((r,i) => {
-    const index=managedSessions.findIndex(s=>s.id===r['会话ID']);
-    const control=index<0 ? (manageReady?'未匹配':'只读') : selectingSessions ? `<input type="checkbox" aria-label="选择 ${esc(r['会话标题'] || '未命名会话')}" data-index="${index}" ${selectedSessions.has(r['会话ID'])?'checked':''}>` : `<button type="button" class="session-button" data-action="open" data-index="${index}">打开会话</button>`;
-    const interactive=(action)=>index<0?'':` class="session-editable" tabindex="0" role="button" data-session-action data-action="${action}" data-index="${index}"`;
-    return `<tr><td><div class="session-actions">${tablePages.currenttab*100+i+1} ${control}</div></td><td>${compactToken(r['总token'])}</td><td>${Number.isFinite(r['已记录花费CNY'])?`¥${r['已记录花费CNY'].toFixed(2)}`:'—'}</td><td class="l">${esc(r['最近更新北京时间'])}</td><td class="l"><span${interactive('rename')} title="${esc(r['会话ID'])}">${esc(r['会话标题'] || '未命名会话')}</span></td><td class="l">${esc(r['设备'])}</td><td class="l"><span${interactive('directory')} title="${esc(r['目录'])}">${esc(r['目录'])}</span></td></tr>`;
+    const index=managedSessions.findIndex(s=>s.id===r['会话ID']),title=r['会话标题']||'未命名会话';
+    const control=index<0 ? (manageReady?'未匹配':'') : selectingSessions ? `<input type="checkbox" aria-label="选择 ${esc(title)}" data-index="${index}" ${selectedSessions.has(r['会话ID'])?'checked':''}>` : `<button type="button" class="session-button" data-action="open" data-index="${index}">打开会话</button>`;
+    const field=(action,verb,label,detail=label)=>index<0 ? `<span title="${esc(detail)}">${esc(label)}</span>` :
+      `<span class="session-editable" tabindex="0" role="button" data-session-action data-action="${action}" data-index="${index}" aria-label="${verb}：${esc(label)}" title="${verb}：${esc(detail)}">${esc(label)}</span>`;
+    return `<tr><td><div class="session-actions">${tablePages.currenttab*100+i+1} ${control}</div></td><td>${compactToken(r['总token'])}</td><td>${Number.isFinite(r['已记录花费CNY'])?`¥${r['已记录花费CNY'].toFixed(2)}`:'—'}</td><td class="l">${esc(r['最近更新北京时间'])}</td><td class="l">${field('rename','重命名会话',title,r['会话ID'])}</td><td class="l">${esc(r['设备'])}</td><td class="l">${field('directory','打开目录',r['目录'])}</td></tr>`;
   }).join('');
   markSort('#currenttab',currentKey,currentAsc);
 }
@@ -509,7 +507,6 @@ if(typeof location!=='undefined' && location.protocol==='http:' && location.host
 }
 else {
   $('#readonly-banner').hidden=false;
-  $('#manage-status').textContent='只读报告 · 请从 OCU 打开以进行操作。';
   ['refresh-report','version-check','settings-open','manage-delete','empty-refresh'].forEach(id=>{const button=$('#'+id);button.disabled=true;button.classList?.add('readonly-action');button.title='请从 OCU 打开交互式看板';});
 }
 $('#empty-refresh').onclick=()=>$('#refresh-report').onclick();
@@ -742,9 +739,9 @@ function renderChangeModels(up,down) {
   rankedChangeModels=[...up,...down];
   $('#no-model-change').hidden=rankedChangeModels.length>0;
   const button=m=>`<button type="button" class="session-button" data-change-model="${rankedChangeModels.indexOf(m)}" aria-controls="change-sessions" aria-pressed="false">${esc(m.prov)} / ${esc(m.model)}</button>`;
-  const group=(label,rows)=>`<section><h3>${label}（最多 ${changeLimit} 个）</h3>${rows.length?changeTable(label,'供应商 / 模型',rows,button):`<p>无${label}。</p>`}</section>`;
+  const group=(label,rows)=>`<section><h3>${label}（前 ${changeLimit}）</h3>${rows.length?changeTable(label,'供应商 / 模型',rows,button):`<p>无${label}。</p>`}</section>`;
   $('#change-models').innerHTML=rankedChangeModels.length
-    ? `<p>按 Token 差额绝对值从大到小排列；并列按供应商、模型名排序。点选模型可查看贡献会话。</p><div class="model-split">${group('增长模型',up)}${group('下降模型',down)}</div>`
+    ? `<div class="model-split">${group('增长模型',up)}${group('下降模型',down)}</div>`
     : '<p>本期与上期各模型的 Token 用量均无变化。</p>';
 }
 function renderChangeSessions(model) {
@@ -763,7 +760,7 @@ function renderChangeSessions(model) {
     if(Math.sign(s.delta)===Math.sign(model.delta))keepTopChange(ranked,s,bySessionChange);
   }
   const panel=$('#change-sessions'),name=s=>`${esc(s.title||'未命名会话')}<small>${esc(s.id)}</small>`;
-  panel.innerHTML=`<h3>${esc(model.prov)} / ${esc(model.model)} · 贡献会话</h3><p>仅列该模型用量${direction}的会话，按 Token 差额绝对值排序，最多 ${changeLimit} 个；并列按会话 ID 排序。</p>`+changeTable(direction+'贡献会话','会话',ranked,name);
+  panel.innerHTML=`<h3>${esc(model.prov)} / ${esc(model.model)} · ${direction}贡献会话（前 ${changeLimit}）</h3>`+changeTable(direction+'贡献会话','会话',ranked,name);
   panel.hidden=false;
 }
 $('#change-models').onclick=event=>{
@@ -917,9 +914,10 @@ function applyGlobal() {
   const hasUsageOrCost=r=>r.tot || r.cost || r.cost_missing;
   const empty=!rows.some(hasUsageOrCost),noData=!ORIGINAL.rows.some(hasUsageOrCost);
   const readOnly=$('#readonly-banner').hidden===false;
+  $('#local-scope-note').hidden=!from&&!to&&!device&&!providers.size&&!selectedModels.size&&selectedProject===null;
   $('#filter-empty').hidden=!empty;
   $('#filter-empty-title').textContent=invalidDates?'日期范围无效':noData?'暂无用量数据':'没有符合筛选条件的数据';
-  $('#filter-empty-note').textContent=invalidDates?'开始日期不能晚于结束日期，请重新选择。':noData?(readOnly?'此报告暂无数据；请在 OCU 主菜单刷新报告并采集用量。':'请在 OCU 主菜单刷新报告并采集用量。'):'请调整项目、日期、设备、供应商或模型条件。';
+  $('#filter-empty-note').textContent=invalidDates?'开始日期不能晚于结束日期，请重新选择。':noData&&readOnly?'请在 OCU 主菜单刷新报告并采集用量。':'';
   $('#empty-reset').hidden=noData;$('#empty-refresh').hidden=!(noData&&!readOnly);$('#empty-refresh').disabled=readOnly;
   $('#export-status').textContent='';
   syncDatePresets();syncProjectChip();
@@ -952,10 +950,13 @@ function applyGlobal() {
   DATA={...ORIGINAL,rows,models:[...models.values()].map(m=>({...m,share:100*m.total/(total||1)})).sort((a,b)=>b.total-a.total),sessions:[...sessions.values()].filter(s=>s.total||s.cost||s.missing).map(s=>({...s,models:[...s.models].join(', '),devices:[...s.devices].join(', ')})).sort((a,b)=>b.total-a.total),projects:[...projects.values()].map(p=>({...p,sessions:p.sessions.size,devices:[...p.devices].join(', ')})).sort((a,b)=>b.total-a.total),daily:days,days:days.filter(d=>d.total>0).map(d=>d.date),activity_hours:[...hours.values()],devices:[...devices.values()]};
   comparisonState={from,to,inScope,now:{total,cost,missing,count:rows.length,priced}};
   renderPeriodComparison();
-  const values=[compactToken(total),compactToken(rows.reduce((n,r)=>n+r.out,0)),compactToken(rows.reduce((n,r)=>n+r.cr,0)),nf(rows.length),costLabel(cost,missing),'$'+rows.reduce((n,r)=>n+r.original_cost,0).toFixed(2)];
-  document.querySelectorAll('.k-value').forEach((e,i)=>e.textContent=values[i]);
   const input=rows.reduce((n,r)=>n+r.in,0),cache=rows.reduce((n,r)=>n+r.cr,0);
-  const notes=[`${DATA.days.length} 个活跃日`,`输入 ${compactToken(input)}`,`占总 token ${total?(100*cache/total).toFixed(0):0}%`,`${DATA.sessions.filter(s=>s.total>0).length} 个会话有 token 用量`,missing?`${missing} 条缺价，仅汇总已知部分`:'参考估算','原始美元值'];
+  const money=n=>n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const values=[compactToken(total),compactToken(rows.reduce((n,r)=>n+r.out,0)),compactToken(cache),nf(rows.length),
+    allMissing(comparisonState.now)?'缺价':'¥'+money(cost),'$'+money(rows.reduce((n,r)=>n+r.original_cost,0))];
+  document.querySelectorAll('.k-value').forEach((e,i)=>e.textContent=values[i]);
+  const notes=[`${DATA.days.length} 个活跃日`,`输入 ${compactToken(input)}`,`占总 token ${total?Math.round(100*cache/total):0}%`,
+    `${DATA.sessions.filter(s=>s.total>0).length} 个会话有 token 用量`,missing?`${nf(missing)} 条缺价未计入`:'',''];
   document.querySelectorAll('.k-sub').forEach((e,i)=>e.textContent=notes[i]);
   $('#device-summary').innerHTML=DATA.devices.map(d=>`<p>${esc(d.name)} · ${nf(d.messages)} 条 · ${compactToken(d.total)} token · ${costLabel(d.cost,d.missing)}${d.missing?` · ${nf(d.missing)} 条缺价`:''}</p>`).join('')||'无匹配数据';
   activitySpan=0;activityOffset=0;if($('#activity-dialog').open) $('#activity-dialog').close();if($('#model-dialog').open) $('#model-dialog').close();

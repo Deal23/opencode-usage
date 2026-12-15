@@ -215,7 +215,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     except (OSError, ValueError):
         providers = {}
     records, models, sessions, projects, daily, hours = [], {}, {}, {}, {}, defaultdict(int)
-    missing = 0
+    missing, priced = 0, False
     for r in rows:
         local = datetime.fromtimestamp(r["created_ms"] / 1000, settings['tz'])
         date, hour = local.strftime("%Y-%m-%d"), local.hour
@@ -226,7 +226,10 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
             cost, uncovered = 0.0, True
         else:
             cost, uncovered = reference_estimate(r, providers, settings, price_index=price_index)
-        missing += uncovered
+        if uncovered:
+            missing += 1
+        elif total or cost:
+            priced = True
         title, project = meta.get(r["session_id"], ("", ""))
         title, project = title or "", project or ""
         rec = dict(t=local.strftime("%Y-%m-%d %H:%M"), d=date, h=hour, message_id=r["message_id"], sid=r["session_id"], title=title, proj=project, prov=r["provider"], model=r["model"], agent="", reason=r["reasoning"], cr=r["cache_read"], cw=r["cache_write"], tot=total, cost=cost, dur=None)
@@ -327,8 +330,16 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
             unit += 1
         return f"{number:.2f} {units[unit]}"
 
-    reference_cost = "缺价" if missing and cost == 0 else f"¥{cost:,.2f}"
-    kpis = [("总 token", token_display(total), f"{len(active_days)} 个活跃日"), ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"), ("缓存读", token_display(cache), f"占总 token {cache/max(1,total)*100:.0f}%"), ("消息数", f"{len(rows):,}", f"{sum(1 for session in sessions.values() if session['total'] > 0)} 个会话有 token 用量"), ("参考花费", reference_cost, f"{missing} 条缺价，仅包含已知部分" if missing else "参考估算"), ("原记录费用", f"${sum(r['cost'] for r in rows):,.2f}", "原始美元值")]
+    reference_cost = "缺价" if missing and not priced else f"¥{cost:,.2f}"
+    cache_percent = (100 * cache + total // 2) // total if total else 0
+    kpis = [
+        ("总 token", token_display(total), f"{len(active_days)} 个活跃日"),
+        ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"),
+        ("缓存读", token_display(cache), f"占总 token {cache_percent}%"),
+        ("消息数", f"{len(rows):,}", f"{sum(1 for session in sessions.values() if session['total'] > 0)} 个会话有 token 用量"),
+        ("参考费用 CNY", reference_cost, f"{missing:,} 条缺价未计入" if missing else ""),
+        ("原记录费用 USD", f"${sum(r['cost'] for r in rows):,.2f}", ""),
+    ]
     # The public payload keeps companion-report fields; the browser only needs one daily series.
     browser_payload = {key: value for key, value in payload.items() if key not in ('message_sources', 'activity_daily', 'pricing_version')}
     # Drop only JSON separator whitespace, never spaces inside titles or paths.

@@ -10,8 +10,7 @@ h1,h2,h3,p{margin:0}
 h1{font-size:clamp(26px,2.4vw,34px);letter-spacing:-.04em;line-height:1.2}
 h2{font-size:18px;line-height:1.4;letter-spacing:-.02em}
 h3{font-size:15px}
-.note,.muted,.section-heading p,.activity-chart-note,.csv-source{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
-.foot{text-align:center;color:var(--muted);font-size:12px}
+.note,.muted,.section-heading p{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
 .card,.report-section{min-width:0;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:0 3px 14px #22354f07}
 .section-heading{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 14px;min-width:0}
 
@@ -32,8 +31,8 @@ input[type=checkbox]{margin:0;accent-color:var(--accent)}
 
 /* Report controls stay separate from the scope used for calculations. */
 .hero{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px 24px}
-.eyebrow{display:flex;align-items:center;gap:8px;margin-bottom:5px;color:var(--accent);font-size:11px;font-weight:750;letter-spacing:.16em}
-.eyebrow::before{content:'';width:18px;height:3px;background:var(--accent);border-radius:2px}
+.report-title{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+#readonly-banner{padding:2px 8px;border-radius:6px;background:#e7edf6;color:#405573;font-size:12px;font-weight:600}
 .report-meta,.hero-actions,.scope-actions,.copy-action,.chart-toolbar,.session-toolbar,.message-actions,.toolbar,.pagination{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .report-meta{gap:2px 18px;margin-top:7px;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
 .report-meta b{font-weight:550;color:var(--ink)}
@@ -41,8 +40,6 @@ input[type=checkbox]{margin:0;accent-color:var(--accent)}
 .version-button{border-color:transparent;background:transparent;color:var(--muted);font-variant-numeric:tabular-nums}
 #refresh-status,#summary-copy-status,.export-status,.group-status,#settings-status{color:var(--accent);font-size:13px;overflow-wrap:anywhere}
 #refresh-status:not(:empty),.group-status:not(:empty),#settings-status:not(:empty){display:block;margin-top:8px}
-.readonly-banner{background:#edf2fa;border-left:3px solid #9aaed2;border-radius:0 8px 8px 0;padding:9px 14px;color:#405573;font-size:13px}
-.readonly-banner strong{margin-right:8px}
 
 /* A scope, then its results. The four fields share one track size at each width. */
 .scope-panel,.results-panel,.activity-card,.report-section>.section-heading{padding:var(--pad)}
@@ -63,8 +60,9 @@ input[type=checkbox]{margin:0;accent-color:var(--accent)}
 .project-chip{max-width:100%;margin-top:12px;background:var(--tint);border-color:#cbd3f6;color:var(--accent)}
 .project-chip span:first-child{display:inline-block;max-width:min(54ch,calc(100% - 18px));vertical-align:middle}
 .filter-empty{margin-top:12px;padding:14px 16px;background:var(--soft);border:1px dashed #afbed1;border-radius:10px}
-.filter-empty p{margin:4px 0 8px;font-size:13px;color:var(--muted)}
-.results-heading{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px 12px;margin-bottom:12px}
+.filter-empty p:not(:empty){margin-top:4px;font-size:13px;color:var(--muted)}
+.filter-empty button{margin:8px 4px 0 0}
+.results-heading{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px 12px;margin-bottom:12px}
 .copy-action{justify-content:flex-end;color:var(--accent)}
 .kpis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
 .kpi,.activity-stat{min-width:0;background:var(--soft);border-radius:10px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
@@ -75,7 +73,7 @@ input[type=checkbox]{margin:0;accent-color:var(--accent)}
 .k-sub{font-size:12px;color:var(--muted)}
 .explain,.period-breakdown,.period-comparison{margin-top:14px;font-size:13px;overflow-wrap:anywhere;color:var(--muted)}
 .explain summary,.period-breakdown summary,.sync-help summary,.settings-group summary{cursor:pointer;font-weight:600;color:var(--ink)}
-.explain summary{color:var(--muted)}
+.explain summary{color:var(--muted)}.explain #completeness:not(:empty)+p{margin-top:6px}
 .explain[open]>summary,.sync-help[open]>summary,.period-breakdown[open]>summary{margin-bottom:8px}
 #report-warnings .explain{padding:10px 14px;background:#fff6e5;border-radius:8px;color:#79501a}
 .period-comparison{border-top:1px solid var(--line);padding-top:14px}
@@ -87,7 +85,7 @@ input[type=checkbox]{margin:0;accent-color:var(--accent)}
 /* Headings, tools, metrics and plots occupy matching rows in the two charts. */
 .activity-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:var(--gap);row-gap:12px}
 .activity-card{display:grid;align-content:start;align-items:start;row-gap:12px;min-width:0}
-@supports(grid-template-rows:subgrid){.activity-card{grid-row:span 5;grid-template-rows:subgrid}}
+@supports(grid-template-rows:subgrid){.activity-card{grid-row:span 4;grid-template-rows:subgrid}}
 .chart-toolbar{justify-content:space-between;gap:8px 12px;min-width:0}
 .period-controls,.trend-controls{display:inline-flex;align-items:center;gap:3px}
 .period-controls{border-radius:9px;background:var(--soft);padding:3px}
@@ -155,7 +153,7 @@ dialog::backdrop{background:#16243d80}
 .dialog-heading button,.date-presets button{min-height:36px}.dialog-heading button{flex:none}
 #summary-copy-text{width:100%;margin-top:10px;resize:vertical}
 .filter-dialog{width:min(560px,94vw)}.date-dialog{width:min(520px,94vw)}
-.filter-mode{margin:12px 0}.filter-search input{flex:1;min-width:0}
+.filter-mode{margin:0 0 10px}.filter-search input{flex:1;min-width:0}
 .filter-result{margin:6px 0;min-height:20px;color:var(--muted);font-size:13px}
 .filter-dialog-options{max-height:55vh;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:4px;background:var(--soft)}
 .filter-dialog-options label{display:flex;align-items:center;gap:10px;padding:9px;border-radius:6px;cursor:pointer;font-size:14px;overflow-wrap:anywhere}
@@ -185,7 +183,7 @@ dialog::backdrop{background:#16243d80}
   .scope-field select,.message-query input,input:not([type=checkbox]),select,textarea{font-size:16px}
   .scope-field select,.filter-trigger{height:42px}.filter-trigger{font-size:15px}
   .kpi{padding:11px 12px}.k-value{font-size:21px}.k-sub{line-height:1.45}
-  .results-heading{grid-template-columns:auto minmax(0,1fr)}.results-heading .note{grid-column:1 / -1;grid-row:2}.copy-action{grid-column:2;grid-row:1}
+  .results-heading{grid-template-columns:auto minmax(0,1fr)}
   .model-split,.period-comparison .activity-stats{grid-template-columns:minmax(0,1fr)}
   .chart-toolbar{gap:8px}.activity-stats,.activity-insights{gap:6px}.activity-stat{padding:8px}.activity-stat strong{font-size:14px}
   .message-query,.message-actions{width:100%;max-width:none}.message-query{flex-basis:100%}

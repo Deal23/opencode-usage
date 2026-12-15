@@ -127,9 +127,18 @@ class BrowserIntegrationTests(unittest.TestCase):
             report = _project_report(Path(folder), beta_project=project, device_name=long_name)
             fragment = '#offline-layout-test'
             page.goto(report.resolve().as_uri() + fragment)
+            expect(page.locator('#readonly-banner')).to_be_visible()
+            expect(page.locator('#activity-summary')).to_be_empty()  # Hourly totals are already in the overview.
+            missing = page.locator('[aria-describedby], [aria-labelledby], [aria-controls]').evaluate_all('''els =>
+                els.flatMap(el => ['aria-describedby', 'aria-labelledby', 'aria-controls'].flatMap(attr =>
+                    (el.getAttribute(attr) || '').split(/\\s+/).filter(id => id && !document.getElementById(id))))''')
+            self.assertEqual(missing, [], 'controls must not reference removed explanations')
+            scope_note = page.locator('#local-scope-note')
+            expect(scope_note).to_be_hidden()
             filters = [page.locator('#' + key) for key in ('gdate', 'gdevice', 'gprovider', 'gmodel')]
             date, device = filters[:2]
             device.select_option('beta-device')
+            expect(scope_note).to_be_visible()
             date.press('Enter')
             page.locator('[data-date-range="7"]').click()
             page.locator('#gdate-close').click()
@@ -148,6 +157,11 @@ class BrowserIntegrationTests(unittest.TestCase):
                 with self.subTest(width=width):
                     page.set_viewport_size({'width': width, 'height': 900})
                     boxes = [control.bounding_box() for control in filters]
+                    title, copy = [page.locator(sel).bounding_box() for sel in ('#totals-title', '#copy-usage-summary')]
+                    self.assertAlmostEqual(title['y'] + title['height']/2, copy['y'] + copy['height']/2, delta=2)
+                    if columns == 4:
+                        plots = [page.locator(sel).bounding_box() for sel in ('#activity-chart', '#activity-heatmap')]
+                        self.assertAlmostEqual(plots[0]['y'], plots[1]['y'], delta=2)
                     for i, box in enumerate(boxes):
                         if i % columns:
                             left = boxes[i - 1]
@@ -201,6 +215,8 @@ class BrowserIntegrationTests(unittest.TestCase):
             for control in filters[1:]:
                 page.keyboard.press('Tab')
                 expect(control).to_be_focused()
+            page.locator('#greset').click()
+            expect(scope_note).to_be_hidden()
 
     def test_offline_copy_usage_summary(self):
         with TemporaryDirectory() as folder, _chromium_browser(home=folder) as browser, \
@@ -238,7 +254,8 @@ class BrowserIntegrationTests(unittest.TestCase):
             view = page.locator('#gdate, #gprovider, #gproject-clear, #activity-chart, #count, #tab tbody')
             before_copy = view.all_inner_texts()
 
-            copy = page.locator('button#copy-usage-summary')
+            copy = page.get_by_role('button', name='复制用量摘要', exact=True)
+            expect(copy).to_have_accessible_description(re.compile('不含名称、路径或 ID'))
             dialog = page.locator('dialog#summary-copy-dialog')
 
             def copied_text():
@@ -327,7 +344,8 @@ class BrowserIntegrationTests(unittest.TestCase):
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 page.goto(url)
-                page.locator('#manage-status').get_by_text('点击会话改名', exact=False).wait_for()
+                expect(page.locator('#currenttab [data-action="rename"]')).to_be_visible()
+                expect(page.locator('#manage-status')).to_be_empty()
                 self.assertTrue(page.locator('#readonly-banner').is_hidden())
                 self.assertIn('old title', page.locator('#currenttab tbody').inner_text())
                 filter_boxes = [page.locator(selector).bounding_box() for selector in ('#gdate', '#gdevice', '#gprovider', '#gmodel')]
@@ -424,9 +442,8 @@ class BrowserIntegrationTests(unittest.TestCase):
                 page.locator('#gprovider-options label').filter(has_text='p').locator('input').check()
                 page.locator('#gprovider-close').click()
                 page.reload()
-                page.locator('#manage-status').get_by_text('点击会话改名', exact=False).wait_for()
+                expect(page.locator('#gprovider-options').get_by_label('p', exact=True)).to_be_checked()
                 self.assertEqual(page.evaluate('DATA.rows.length'), 1)
-                self.assertTrue(page.locator('#gprovider-options label').filter(has_text='p').locator('input').is_checked())
                 page.locator('#greset').click()
                 page.set_viewport_size({'width': 390, 'height': 900})
                 page.locator('#gmodel').click()

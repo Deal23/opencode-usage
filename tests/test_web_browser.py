@@ -257,13 +257,17 @@ class BrowserIntegrationTests(unittest.TestCase):
                     page.locator('.group-status').get_by_text('导入完成', exact=False).wait_for()
                     picker.assert_called_once()
                     self.assertTrue(snapshot.exists())
-                with patch('opencode_usage.menu.update.install', return_value=True) as install:
+                with patch('opencode_usage.menu.update.check', return_value='发现新版本 99.0.0'), \
+                     patch('opencode_usage.menu.update.install', return_value=True) as install:
                     page.locator('#install-update').click()
                     page.locator('#confirm-dialog').wait_for(state='visible')
-                    page.locator('#confirm-input').fill('2')
+                    self.assertTrue(page.locator('#confirm-input').is_hidden())
+                    page.locator('#confirm-cancel').click()
+                    install.assert_not_called()
+                    page.locator('#install-update').click()
                     page.locator('#confirm-accept').click()
                     page.locator('.group-status').get_by_text('重新运行', exact=False).wait_for()
-                    install.assert_called_once()
+                    install.assert_called_once_with(home)
                     self.assertFalse(callbacks['active']())
                 readonly = browser.new_page(viewport={'width': 390, 'height': 900})
                 readonly.on('pageerror', lambda error: errors.append(str(error)))

@@ -72,7 +72,17 @@ def identity(config, home, confirm):
     return local
 
 
+def local_source_enabled(config):
+    """An explicit path takes precedence; old workspaces keep automatic discovery."""
+    auto = config.get('auto_discover_db', True)
+    if type(auto) is not bool:
+        raise ValueError('自动发现数据源设置 auto_discover_db 必须为 true 或 false')
+    return bool(config.get('db')) or auto
+
+
 def discover(config):
+    if not local_source_enabled(config):
+        return None
     if config.get('db'):
         path = local_path(config['db'])
         if not path.is_file():

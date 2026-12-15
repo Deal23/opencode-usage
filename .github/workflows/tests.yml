@@ -116,7 +116,9 @@ jobs:
           }), encoding='utf-8')
           report = home / 'report.html'
           env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
-          subprocess.run([str(Path(os.environ['RUNNER_TEMP']) / 'wheel-venv/bin/ocu')], input='0\n', text=True, check=True, env=env)
+          ocu = str(Path(os.environ['RUNNER_TEMP']) / 'wheel-venv/bin/ocu')
+          assert 'collect' in subprocess.check_output([ocu, '--help'], stdin=subprocess.DEVNULL, text=True, env=env)
+          subprocess.run([ocu], input='0\n', text=True, check=True, env=env)
           subprocess.run([str(Path(os.environ['RUNNER_TEMP']) / 'wheel-venv/bin/ocusage'), 'report', str(snapshot), '--output', str(report)], check=True, env=env)
           page = report.read_text(encoding='utf-8')
           assert '<style>' in page and '<script>' in page

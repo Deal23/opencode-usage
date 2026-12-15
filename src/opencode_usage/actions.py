@@ -236,12 +236,12 @@ def show_report(device, local_sessions=None, open_report=None):
 
 def generate_report(device, local_sessions=None, open_report=None):
     from . import dashboard
-    from .interaction import configuration
+    from .interaction import configuration, local_source_enabled
     from .paths import local_path
     home = core.DEFAULT_LEDGER.parent
     report = home/'reports/report.html'
     settings = configuration(home)
-    db = local_path(settings.get('db', core.DEFAULT_DB))
+    db = local_path(settings.get('db', core.DEFAULT_DB)) if local_source_enabled(settings) else None
     try:
         payload = dashboard.render(core.DEFAULT_LEDGER, report, db=db, device_name=settings.get('device_name', '本机'), local_sessions=local_sessions)
     except (ValueError, OSError, sqlite3.Error) as exc:

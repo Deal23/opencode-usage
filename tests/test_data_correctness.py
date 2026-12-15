@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import sqlite3
@@ -139,21 +140,38 @@ class ReportStagingTests(unittest.TestCase):
             self.assertEqual(json.loads(active.read_text(encoding='utf-8')), [rule])
             self.assertFalse((home/'prices').exists())
 
+    def test_cli_report_matches_refreshed_ledger_with_optional_opencode_prices(self):
+        def reported_cost(folder):
+            with (folder/'reference-costs.csv').open(encoding='utf-8-sig', newline='') as stream:
+                record, = csv.DictReader(stream)
+            amount = record['参考费用CNY']
+            return record['message_id'], float(amount) if amount else None, record['参考费用状态']
 
-    def test_cli_report_ignores_malformed_optional_opencode_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            home = root / 'workspace'
-            home.mkdir()
-            source = root / 'source.db'
-            core.store([row()], source)
-            snapshot = root / 'input.snapshot.json'
-            core.export(source, 'remote', snapshot)
-            with patch.object(core, 'DEFAULT_LEDGER', home / 'ledger.db'), \
-                 patch('opencode_usage.reporting.opencode_providers', side_effect=ValueError('bad config')), \
-                 patch('opencode_usage.dashboard.render', return_value={}) as render:
-                self.assertEqual(core.report([snapshot], root / 'report.html'), (1, []))
-            render.assert_called_once()
+        today = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+        configured = {'p': {'models': {'model': {'cost': {'input': 2}}}}}
+        for providers, expected in ((configured, (14, '已知')),
+                                    (dict(configured, unrelated=[]), (14, '已知')),
+                                    ([], (None, '缺价'))):
+            with self.subTest(providers=providers), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp), \
+                 patch.object(dashboard, 'datetime', wraps=datetime) as clock:
+                clock.now.return_value = today
+                root = Path(tmp)
+                home = root/'workspace'
+                ledger = home/'ledger.db'
+                core.atomic_json(root/'.config/opencode/opencode.json', {'providers': providers})
+                core.atomic_json(home/'report-settings.json', {'timezone_offset': 0, 'usd_to_cny': 7})
+                core.store([row(created_ms=int(today.timestamp() * 1000))], ledger)
+                snapshot = root/'input.snapshot.json'
+                core.export(ledger, 'local', snapshot)
+
+                reference_costs.refresh(ledger, home)
+                dashboard.render(ledger, home/'report.html', include_csv=True)
+                menu_cost = reported_cost(home)
+                self.assertEqual(menu_cost, ('m', *expected))
+                with patch.object(core, '_default_ledger', return_value=ledger):
+                    self.assertEqual(core.report([snapshot], root/'report.html', include_csv=True), (1, []))
+                self.assertEqual(reported_cost(root), menu_cost)
 
 
 class PriceSyncReplaceTests(unittest.TestCase):

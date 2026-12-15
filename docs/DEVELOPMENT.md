@@ -2,7 +2,7 @@
 
 ## 项目结构
 
-项目使用 Python 3.9+ 和标准库，源码位于 `src/opencode_usage/`。交互入口为 `ocu`，高级命令为 `ocusage` 或 `python -m opencode_usage`。
+项目使用 Python 3.9+ 和标准库，源码位于 `src/opencode_usage/`。安装版和独立版共用 `standalone.main`：`ocu` 无参数打开菜单，有参数使用命令行；`ocusage` 和 `python -m opencode_usage` 仍为兼容的命令行入口。
 
 | 模块 | 职责 |
 | --- | --- |

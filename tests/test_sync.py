@@ -277,9 +277,18 @@ class SyncTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 callback('install-update', {})
             install.assert_not_called()
-            with self.assertRaises(ValueError):
+            for old_mode in ('overwrite', 'archive'):
+                with self.assertRaisesRegex(ValueError, '旧版更新选项'):
+                    callback('install-update', {'confirm': True, 'mode': old_mode})
+            install.assert_not_called()
+            with patch.object(menu.update, 'check', return_value=menu.update.UP_TO_DATE), \
+                 patch.object(menu.safety, 'backup') as backup:
+                self.assertEqual(callback('install-update', {'confirm': True})['message'], menu.update.UP_TO_DATE)
+                install.assert_not_called()
+                backup.assert_not_called()
+            with patch.object(menu.update, 'check', return_value='发现新版本 99.0.0'):
                 callback('install-update', {'confirm': True})
-            callback('install-update', {'confirm': True, 'mode': 'archive'})
+            install.assert_called_once_with(self.home)
             self.assertFalse(view.call_args.kwargs['active']())
             with self.assertRaises(ValueError):
                 callback('settings-get', {})

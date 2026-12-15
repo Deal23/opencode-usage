@@ -6,12 +6,96 @@ import unittest
 import subprocess
 import sys
 import shutil
+import site
 import re
+import tarfile
 import zipfile
 from unittest.mock import patch
 from types import SimpleNamespace
 
 from opencode_usage import update
+
+
+class PackageBuildTests(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.root = Path(sandbox.name)
+        self.project = self.root/'project'
+        self.project.mkdir()
+        source = Path(__file__).resolve().parents[1]
+        for name in ('pyproject.toml', 'setup.py', 'install.py', 'README.md', 'LICENSE', 'MANIFEST.in'):
+            shutil.copy(source/name, self.project/name)
+        shutil.copytree(source/'src/opencode_usage', self.project/'src/opencode_usage',
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        self.env = dict(os.environ, HOME=sandbox.name, USERPROFILE=sandbox.name, TMPDIR=sandbox.name,
+                        TEMP=sandbox.name, TMP=sandbox.name, PIP_CONFIG_FILE=os.devnull, PYTHONDONTWRITEBYTECODE='1')
+        self.env.pop('PYTHONPATH', None)
+        venv = self.root/'venv'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)],
+                       cwd=self.root, env=self.env, check=True)
+        self.python = venv/('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+        # Borrow the test runner's build tools without installing anything into it.
+        self.env['PYTHONPATH'] = os.pathsep.join(site.getsitepackages())
+
+    def run_python(self, *args):
+        result = subprocess.run([self.python, *args], cwd=self.project, env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors='replace')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        return result.stdout.strip()
+
+    def pip(self, command, *args):
+        self.run_python('-m', 'pip', '--isolated', command, '--no-index', '--no-cache-dir',
+                        '--no-build-isolation', '--no-deps', *args)
+
+    def build_wheel(self, source):
+        output = tempfile.mkdtemp(dir=self.root)
+        self.pip('wheel', '-w', output, str(source))
+        wheel, = Path(output).glob('*.whl')
+        with zipfile.ZipFile(wheel) as archive:
+            names = archive.namelist()
+            self.assertFalse(any(n.endswith(('model-prices.json', 'reverix-prices.json')) for n in names))
+            for ext in ('html', 'css', 'js'):
+                self.assertIn(f'opencode_usage/dashboard.{ext}', names)
+            entries, = (n for n in names if n.endswith('.dist-info/entry_points.txt'))
+            self.assertIn(b'ocu = opencode_usage.standalone:main', archive.read(entries))
+            self.assertIn(b'ocusage = opencode_usage.core:main', archive.read(entries))
+        return wheel
+
+    def test_wheel_leaves_clean_and_populated_checkouts_untouched(self):
+        def snapshot():
+            return {p.relative_to(self.project): p.stat().st_mtime_ns for p in self.project.rglob('*')}
+
+        stale = ('build/lib/opencode_usage/model-prices.json', 'build/lib/opencode_usage/reverix-prices.json',
+                 'src/opencode_usage.egg-info/PKG-INFO', 'src/opencode_usage.egg-info/native_libs.txt', 'notes.txt')
+        for markers in ((), stale):
+            with self.subTest(existing=bool(markers)):
+                for name in markers:
+                    path = self.project/name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text('private marker', encoding='utf-8')
+                before = snapshot()
+                # --no-build-isolation skips the requirements hook used by install.py's pip.
+                self.run_python('-c', 'from setuptools.build_meta import get_requires_for_build_wheel as req; req()')
+                self.build_wheel(self.project)
+                self.assertEqual(snapshot(), before)
+                for name in markers:
+                    self.assertEqual((self.project/name).read_text(encoding='utf-8'), 'private marker')
+
+    def test_sdist_builds_installable_wheel(self):
+        self.run_python('-c', "from setuptools.build_meta import build_sdist; build_sdist('..')")
+        archive, = self.root.glob('*.tar.gz')
+        prefix = archive.name.removesuffix('.tar.gz')
+        with tarfile.open(archive) as sdist:
+            self.assertIn(f'{prefix}/install.py', sdist.getnames())
+            self.assertIn(f'{prefix}/src/opencode_usage.egg-info/SOURCES.txt', sdist.getnames())
+        self.pip('install', '--ignore-installed', str(self.build_wheel(archive)))
+        self.assertIn('ocusage ', self.run_python('-I', '-m', 'opencode_usage', '--version'))
+
+    def test_editable_install_imports_the_source_copy(self):
+        self.pip('install', '--ignore-installed', '-e', '.')
+        imported = self.run_python('-I', '-B', '-c', 'import opencode_usage; print(opencode_usage.__file__)')
+        self.assertEqual(Path(imported).resolve(), (self.project/'src/opencode_usage/__init__.py').resolve())
 
 
 class InstallerTests(unittest.TestCase):
@@ -24,27 +108,6 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(f'__version__ = "{number}"', (source/'src/opencode_usage/__init__.py').read_text(encoding='utf-8'))
         self.assertIn(f'当前版本 **{number}**', (source/'README.md').read_text(encoding='utf-8'))
         self.assertIn(f'## {number}', (source/'CHANGELOG.md').read_text(encoding='utf-8'))
-
-    def test_wheel_ignores_stale_private_build_files(self):
-        source = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory() as folder:
-            project = Path(folder)/'project'
-            project.mkdir()
-            for name in ('pyproject.toml', 'setup.py', 'README.md', 'LICENSE', 'MANIFEST.in'):
-                shutil.copy(source/name, project/name)
-            shutil.copytree(source/'src/opencode_usage', project/'src/opencode_usage', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-            stale = project/'build/lib/opencode_usage'
-            stale.mkdir(parents=True)
-            for name in ('model-prices.json', 'reverix-prices.json'):
-                (stale/name).write_text('private marker', encoding='utf-8')
-            output = Path(folder)/'wheels'
-            result = subprocess.run([sys.executable, '-m', 'pip', 'wheel', '--no-deps', '--no-build-isolation', '--wheel-dir', str(output), str(project)], capture_output=True, text=True, errors='replace')
-            self.assertEqual(result.returncode, 0, f'wheel build failed:\n{result.stdout}\n{result.stderr}')
-            with zipfile.ZipFile(next(output.glob('*.whl'))) as wheel:
-                names = wheel.namelist()
-                self.assertFalse(any(n.endswith(('model-prices.json', 'reverix-prices.json')) for n in names))
-                self.assertTrue(any(n.endswith('dashboard.html') for n in names))
-            self.assertEqual((stale/'model-prices.json').read_text(encoding='utf-8'), 'private marker')
 
     def test_conflicting_second_launcher_stops_before_venv_or_pip(self):
         spec = importlib.util.spec_from_file_location('ocu_installer', Path(__file__).resolve().parents[1]/'install.py')
@@ -171,15 +234,20 @@ class InstallerTests(unittest.TestCase):
                 wheels.mkdir()
                 (wheels / 'opencode_usage-1.2.3-py3-none-any.whl').write_bytes(b'wheel')
                 return tmp
+            def run(args, **kwargs):
+                seen.append('build' if 'wheel' in args else 'install')
+                return SimpleNamespace(returncode=0)
             def verify(wheel):
-                seen.append(wheel.is_file())
+                self.assertTrue(wheel.is_file())
+                seen.append('verify')
             with patch.object(update, 'download_source', side_effect=download), \
                  patch.object(update, 'os', SimpleNamespace(name='posix', environ=os.environ)), \
-                 patch.object(update.subprocess, 'run') as run, \
+                 patch.object(update.subprocess, 'run', side_effect=run), \
                  patch.object(update, 'verify_installation', side_effect=verify), \
-                 patch.object(update, 'clean_workspace', return_value=None), \
-                 patch('opencode_usage.shell.ensure_linux_path'), \
-                 patch.object(update, 'notice'):
-                run.return_value.returncode = 0
-                self.assertTrue(update.install(home, 'overwrite'))
-            self.assertEqual(seen, [True])
+                 patch.object(update, 'clean_workspace') as clean, \
+                 patch('opencode_usage.safety.backup', side_effect=lambda *_: seen.append('backup')) as backup, \
+                 patch('opencode_usage.shell.ensure_linux_path'), patch.object(update, 'notice'):
+                self.assertTrue(update.install(home))
+            backup.assert_called_once_with(home, 'upgrade')
+            clean.assert_not_called()
+            self.assertEqual(seen, ['build', 'backup', 'install', 'verify'])

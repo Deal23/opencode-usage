@@ -18,16 +18,33 @@ class CliSafetyTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.ledger = self.home/'work/ledger.db'
-        self.env = dict(os.environ, HOME=tmp.name, USERPROFILE=tmp.name, TMPDIR=tmp.name,
+        self.env = dict(os.environ, HOME=tmp.name, USERPROFILE=tmp.name, TMPDIR=tmp.name, ZDOTDIR=tmp.name,
                         TEMP=tmp.name, TMP=tmp.name, XDG_DATA_HOME=str(self.home/'xdg'), APPDATA=str(self.home/'appdata'),
                         LOCALAPPDATA=str(self.home/'localappdata'), PYTHONDONTWRITEBYTECODE='1',
                         PYTHONPATH=str(Path(core.__file__).resolve().parents[1]))
 
-    def cli(self, *args, code=0):
-        result = subprocess.run([sys.executable, '-m', 'opencode_usage', *map(str, args)],
-                                cwd=self.home, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8')
+    def cli(self, *args, code=0, entry=('-m', 'opencode_usage'), input_text=''):
+        result = subprocess.run([sys.executable, *entry, *map(str, args)],
+                                cwd=self.home, env=self.env, input=input_text, capture_output=True, encoding='utf-8')
         self.assertEqual(result.returncode, code, result.stderr + result.stdout)
         return result
+
+    def ocu(self, *args, **kwargs):
+        # PyInstaller executes this launcher as a script, not a package module.
+        return self.cli(*args, entry=(Path(core.__file__).with_name('standalone.py'),), **kwargs)
+
+    def test_ocu_without_arguments_opens_menu(self):
+        core.atomic_json(self.home/'.local/share/ocusage/menu-config.json', {'device_name': 'test', 'check_updates': False})
+        self.assertIn('[1] 刷新', self.ocu(input_text='0\n').stdout)
+
+    def test_ocu_arguments_use_cli_without_initializing_workspace(self):
+        self.assertIn('collect', self.ocu('--help').stdout)
+        self.assertEqual(self.ocu('--version').stdout.strip(), f'ocusage {__version__}')
+        listed = json.loads(self.ocu('backup', 'list', '--workspace', self.home, '--json').stdout)
+        self.assertEqual(listed['workspace'], str(self.home))
+        self.assertIn('not-a-command', self.ocu('not-a-command', code=2).stderr)
+        self.assertFalse((self.home/'.local/share/ocusage').exists())
+        self.assertFalse((self.home/'.config/ocusage').exists())
 
     def test_export_rejects_ledger_aliases_and_transaction_files(self):
         core.store([], self.ledger)

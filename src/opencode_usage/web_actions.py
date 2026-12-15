@@ -37,17 +37,15 @@ def settings_from_browser(context, action, data):
         if action == 'install-update':
             if data.get('confirm') is not True:
                 raise ValueError('更新需要确认。')
-            mode = data.get('mode')
-            if mode not in ('overwrite', 'archive'):
-                raise ValueError('请选择覆盖或归档旧文件。')
-            safety.backup(home, 'upgrade')
-            cleanup_result = []
-            if not update.install(home, mode, cleanup_result):
+            if 'mode' in data:
+                raise ValueError('此看板使用旧版更新选项。请刷新报告，或在终端选择 设置 → 更新；不会清理工作目录。')
+            status = update.check(force=True)
+            if status in update.NO_UPGRADE:
+                return {'message': status}
+            if not update.install(home):
                 raise ValueError('更新未完成，请检查终端输出。')
             context.restart_required.set()
-            detail = cleanup_result[0] if cleanup_result else None
-            message = f'旧文件已移至 {detail}，请自行清理。' if isinstance(detail, Path) else str(detail or '更新已完成或准备就绪。')
-            return {'message': message + '请在终端退出 OCU 后重新运行。'}
+            return {'message': '程序更新已完成或准备就绪。请在终端退出 OCU 后重新运行。'}
         if action == 'migrate-workspace':
             from .workspace import migrate
             destination = data.get('path')
@@ -146,7 +144,7 @@ def settings_from_browser(context, action, data):
             from .automation import diagnose
             result = diagnose(home, config)
             labels = {'source': '本机数据库', 'ledger': '历史台账', 'exchange': '交换目录'}
-            return {'message': '；'.join(f"{labels.get(c['name'], c['name'])}：{'正常' if c['ok'] else '异常'}" for c in result['checks'])}
+            return {'message': '；'.join(f"{labels.get(c['name'], c['name'])}：{'已跳过' if c.get('skipped') else '正常' if c['ok'] else '异常'}" for c in result['checks'])}
         if action == 'device-save':
             context.update_device_name(core.DEFAULT_LEDGER, config, device, data.get('name'))
             core.atomic_json(home/'menu-config.json', config)

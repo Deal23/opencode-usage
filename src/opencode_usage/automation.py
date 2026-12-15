@@ -10,7 +10,8 @@ import sys
 from xml.sax.saxutils import escape
 
 from . import core, profiling
-from .interaction import LedgerDiff, configuration, discover, identity, validate_device_name, validate_source
+from .interaction import (LedgerDiff, configuration, discover, identity, local_source_enabled,
+                          validate_device_name, validate_source)
 from .locking import WorkspaceLockBusy, workspace_lock
 from .workspace import state_path, organize_state, inbox, snapshot_files
 
@@ -68,12 +69,15 @@ def diagnose(home, config):
     scale = {field: None for field in SCALE_METRIC_FIELDS}
     with timings.stage('source'):
         try:
-            db = discover(config)
-            if db is None:
-                raise ValueError('未找到数据库；请用 init --db PATH 设置')
-            with core.source_connection(db) as source:
-                core.source_rows(source)
-            checks.append(dict(name='source', ok=True, path=str(db)))
+            if local_source_enabled(config):
+                db = discover(config)
+                if db is None:
+                    raise ValueError('未找到数据库；请用 ocu init --db PATH 设置')
+                with core.source_connection(db) as source:
+                    core.source_rows(source)
+                checks.append(dict(name='source', ok=True, path=str(db)))
+            else:
+                checks.append(dict(name='source', ok=True, skipped=True))
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
             checks.append(dict(name='source', ok=False, error=str(exc)))
     ledger = home/'ledger.db'
@@ -127,7 +131,7 @@ def diagnostic_bundle(home, config):
     from . import __version__
     data = diagnose(home, config)
     safe = dict(version=__version__, python=data['python'], platform=data['platform'],
-        encoding=data['encoding'], checks=[{'name': c['name'], 'ok': c['ok']} for c in data['checks']],
+        encoding=data['encoding'], checks=[{k: c[k] for k in ('name', 'ok', 'skipped') if k in c} for c in data['checks']],
         timings_ms=data.get('timings_ms', {}), scale=data.get('scale', {}))
     last = state_path(home, 'last-sync.json')
     if last.exists():
@@ -262,6 +266,7 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
         timings = profiling.StageTimer(REFRESH_TIMING_STAGES)
     ledger = core.DEFAULT_LEDGER
     config_path = home/'menu-config.json'
+    collect_local = local_source_enabled(config)
     with timings.stage('backup'):
         safety.backup(home, 'refresh')
     errors = []
@@ -275,29 +280,31 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
                 errors.append(f'pricing: {exc}')
                 actions.notice(f'价格同步未完成：{exc}；保留原有价格。', 'warn')
         legacy = Path.home()/'.local/share/opencode/reports/ocstats-ledger.db'
-        if legacy.is_file() and not config.get('legacy_migrated'):
+        if collect_local and legacy.is_file() and not config.get('legacy_migrated'):
             count = dashboard.migrate_legacy(legacy, ledger, device, config['device_name'])
             config['legacy_migrated'] = True
             actions.notice(f'旧台账已合入 {count} 条，原文件保持不变。', 'ok')
-    db, collected, local_sessions = None, False, []
+    db, local_sessions = None, []
+    collected = False if collect_local else None  # A skipped source must not publish a failed heartbeat.
     with timings.stage('collect'):
         try:
             db = discover(config)
-            if db is None and request_input:
-                db = request_input('source', core.DEFAULT_DB)
-            if db is None:
-                raise ValueError('未找到本机数据库，请运行 ocusage init --db PATH')
-            with core.source_connection(db) as source:
-                source.execute('BEGIN')
-                core.collect(source, ledger, device, config['device_name'])
-                collected = True
-                try:
-                    dashboard.refresh_metadata(source, ledger)
-                    from .reporting import report_settings
-                    local_sessions = dashboard.current_sessions(source, report_settings(home))
-                except (ValueError, OSError, sqlite3.Error) as exc:
-                    errors.append(f'collect: 会话信息更新失败：{exc}')
-                    actions.notice(f'用量已保存，但会话信息更新失败：{exc}', 'warn')
+            if db is None and collect_local:
+                db = request_input('source', core.DEFAULT_DB) if request_input else None
+                if db is None:
+                    raise ValueError('未找到本机数据库，请运行 ocu init --db PATH')
+            if db is not None:
+                with core.source_connection(db) as source:
+                    source.execute('BEGIN')
+                    core.collect(source, ledger, device, config['device_name'])
+                    collected = True
+                    try:
+                        dashboard.refresh_metadata(source, ledger)
+                        from .reporting import report_settings
+                        local_sessions = dashboard.current_sessions(source, report_settings(home))
+                    except (ValueError, OSError, sqlite3.Error) as exc:
+                        errors.append(f'collect: 会话信息更新失败：{exc}')
+                        actions.notice(f'用量已保存，但会话信息更新失败：{exc}', 'warn')
         except (ValueError, OSError, sqlite3.Error) as exc:
             errors.append(f'collect: {exc}')
             actions.notice(f'采集未完成：{exc}；仍展示已保存历史。', 'warn')
@@ -363,8 +370,9 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
     config['pending_snapshots'] = config['last_failures'] = failures
     core.atomic_json(config_path, config)
     if not ledger.is_file():
-        actions.notice('尚无可用台账，本次不生成报告或导出。请修复源数据库读取问题后重新刷新。', 'warn')
-        result = dict(ok=False, errors=errors, records=0, at=datetime.now(timezone.utc).isoformat())
+        advice = '请修复源数据库读取问题后重新刷新。' if collect_local else '请先导入快照，或在 设置 → 高级 → 数据源 指定数据库。'
+        actions.notice('尚无可用台账，本次不生成报告或导出。' + advice, 'warn')
+        result = dict(ok=not collect_local and not errors, errors=errors, records=0, at=datetime.now(timezone.utc).isoformat())
         return _finish_refresh(result, home, timings)
     published = None
     if config.get('exchange'):
@@ -377,7 +385,8 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
             except (ValueError, OSError, sqlite3.Error) as exc:
                 errors.append(f'export: {exc}')
                 actions.notice(f'发布失败：{exc}；继续生成本地报告。', 'warn')
-    summary = [f'本机新增 {local_added} 条' if local_added else '本机无新增']
+    local_summary = f'本机新增 {local_added} 条' if local_added else '本机无新增'
+    summary = [local_summary if collect_local else '已按设置跳过本机采集']
     for label, value in (('本机用量更新', local_changed), ('导入新增', added), ('导入用量更新', changed)):
         if value:
             summary.append(f'{label} {value} 条')

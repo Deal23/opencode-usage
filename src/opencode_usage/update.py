@@ -11,6 +11,7 @@ import zipfile
 import zlib
 import os
 import shutil
+from contextlib import ExitStack
 from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
@@ -34,6 +35,10 @@ MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
 MAX_SOURCE_BYTES = 100 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_TREE_ENTRIES = 20000
+UP_TO_DATE = '已是最新版本'
+AHEAD = '本机版本高于远端'
+CHECK_FAILED = '暂无法检查更新 · 本地统计不受影响'
+NO_UPGRADE = (UP_TO_DATE, AHEAD, CHECK_FAILED)
 
 
 @dataclass(frozen=True)
@@ -272,7 +277,7 @@ def check(force=False):
             saved = json.loads(cache.read_text(encoding='utf-8'))
             if not isinstance(saved, dict):
                 raise ValueError('更新缓存格式无效')
-            ttl = 300 if saved.get('message') == '暂无法检查更新 · 本地统计不受影响' else 21600
+            ttl = 300 if saved.get('message') == CHECK_FAILED else 21600
             if saved.get('format') == 2 and saved.get("installed") == __version__ and 0 <= time.time() - saved["at"] < ttl:
                 return saved['message']
         except (OSError, ValueError, KeyError, TypeError):
@@ -286,7 +291,7 @@ def check(force=False):
     try:
         resolution = resolve_update(timeout=2)
     except (OSError, ValueError, HTTPException):
-        return remember('暂无法检查更新 · 本地统计不受影响')
+        return remember(CHECK_FAILED)
     for template in (VERSION_URL, API_VERSION_URL):
         try:
             url = template.format(commit=resolution.commit)
@@ -300,10 +305,10 @@ def check(force=False):
             latest = match[1]
             if version_tuple(latest) > version_tuple(__version__):
                 return remember(f"发现新版本 {latest} · 设置 → 更新程序")
-            return remember('已是最新版本' if version_tuple(latest) == version_tuple(__version__) else '本机版本高于远端')
+            return remember(UP_TO_DATE if version_tuple(latest) == version_tuple(__version__) else AHEAD)
         except (OSError, ValueError, HTTPException):
             continue
-    return remember('暂无法检查更新 · 本地统计不受影响')
+    return remember(CHECK_FAILED)
 
 
 def _archive_layout(archive, expected_root=None):
@@ -542,45 +547,100 @@ def verify_installation(wheel):
         raise OSError('安装后版本校验失败：' + result.stdout.strip())
 
 
+def _publish_windows_pending(pointer, record):
+    """Publish complete bytes on the workspace volume, without replacing a pending update."""
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f'.{pointer.name}-', dir=pointer.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as output:
+            output.write(record)
+            output.flush()
+            os.fsync(output.fileno())
+        if pointer.exists():
+            raise FileExistsError(f'已有待处理的更新，未覆盖 {pointer}')
+        original = temporary.lstat()
+        # Unlike replace(), rename() on Windows refuses a creation racing this check.
+        temporary.rename(pointer)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return original
+
+
+def _remove_pending(pointer, record, original):
+    # Check both the unique stage in the record and the file's identity before unlinking.
+    try:
+        info = pointer.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != len(record) or pointer.read_bytes() != record
+                or not os.path.samestat(original, pointer.lstat())):
+            return False
+        pointer.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _start_windows_worker(package, command, home, mode):
+    # The entrypoint executable may be locked until this process exits. Worker
+    # code and its wheel must outlive the build directory once Popen succeeds.
+    with ExitStack() as rollback:
+        stage = Path(tempfile.mkdtemp(prefix='ocu-install-'))
+        rollback.callback(cleanup_stage, stage)
+        wheel = stage / package.name
+        shutil.copy2(package, wheel)
+        script = stage / 'install.py'
+        script.write_text(WINDOWS_WORKER.replace('__VERIFY_CODE__', repr(VERIFY_CODE)), encoding='utf-8')
+        log = stage / 'update.log'
+        record = json.dumps({'stage': str(stage), 'mode': mode}).encode('utf-8')
+        with log.open('wb') as output:
+            pointer = state_path(home, 'pending-update.json')
+            original = _publish_windows_pending(pointer, record)
+            rollback.callback(_remove_pending, pointer, record, original)
+            subprocess.Popen([sys.executable, str(script), str(os.getpid()), *command, str(wheel)],
+                             stdout=output, stderr=output,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS)
+            rollback.pop_all()  # The detached worker now owns the stage and pending record.
+    notice(f'安装包已准备，退出 OCU 后开始安装。结果日志：{log}')
+    notice(f'如需手动重试："{sys.executable}" -m pip install --force-reinstall "{wheel}"')
+    return True
+
+
 def install(home=None, mode=None, cleanup_result=None):
     if mode is not None and mode not in ('overwrite', 'archive'):
         raise ValueError('请选择覆盖或归档')
     if getattr(sys, 'frozen', False):
         notice('独立可执行版本请下载新版并核对 SHA256SUMS 后替换程序；不会执行 pip 自更新。', 'warn')
         return False
-    command = [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall"]
+    command = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--upgrade", "--force-reinstall"]
     if sys.prefix == sys.base_prefix:
         command.append("--user")
     try:
+        windows = os.name == 'nt'
+        if windows:
+            if home is None:
+                from .core import DEFAULT_LEDGER
+                home = DEFAULT_LEDGER.parent
+            pointer = state_path(home, 'pending-update.json')
+            if pointer.exists():
+                raise ValueError(f'已有待处理的更新，请退出并重启 OCU 查看上次结果；未覆盖 {pointer}')
         # Prefer an existing writable temp root selected by the OS/harness.
         with tempfile.TemporaryDirectory(prefix="ocu-update-") as tmp:
             source = download_source(Path(tmp))
             wheels = Path(tmp) / "wheels"
-            build = subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "--retries", "2", "--timeout", "15", "--wheel-dir", str(wheels), str(source)], check=False)
+            build = subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-deps", "--retries", "2", "--timeout", "15", "--wheel-dir", str(wheels), str(source)], check=False)
             if build.returncode:
                 notice("构建失败，尚未替换已安装的 OCU。", "error")
                 return False
             packages = list(wheels.glob("opencode_usage-*.whl"))
             if len(packages) != 1:
                 raise ValueError("未生成唯一的 OCU 安装包")
-            if os.name == 'nt':
-                # The entrypoint executable may be locked until this process exits.
-                # Worker code is independent of the package being replaced.
-                stage = Path(tempfile.mkdtemp(prefix='ocu-install-'))
-                wheel = stage/packages[0].name
-                shutil.copy2(packages[0], wheel)
-                script = stage/'install.py'
-                script.write_text(WINDOWS_WORKER.replace('__VERIFY_CODE__', repr(VERIFY_CODE)), encoding='utf-8')
-                log = stage/'update.log'
-                from .core import DEFAULT_LEDGER, atomic_json
-                atomic_json(state_path(DEFAULT_LEDGER.parent, 'pending-update.json'), {'stage': str(stage), 'mode': mode})
-                with log.open('wb') as output:
-                    subprocess.Popen([sys.executable, str(script), str(os.getpid()),
-                                      *command, str(wheel)], stdout=output, stderr=output,
-                                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS)
-                notice(f'安装包已准备，退出 OCU 后开始安装。结果日志：{log}')
-                notice(f'如需手动重试："{sys.executable}" -m pip install --force-reinstall "{wheel}"')
-                return True
+            if home is not None:
+                # Keep one pre-upgrade recovery point, only once there is a wheel to install.
+                from .safety import backup
+                backup(home, 'upgrade')
+            if windows:
+                return _start_windows_worker(packages[0], command, home, mode)
             result = subprocess.run(command + ["--no-index", "--no-deps", str(packages[0])], check=False)
             if result.returncode:
                 notice("安装失败，请检查输出或下载源码运行 install.py；台账未清空。", "error")
@@ -616,7 +676,9 @@ def previous_result(home):
     if not pointer.exists():
         return
     try:
-        pending = json.loads(pointer.read_text(encoding='utf-8'))
+        original = pointer.lstat()
+        record = pointer.read_bytes()
+        pending = json.loads(record.decode('utf-8'))
         if not isinstance(pending, dict) or not isinstance(pending.get('stage'), str) or not pending['stage'].strip():
             raise ValueError('待安装状态格式无效')
         stage = Path(pending['stage'])
@@ -631,28 +693,31 @@ def previous_result(home):
         if not re.fullmatch(r'-?\d+', code):
             raise ValueError('上次更新结果格式无效')
         notice('上次更新已成功完成。' if code == '0' else f'上次更新失败（{code}），可重新安装；日志：{stage / "update.log"}', 'ok' if code == '0' else 'error')
+        if mode:
+            notice('工作目录已保留，未执行旧版更新设置中的覆盖或归档。')
+        if not _remove_pending(pointer, record, original):
+            raise ValueError('待安装状态已变更，未删除')
         if code == '0':
-            if mode:
-                archived = clean_workspace(home, mode)
-                if archived:
-                    notice(f'旧文件已移至 {archived}，请自行清理。', 'warn')
             cleanup_stage(stage)
-        pointer.unlink()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         notice(f'无法确认上次更新结果：{exc}，已保留待安装状态以便检查。', 'warn')
 
 
 def cleanup_stage(stage):
-    """Remove only recognized successful installer artifacts from the OS temp root."""
+    """Remove only recognized installer artifacts after success or before worker launch."""
+    from .safety import _redirects_path  # Also recognizes Windows junctions on Python 3.9.
     stage = Path(stage)
-    if stage.is_symlink() or stage.parent.resolve() != Path(tempfile.gettempdir()).resolve() or not stage.name.startswith('ocu-install-'):
+    if not stage.is_absolute() or not stage.name.startswith('ocu-install-'):
         return
     try:
+        info = stage.lstat()
+        if _redirects_path(info) or not stat.S_ISDIR(info.st_mode) or stage.parent.resolve() != Path(tempfile.gettempdir()).resolve():
+            return
         for item in stage.iterdir():
-            if item.is_symlink() or not item.is_file():
-                continue
             if item.name in {'install.py', 'update.log', 'result.txt'} or (item.name.startswith('opencode_usage-') and item.name.endswith('.whl')):
-                item.unlink()
+                info = item.lstat()
+                if stat.S_ISREG(info.st_mode) and not _redirects_path(info):
+                    item.unlink()
         stage.rmdir()
     except OSError:
         pass

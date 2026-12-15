@@ -101,6 +101,72 @@ class UsageTests(unittest.TestCase):
         output.flush()
         self.assertIn('已保存', raw.getvalue().decode('gbk'))
 
+    def test_first_run_decline_skips_local_source_until_a_path_is_chosen(self):
+        import io
+        from opencode_usage import actions, automation, dashboard, interaction, menu
+        home = self.dir/'workspace'
+        ledger = home/'ledger.db'
+        ocusage.atomic_json(home/'menu-config.json', {'check_updates': False})
+        with patch.object(ocusage, 'DEFAULT_LEDGER', ledger), patch.object(ocusage, 'DEFAULT_DB', self.db), \
+             patch.object(Path, 'home', return_value=self.dir), patch.dict('os.environ', XDG_DATA_HOME=str(self.dir)), \
+             patch('sys.stdin.isatty', return_value=True), patch('sys.stdout', io.StringIO()), \
+             patch.object(menu, 'ensure_linux_path'), patch.object(menu, 'setup_exchange') as exchange:
+            with patch.object(menu, 'prompt', side_effect=['Test', 'n', '1', '0']):
+                menu._main()
+            exchange.assert_not_called()
+            config = interaction.configuration(home)
+            self.assertIsNone(interaction.discover(config))
+            self.assertFalse(ledger.exists())
+            self.assertEqual(automation.diagnose(home, config)['checks'], [{'name': 'source', 'ok': True, 'skipped': True}])
+
+            remote = self.dir/'remote.db'
+            ocusage.store([dict(zip(ocusage.FIELDS, ('remote-only', 's', 1000, 'p', 'm', 3, 0, 0, 0, 0, 0)))], remote)
+            ocusage.export(remote, 'remote', home/'imports'/'remote.snapshot.json')
+            result = automation.refresh(config, 'test', home, open_report=False)
+            self.assertTrue(result['ok'], result['errors'])
+            self.assertEqual(set(interaction.state(ledger)), {'remote-only'})
+            with patch.object(dashboard, 'current_sessions', wraps=dashboard.current_sessions) as sessions:
+                actions.generate_report('test', open_report=False)
+                self.assertIsNone(sessions.call_args.args[0])
+            with patch.object(menu, 'prompt', return_value=str(self.db)):
+                menu.settings_action(home, config, 'test', '5')
+            self.assertEqual(interaction.discover(interaction.configuration(home)), self.db.resolve())
+            self.assertTrue(automation.refresh(config, 'test', home, open_report=False)['ok'])
+            self.assertEqual(set(interaction.state(ledger)), {'remote-only', 'm'})
+
+    def test_first_run_uses_a_typed_source_instead_of_the_suggestion(self):
+        import io
+        from opencode_usage import interaction, menu
+        # Separate valid sources so a silent fallback would also appear to work.
+        suggested = self.dir/'suggested.db'
+        suggested.write_bytes(self.db.read_bytes())
+        for name, answer in (('selected', str(self.db)), ('invalid', str(self.dir/'absent.db'))):
+            home = self.dir/name
+            ocusage.atomic_json(home/'menu-config.json', {'check_updates': False})
+            with self.subTest(name=name), patch.object(ocusage, 'DEFAULT_LEDGER', home/'ledger.db'), \
+                 patch.object(ocusage, 'DEFAULT_DB', suggested), patch.object(Path, 'home', return_value=self.dir), \
+                 patch.dict('os.environ', XDG_DATA_HOME=str(self.dir)), patch('sys.stdin.isatty', return_value=True), \
+                 patch.object(menu, 'ensure_linux_path'), patch('sys.stdout', io.StringIO()), \
+                 patch.object(menu, 'prompt', side_effect=['Test', answer, '0']):
+                menu._main()
+                selected = interaction.discover(interaction.configuration(home))
+                self.assertEqual(selected, self.db.resolve() if name == 'selected' else None)
+                self.assertFalse((home/'ledger.db').exists())
+
+    def test_program_update_only_prompts_once_for_an_offered_update(self):
+        from opencode_usage import menu, update
+        for status, answer, installed in ((update.UP_TO_DATE, '', False), (update.CHECK_FAILED, '', False),
+                                           ('发现新版本 99.0.0', '', False), ('发现新版本 99.0.0', 'y', True)):
+            with self.subTest(status=status, answer=answer), patch.object(update, 'check', return_value=status), \
+                 patch.object(menu, 'notice'), patch.object(menu, 'prompt', return_value=answer) as ask, \
+                 patch.object(update, 'install', return_value=True) as install:
+                self.assertEqual(menu.settings_action(self.dir, {}, 'test', '4'), installed)
+                self.assertEqual(ask.call_count, int(status.startswith('发现新版本')))
+                if installed:
+                    install.assert_called_once_with(self.dir)
+                else:
+                    install.assert_not_called()
+
     def test_explicit_missing_database_never_falls_back(self):
         from opencode_usage.interaction import discover
         with self.assertRaisesRegex(ValueError, '不会自动切换'):
@@ -379,10 +445,12 @@ class UsageTests(unittest.TestCase):
 
     def test_update_failure_does_not_claim_success(self):
         from opencode_usage import update
-        with patch.object(update, "download_source", return_value=self.dir), patch.object(update.subprocess, "run") as run:
+        with patch.object(update, "download_source", return_value=self.dir), patch.object(update.subprocess, "run") as run, \
+             patch('opencode_usage.safety.backup') as backup:
             run.return_value.returncode = 1
-            self.assertFalse(update.install())
+            self.assertFalse(update.install(self.dir))
             self.assertIn("wheel", run.call_args.args[0])
+            backup.assert_not_called()
 
     def test_failed_update_check_retries_after_five_minutes(self):
         from opencode_usage import update

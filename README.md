@@ -1,6 +1,6 @@
 # OpenCode Usage
 
-[![测试状态](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml) · 当前版本 **0.2.10** · Python 3.9+ · Windows / macOS / Linux
+[![测试状态](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Deal23/opencode-usage/actions/workflows/tests.yml) · 当前版本 **0.2.11** · Python 3.9+ · Windows / macOS / Linux
 
 OpenCode Usage（OCU）在本地汇总 OpenCode 的使用记录，可在终端或浏览器中查看各设备、模型和会话的 Token 用量与参考费用。运行时仅依赖 Python 标准库。
 
@@ -20,7 +20,9 @@ OpenCode Usage（OCU）在本地汇总 OpenCode 的使用记录，可在终端�
 1. [下载源码 ZIP](https://github.com/Deal23/opencode-usage/archive/refs/heads/main.zip) 并解压，在 `install.py` 所在目录运行安装命令：
    - **macOS / Linux**：`python3 install.py`
    - **Windows**：`py -3 install.py`
-2. 在新终端运行 `ocu`，选择 `1` 刷新数据，再选择 `v`（网页看板）或 `t`（终端报告）。
+2. 在新终端运行 `ocu`，按提示选择本机数据库。选 `1` 刷新，再选 `v` 看网页或 `t` 看终端报告。只用一台设备不必设置同步。
+
+`ocu --help` 查看命令，已有 `ocusage` 脚本仍可使用。需要升级时，选 **设置 → 更新**，只替换程序，不清理工作目录。
 
 ## 看板预览
 

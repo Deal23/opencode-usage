@@ -354,7 +354,7 @@ def report(paths, dest, include_csv=False):
     """Use the same report engine and effective pricing inputs as the interactive workflow."""
     from . import dashboard
     from .reference_costs import refresh as refresh_costs
-    from .reporting import opencode_providers, stage_report_settings
+    from .reporting import stage_report_settings
     dest = Path(dest).expanduser()
     paths = [Path(path).expanduser() for path in paths]
     outputs = [dest, dest.with_suffix('.md'), dest.with_suffix('.txt')]
@@ -382,11 +382,7 @@ def report(paths, dest, include_csv=False):
                 sessions=[s for s in data.get('sessions', []) if s['session_id'] in sids])
             merge_snapshot(filtered, ledger, data.get('device_name'))
         settings = stage_report_settings(workspace, Path(folder))
-        try:
-            providers = opencode_providers()
-        except (OSError, ValueError):
-            providers = {}
-        refresh_costs(ledger, workspace, settings, providers)
+        refresh_costs(ledger, workspace, settings)
         dashboard.render(ledger, dest, include_csv=include_csv, warnings=[f'存在 {len(conflicts)} 条消息冲突，已从本报告排除；请核对源快照。'] if conflicts else [])
     return len(rows), conflicts
 

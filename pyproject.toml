@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opencode-usage"
-version = "0.2.10"
+version = "0.2.11"
 description = "Local-first OpenCode usage tracking and snapshot visualization"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -25,7 +25,7 @@ Repository = "https://github.com/Deal23/opencode-usage"
 Issues = "https://github.com/Deal23/opencode-usage/issues"
 
 [project.scripts]
-ocu = "opencode_usage.menu:main"
+ocu = "opencode_usage.standalone:main"
 ocusage = "opencode_usage.core:main"
 
 [tool.setuptools.packages.find]

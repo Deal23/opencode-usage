@@ -1,12 +1,14 @@
+from contextlib import contextmanager, ExitStack
 from http.client import HTTPException
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from opencode_usage import update
+from opencode_usage import core, update
 from opencode_usage.update import cleanup_stage, clean_workspace
 
 
@@ -27,6 +29,16 @@ class UpdateCleanupTests(unittest.TestCase):
             (stage / 'result.txt').write_text('data')
             cleanup_stage(stage)
             self.assertTrue((stage / 'result.txt').exists())
+
+    def test_redirected_stage_is_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('tempfile.tempdir', tmp):
+            stage = Path(tmp) / 'ocu-install-test'
+            stage.mkdir()
+            log = stage / 'update.log'
+            log.write_bytes(b'keep')
+            with patch('opencode_usage.safety._redirects_path', return_value=True):
+                cleanup_stage(stage)
+            self.assertEqual(log.read_bytes(), b'keep')
 
     def test_workspace_overwrite_preserves_data_and_removes_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,6 +164,27 @@ class UpdateCleanupTests(unittest.TestCase):
                     self.assertTrue((home / name).is_file(), name)
                 self.assertFalse((home / 'reports').exists())
 
+    def test_successful_legacy_pending_consumes_stage_but_preserves_workspace(self):
+        for mode in ('overwrite', 'archive'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, patch('tempfile.tempdir', tmp):
+                home = Path(tmp) / 'workspace'
+                (home / 'reports').mkdir(parents=True)
+                report = home / 'reports/user.txt'
+                report.write_bytes(b'user report')
+                stage = Path(tmp) / 'ocu-install-old'
+                stage.mkdir()
+                (stage / 'result.txt').write_bytes(b'0')
+                pointer = home / 'pending-update.json'
+                pointer.write_text(json.dumps({'stage': str(stage), 'mode': mode}), encoding='utf-8')
+                with patch('sys.stdout', io.StringIO()) as output:
+                    update.previous_result(home)
+                self.assertIn('成功', output.getvalue())
+                self.assertIn('工作目录已保留', output.getvalue())
+                self.assertEqual(report.read_bytes(), b'user report')
+                self.assertFalse((home / 'backups').exists())
+                self.assertFalse(pointer.exists())
+                self.assertFalse(stage.exists())
+
     def test_malformed_pending_update_is_reported_and_preserved(self):
         for value in ([], {'stage': ''}, {'stage': 3}, {'stage': '/tmp/stage', 'mode': 'delete'}):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
@@ -178,7 +211,7 @@ class UpdateCleanupTests(unittest.TestCase):
 
     def test_http_exceptions_are_nonfatal_for_version_checks(self):
         with tempfile.TemporaryDirectory() as tmp, \
-             patch('opencode_usage.core.DEFAULT_LEDGER', Path(tmp) / 'ledger.db'), \
+             patch.dict(vars(core), DEFAULT_LEDGER=Path(tmp) / 'ledger.db'), \
              patch.object(update, 'urlopen', side_effect=HTTPException('bad response')):
             self.assertIn('暂无法检查更新', update.check(force=True))
 
@@ -186,3 +219,148 @@ class UpdateCleanupTests(unittest.TestCase):
         for value in (None, 1, [], '1.2', '1.2.3-beta'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 update.version_tuple(value)
+
+
+class WindowsWorkerTests(unittest.TestCase):
+    wheel = 'opencode_usage-test.whl'
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.home = self.root / 'workspace'
+        self.home.mkdir()
+        self.pointer = self.home / '.state/pending-update.json'
+        stack.enter_context(patch('tempfile.tempdir', str(self.root)))
+        stack.enter_context(patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root)))
+        stack.enter_context(patch.dict(vars(core), DEFAULT_LEDGER=self.root / 'default/ledger.db'))
+        # Select only the updater's Windows branch, not pathlib's path flavour.
+        stack.enter_context(patch.object(update, 'os', wraps=os)).name = 'nt'
+        for flag in ('CREATE_NEW_PROCESS_GROUP', 'DETACHED_PROCESS'):
+            stack.enter_context(patch.object(update.subprocess, flag, 0, create=True))
+        self.popen = stack.enter_context(patch.object(update.subprocess, 'Popen'))
+        stack.enter_context(patch.object(update.subprocess, 'run')).return_value.returncode = 0
+        self.output = stack.enter_context(patch('sys.stdout', io.StringIO()))
+
+        def built_package(tmp):
+            (tmp / 'wheels').mkdir()
+            (tmp / 'wheels' / self.wheel).write_bytes(b'wheel')
+            return tmp
+
+        self.download = stack.enter_context(patch.object(update, 'download_source', side_effect=built_package))
+
+    def test_preparation_errors_remove_partial_files(self):
+        def fail_copy(source, dest):
+            dest.write_bytes(b'partial')
+            raise OSError('copy failed')
+
+        def fail_script(path, *args, **kwargs):
+            path.write_bytes(b'partial')
+            raise OSError('script failed')
+
+        for message, fault in (
+                ('copy failed', patch.object(update.shutil, 'copy2', fail_copy)),
+                ('script failed', patch.object(Path, 'write_text', fail_script)),
+                ('marker failed', patch.object(update.os, 'fsync', side_effect=OSError('marker failed')))):
+            with self.subTest(message=message), fault:
+                self.assertFalse(update.install(self.home))
+                self.assertIn(message, self.output.getvalue())
+                self.popen.assert_not_called()
+                self.assertFalse(list(self.root.glob('ocu-install-*')))
+                self.assertFalse(list(self.home.rglob('*pending-update*')))
+
+    def test_popen_error_removes_only_our_files_and_marker(self):
+        other = self.root / 'ocu-install-previous'
+        other.mkdir()
+        (other / 'update.log').write_bytes(b'other log')
+        other_record = json.dumps({'stage': str(other), 'mode': None}).encode()
+        for replaced in (False, True):
+            def fail(cmd, **kwargs):
+                stage = Path(cmd[1]).parent
+                self.assertEqual(json.loads(self.pointer.read_bytes())['stage'], str(stage))
+                if replaced:
+                    self.pointer.write_bytes(other_record)
+                    (stage / 'unknown').write_bytes(b'keep')
+                raise OSError('Popen failed')
+
+            with self.subTest(replaced=replaced):
+                self.popen.side_effect = fail
+                self.assertFalse(update.install(self.home))
+                self.assertIn('Popen failed', self.output.getvalue())
+                stage = Path(self.popen.call_args.args[0][1]).parent
+                if replaced:
+                    self.assertEqual(self.pointer.read_bytes(), other_record)
+                    self.assertEqual(list(stage.iterdir()), [stage / 'unknown'])
+                    self.assertEqual((stage / 'unknown').read_bytes(), b'keep')
+                else:
+                    self.assertFalse(self.pointer.exists())
+                    self.assertFalse(stage.exists())
+                self.assertEqual((other / 'update.log').read_bytes(), b'other log')
+
+    def test_existing_and_concurrently_published_pending_records_are_not_replaced(self):
+        other = self.root / 'ocu-install-pending'
+        other.mkdir()
+        record = json.dumps({'stage': str(other)}).encode()
+        with patch.object(update.os, 'fsync', side_effect=lambda fd: self.pointer.write_bytes(record)):
+            self.assertFalse(update.install(self.home))  # A pointer appeared during preparation.
+        self.download.reset_mock()
+        self.assertFalse(update.install(self.home))  # Already pending at entry: no download either.
+        self.download.assert_not_called()
+        self.popen.assert_not_called()
+        self.assertEqual(self.pointer.read_bytes(), record)
+        self.assertEqual(list(self.root.glob('ocu-install-*')), [other])
+        self.assertEqual(list(self.pointer.parent.iterdir()), [self.pointer])
+
+    def test_log_close_error_after_popen_does_not_undo_handoff(self):
+        original_open = Path.open
+
+        @contextmanager
+        def close_error(path, *args, **kwargs):
+            with original_open(path, *args, **kwargs) as stream:
+                yield stream
+            if path.name == 'update.log':
+                raise OSError('parent log close failed')
+
+        with patch.object(Path, 'open', close_error):
+            update.install(self.home)
+        self.popen.assert_called_once()
+        self.assertIn('parent log close failed', self.output.getvalue())
+        stage = Path(json.loads(self.pointer.read_bytes())['stage'])
+        self.assertEqual({p.name for p in stage.iterdir()}, {self.wheel, 'install.py', 'update.log'})
+
+    def test_result_consumer_does_not_unlink_a_replacement(self):
+        self.assertTrue(update.install(self.home))
+        stage = Path(json.loads(self.pointer.read_bytes())['stage'])
+        (stage / 'result.txt').write_bytes(b'0')
+        other = self.root / 'ocu-install-previous'
+        other.mkdir()
+        replacement = json.dumps({'stage': str(other), 'mode': None}).encode()
+
+        def switch_on_success(message, kind):
+            if kind == 'ok':
+                self.pointer.write_bytes(replacement)
+
+        with patch.object(update, 'notice', side_effect=switch_on_success):
+            update.previous_result(self.home)
+        self.assertEqual(self.pointer.read_bytes(), replacement)
+
+    def test_launched_worker_keeps_stage_until_result_and_preserves_failure_diagnostics(self):
+        for code in ('0', '7'):
+            with self.subTest(code=code):
+                self.assertTrue(update.install(self.home))
+                record = self.pointer.read_bytes()
+                stage = Path(json.loads(record)['stage'])
+                update.previous_result(self.home)  # No result yet; worker may still need everything.
+                self.assertEqual(self.pointer.read_bytes(), record)
+                self.assertEqual({p.name for p in stage.iterdir()}, {self.wheel, 'install.py', 'update.log'})
+                log = stage / 'update.log'
+                log.write_bytes(b'worker output')
+                (stage / 'result.txt').write_text(code, encoding='utf-8')
+                update.previous_result(self.home)
+                self.assertFalse(self.pointer.exists())
+                if code == '0':
+                    self.assertFalse(stage.exists())
+                else:
+                    self.assertIn(f'上次更新失败（{code}），可重新安装；日志：{log}', self.output.getvalue())
+                    self.assertEqual(log.read_bytes(), b'worker output')
+                    self.assertEqual({p.name for p in stage.iterdir()}, {self.wheel, 'install.py', 'update.log', 'result.txt'})

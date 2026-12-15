@@ -9,7 +9,7 @@ from . import core
 from . import __version__, update
 from .shell import ensure_linux_path
 from .terminal import menu, notice, prompt, paint
-from .interaction import (compression_enabled, configuration, discover, identity,
+from .interaction import (compression_enabled, configuration, discover, identity, local_source_enabled,
                           save_backup_compression, state, update_device_name, validate_source)
 from .sync import import_snapshot
 from .actions import show_report
@@ -226,7 +226,8 @@ def diagnostics(home, config):
               'exchange': ('快照交换目录', '检查目录是否存在且可写')}
     for check in result['checks']:
         label, advice = labels[check['name']]
-        notice(f"{label}：{'正常' if check['ok'] else '异常 · ' + advice}", 'ok' if check['ok'] else 'warn')
+        status = '已跳过' if check.get('skipped') else '正常' if check['ok'] else '异常 · ' + advice
+        notice(f'{label}：{status}', 'ok' if check['ok'] else 'warn')
     if not any(check['name'] == 'ledger' for check in result['checks']):
         notice('历史台账：尚未建立，首次刷新或导入后生成。')
     scale = result.get('scale') or {}
@@ -275,14 +276,15 @@ def settings_action(home, config, device, setting):
                     notice(f'已切换：{target}；旧目录保留，请重新运行 ocu。', 'ok')
                     return True
             elif setting == '4':
-                notice(update.check(force=True))
-                mode = prompt('更新旧文件：[1] 覆盖删除  [2] 移入 backups  [0] 取消：').strip()
-                if mode in ('1', '2') and prompt('除台账、设备、价格、配置及 backups 外，工作目录内容都将处理，继续？[y/N]：').strip().lower() == 'y':
-                    safety.backup(home, 'upgrade')
-                    if update.install(home, 'overwrite' if mode == '1' else 'archive'):
-                        return True
+                status = update.check(force=True)
+                notice(status)
+                if status in update.NO_UPGRADE:
+                    return False
+                if prompt('只更新程序，不清理工作目录；台账按原策略备份。继续？[y/N]：').strip().lower() == 'y':
+                    return update.install(home)
             elif setting == '5':
-                db = ask_path('本机 OpenCode 数据库', config.get('db', core.DEFAULT_DB))
+                default = config.get('db', core.DEFAULT_DB) if local_source_enabled(config) else None
+                db = ask_path('本机 OpenCode 数据库', default)
                 config['db'] = str(validate_source(db, schema=False))
             elif setting == '7':
                 compressed = compression_enabled(config, 'compress_backups')
@@ -700,7 +702,7 @@ def _main():
         if config.get('check_updates', True):
             notice('正在检查版本…')
         status = update.check() if config.get('check_updates', True) else ''
-        if status in ('已是最新版本', '本机版本高于远端'):
+        if status in (update.UP_TO_DATE, update.AHEAD):
             status = ''
         if not config.get("device_name"):
             notice('首次设置：本机独立保存台账，多设备只交换快照；可随时在设置中修改。')
@@ -710,14 +712,21 @@ def _main():
                     found = discover(config)
                     if found:
                         notice(f'发现数据库：{found}')
-                        if prompt('使用此数据库？[Y/n]：').strip().lower() != 'n':
+                        choice = prompt('回车使用此数据库，输入其他数据库路径，或 n 暂不采集：').strip()
+                        if choice.lower() in ('', 'y', 'yes'):
                             config['db'] = str(found)
+                        else:
+                            config.pop('db', None)
+                            config['auto_discover_db'] = False
+                            if choice.lower() in ('n', 'no'):
+                                notice('已跳过本机采集。可导入快照，或在 设置 → 高级 → 数据源 选择数据库。')
+                            else:
+                                config['db'] = str(validate_source(choice, schema=False))
                     else:
                         notice('暂未发现数据库，首次刷新时可指定；也可只导入其他设备快照。', 'warn')
-                    setup_exchange(home, config)
                 except (ValueError, OSError, sqlite3.Error) as exc:
-                    notice(f'可稍后在设置中完成：{exc}', 'warn')
-                notice(f"设备：{config['device_name']} · 工作目录：{home} · 交换：{config.get('exchange', '未启用')}")
+                    notice(f'数据源未设置成功：{exc}；可在 设置 → 高级 → 数据源 重新选择。', 'warn')
+                notice(f"设备：{config['device_name']} · 工作目录：{home} · 交换：{config.get('exchange') or '未启用（数据 → 同步设置）'}")
             core.atomic_json(config_path, config)
         home.mkdir(parents=True, exist_ok=True)
         from .reporting import initialize_prices

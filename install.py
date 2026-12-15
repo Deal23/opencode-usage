@@ -152,7 +152,7 @@ def main():
         print(f"已锁定更新提交：{commit}")
     if not python.exists():
         venv.EnvBuilder(with_pip=True).create(app)
-    subprocess.run([str(python), "-m", "pip", "install", "--upgrade", "--force-reinstall", str(source)], check=True)
+    subprocess.run([str(python), "-m", "pip", "install", "--no-cache-dir", "--upgrade", "--force-reinstall", str(source)], check=True)
     commands.mkdir(parents=True, exist_ok=True)
     for name in ("ocu", "ocusage"):
         target = commands / (name + ".cmd" if windows else name)

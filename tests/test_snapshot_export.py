@@ -135,7 +135,7 @@ class SnapshotExportTests(unittest.TestCase):
                 self.assertFalse(third['export_reused'])  # Same row count, different metadata.
                 latest = Path(third['export'])
                 self.assertEqual(core.read_snapshot(latest)['sessions'][0]['title'], 'new title')
-                self.assertEqual(set(folder.iterdir()), {first, latest})
+                self.assertEqual(set(folder.resolve().iterdir()), {first, latest})
                 self.assertEqual(first.read_bytes(), before[0])
                 config['exchange'] = str(folder)
                 with self.assertRaisesRegex(ValueError, '交换目录'):
@@ -145,7 +145,7 @@ class SnapshotExportTests(unittest.TestCase):
                 moved = actions.auto_export(home, ledger, 'local', config)
                 self.assertFalse(moved['export_reused'])
                 self.assertEqual(Path(moved['export']).parent, (home/'exports').resolve())
-                self.assertEqual(set(folder.iterdir()), {first, latest})
+                self.assertEqual(set(folder.resolve().iterdir()), {first, latest})
 
     def test_modified_or_missing_auto_export_is_never_reused_or_pruned(self):
         with TemporaryDirectory() as tmp, patch.object(actions, 'notice'):

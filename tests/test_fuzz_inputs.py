@@ -532,7 +532,9 @@ class ReportServerRequestFuzzTests(unittest.TestCase):
             try:
                 connection.request("POST", path, body=body, headers=headers)
                 response = connection.getresponse()
-                return response.status, response.read()
+                payload = response.read()
+                self.assertEqual(response.getheader("Content-Length"), str(len(payload)))
+                return response.status, payload
             except (ConnectionResetError, http.client.RemoteDisconnected) as exc:
                 last_error = exc
             finally:

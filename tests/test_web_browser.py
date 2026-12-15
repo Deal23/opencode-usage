@@ -31,35 +31,165 @@ def _chromium_browser(*, home=None):
             yield browser
 
 
-def _project_report(home, *, beta_project='/beta/app', device_name=None):
-    def message(sid, day, model, tokens, provider='demo'):
-        ms = int(datetime(2024, 5, day, tzinfo=timezone.utc).timestamp() * 1000)
-        return dict(message_id=f'{sid}-{day}-{provider}', session_id=sid, created_ms=ms, provider=provider,
-                    model=model, input=tokens, output=0, reasoning=0, cache_read=0, cache_write=0, cost=0)
+def _message(sid, day, model, tokens, provider='demo', *, mid=None, hour=0):
+    ms = int(datetime(2024, 5, day, hour, tzinfo=timezone.utc).timestamp() * 1000)
+    return dict(message_id=mid or f'{sid}-{day}-{provider}', session_id=sid, created_ms=ms, provider=provider,
+                model=model, input=tokens, output=0, reasoning=0, cache_read=0, cache_write=0, cost=0)
 
+
+def _offline_report(home, rows, sessions, sources, local_sessions=()):
     ledger, report = home/'ledger.db', home/'report.html'
     core.atomic_json(home/'report-settings.json', {'timezone_offset': 0, 'free_providers': ['demo']})
-    # The latest seven days are May 8–14; both apps used the retired model in the prior week.
-    rows = [message('alpha', 14, 'active', 73), message('draft', 7, 'retired', 37),
-            message('beta', 14, 'retired', 7000), message('beta', 7, 'retired', 9000),
-            message('loose', 14, 'unassigned', 5), message('alpha', 14, 'active', 8000, 'other')]
-    sources = {r['message_id']: [{'id': 'beta-device', 'name': device_name}] for r in rows
-               if device_name and r['session_id'] == 'beta'}
     core.store(rows, ledger, sources)
     with closing(sqlite3.connect(ledger)) as db, db:
         dashboard.metadata_schema(db)
-        db.executemany('INSERT INTO session_meta(session_id,title,project) VALUES (?,?,?)', [
-            ('alpha', 'Alpha rollout', '/alpha/app'), ('draft', 'Alpha prototype', '/alpha/app'),
-            ('beta', 'Beta outlier', beta_project), ('loose', 'No recorded path', None)])
+        db.executemany('INSERT INTO session_meta(session_id,title,project) VALUES (?,?,?)', sessions)
+    with patch.object(Path, 'home', return_value=home):
+        dashboard.render(ledger, report, local_sessions=list(local_sessions))
+    return report
+
+
+def _project_report(home, *, beta_project='/beta/app', device_name=None):
+    # The latest seven days are May 8–14; both apps used the retired model in the prior week.
+    rows = [_message('alpha', 14, 'active', 73), _message('draft', 7, 'retired', 37),
+            _message('beta', 14, 'retired', 7000), _message('beta', 7, 'retired', 9000),
+            _message('loose', 14, 'unassigned', 5), _message('alpha', 14, 'active', 8000, 'other')]
+    sources = {r['message_id']: [{'id': 'beta-device', 'name': device_name}] for r in rows
+               if device_name and r['session_id'] == 'beta'}
+    sessions = [('alpha', 'Alpha rollout', '/alpha/app'), ('draft', 'Alpha prototype', '/alpha/app'),
+                ('beta', 'Beta outlier', beta_project), ('loose', 'No recorded path', None)]
     local = {'会话ID': 'local', '会话标题': 'Local scratchpad', '目录': beta_project, '模型': 'other/offline',
              '总token': 11, '已记录花费CNY': 0, '状态': '未归档', '最近更新北京时间': '2024-05-01 08:00'}
-    with patch.object(Path, 'home', return_value=home):
-        dashboard.render(ledger, report, local_sessions=[local])
-    return report
+    return _offline_report(home, rows, sessions, sources, [local])
+
+
+@contextmanager
+def _drilldown_page():
+    rows = [_message('flight-copy', 14, 'freight', n, 'unpriced', mid=f'batch-{n:03}') for n in range(103, 0, -1)]
+    rows += [_message('flight', 14, 'beacon', 80, mid='batch-free'),
+             _message('flight', 14, 'beacon', 3, 'unpriced', mid='later', hour=12),
+             _message('flight', 13, 'beacon', 2, mid='previous'),
+             dict(_message('flight-copy', 15, 'freight', 1, 'unpriced', mid='batch-priced'), cost=1)]
+    sources = {r['message_id']: [{'id': 'dock', 'name': 'Sample dock'}] for r in rows}
+    # Off-device: one exact (session, date, hour) collision and a different highest-use day.
+    rows += [_message('flight', 14, 'beacon', 900, 'unpriced', mid='batch-away'),
+             _message('flight-copy', 13, 'freight', 10000, 'unpriced', mid='away-peak')]
+    sessions = [(sid, 'Parallel survey', '/sample/dock') for sid in ('flight', 'flight-copy')]
+    with TemporaryDirectory() as folder, _chromium_browser(home=folder) as browser, browser.new_context(offline=True) as context:
+        page = context.new_page()
+        page.goto(_offline_report(Path(folder), rows, sessions, sources).resolve().as_uri())
+        page.locator('#gdevice').select_option('dock')
+        yield page
+
+
+def _enter_flight_scope(page, trigger):
+    trigger.press('Enter')
+    dialog = page.locator('#activity-dialog')
+    detail = dialog.locator('#activity-day-detail')
+    expect(detail.locator('button[data-session]').filter(has_text='Parallel survey')).to_have_count(2)
+    # Choose by its model contribution, not the shared title or button order.
+    detail.get_by_role('row').filter(has_text='beacon').locator('button[data-session]').press('Enter')
+    expect(dialog).to_be_hidden()
+    expect(page.locator('details#message-details #message-scope-clear')).to_be_focused()
+
+
+def _export_messages(page):
+    with page.expect_download() as download:
+        page.locator('#export-filtered').click()
+    with Path(download.value.path()).open(encoding='utf-8-sig', newline='') as stream:
+        return list(csv.DictReader(stream))
 
 
 @unittest.skipUnless(sync_playwright, 'Playwright is optional')
 class BrowserIntegrationTests(unittest.TestCase):
+    def test_offline_peak_day_and_hour_message_drilldown(self):
+        with _drilldown_page() as page:
+            summary = page.locator('details#message-details > summary')
+            search, rows = page.get_by_label('搜索消息'), page.locator('#tab tbody tr')
+            device = page.locator('#gdevice')
+            overview = page.locator('#gdate, #gprovider, #gmodel, #gproject-clear, .k-value')
+            before = overview.all_inner_texts()
+            summary.press('Enter')
+            search.fill('batch-')
+            expect(page.locator('#count')).to_contain_text('105 条')
+            summary.press('Enter')  # Start the drill with the message disclosure closed.
+
+            _enter_flight_scope(page, page.locator('#activity-stats').get_by_role('button', name=re.compile('最高用量日')))
+            expect(search).to_have_value('')
+            expect(page.locator('#tab th[data-k="tot"]')).to_have_attribute('aria-sort', 'descending')
+            expect(rows).to_have_count(2)
+            self.assertEqual([r['消息ID'] for r in _export_messages(page)], ['batch-free', 'later'])
+            self.assertEqual(overview.all_inner_texts(), before)
+            expect(device).to_have_value('dock')
+
+            page.get_by_role('button', name='放大趋势').press('Enter')
+            midnight = page.locator('#activity-chart').get_by_role('button', name=re.compile('2024-05-14 00:00'))
+            _enter_flight_scope(page, midnight)
+            expect(rows).to_have_text([re.compile('2024-05-14 00:00')])  # Hour zero is not the whole day.
+            search.fill('no-matching-message')
+            expect(rows).to_have_count(0)
+            device.select_option('unknown')  # A global change discards the drill, not the original query.
+            expect(page.locator('#message-scope-clear')).to_be_hidden()
+            expect(search).to_have_value('batch-')
+            expect(rows).to_have_text([re.compile('900')])  # batch-away only
+
+    def test_offline_missing_price_messages_csv_and_restore(self):
+        with _drilldown_page() as page:
+            summary = page.locator('details#message-details > summary')
+            summary.press('Enter')
+            search, rows = page.get_by_label('搜索消息'), page.locator('#tab tbody tr')
+            time_header = page.locator('#tab th[data-k="t"]')
+            search.fill('freight')
+            expect(page.locator('#count')).to_contain_text('104 条')
+            time_header.press('Enter')
+            expect(time_header).to_have_attribute('aria-sort', 'ascending')
+            page.locator('#page-next').press('Enter')
+            expect(rows).to_have_count(4)
+            message_view = page.locator('#tab tbody, #page-label')
+            before = message_view.all_inner_texts()
+            totals = page.locator('.k-value').all_inner_texts()
+            summary.press('Enter')
+
+            missing, clear = page.locator('button#missing-details'), page.locator('#message-scope-clear')
+            expect(missing).to_have_accessible_name(re.compile(r'104\s*条缺价未计入'))
+            missing.press('Enter')
+            expect(clear).to_be_focused()
+            expect(page.locator('#message-prices')).to_be_hidden()  # Offline: no price management.
+            expect(search).to_have_value('')
+            expect(page.locator('#count')).to_contain_text('104 条')
+            self.assertEqual(page.locator('.k-value').all_inner_texts(), totals)
+
+            search.fill('batch-')  # Even with matching text, free, priced and off-device rows stay out.
+            expect(page.locator('#count')).to_contain_text('103 条')
+            expect(rows.first.get_by_role('cell', name='unpriced / freight', exact=True)).to_be_visible()
+            tokens = page.locator('#tab th[data-k="tot"]')
+            tokens.press('Enter')
+            if tokens.get_attribute('aria-sort') != 'ascending':
+                tokens.press('Enter')
+            page.locator('#page-next').press('Enter')
+            expect(rows).to_have_text([re.compile(str(n)) for n in (101, 102, 103)])
+            self.assertEqual([r['消息ID'] for r in _export_messages(page)], [f'batch-{n:03}' for n in range(1, 104)])
+
+            # Replacing a drill must not replace the saved search, sort, or page with the drill's own.
+            page.locator('#page-prev').press('Enter')
+            _enter_flight_scope(page, page.locator('#activity-stats').get_by_role('button', name=re.compile('最高用量日')))
+            expect(rows).to_have_count(2)
+            clear.press('Enter')
+            expect(clear).to_be_hidden()
+            expect(search).to_have_value('freight')
+            expect(time_header).to_have_attribute('aria-sort', 'ascending')
+            self.assertEqual(message_view.all_inner_texts(), before)
+
+            missing.press('Enter')
+            expect(clear).to_be_focused()
+            page.reload()
+            if not search.is_visible():
+                summary.press('Enter')
+            expect(clear).to_be_hidden()
+            expect(page.locator('#gdevice')).to_have_value('dock')
+            search.fill('batch-free')
+            expect(rows).to_have_text([re.compile(r'¥0\.00')])
+
     def test_offline_project_filter_and_period_drilldown(self):
         with TemporaryDirectory() as folder, _chromium_browser() as browser, browser.new_context(offline=True) as context:
             page = context.new_page()
@@ -88,10 +218,7 @@ class BrowserIntegrationTests(unittest.TestCase):
             for table, value in (('mtab', 'active'), ('stab', 'Alpha rollout'), ('tab', 'Alpha rollout')):
                 expect(page.locator(f'#{table} tbody tr')).to_have_text([re.compile(value)])
             expect(page.locator('#currenttab').get_by_text('Local scratchpad', exact=True)).to_be_visible()
-            with page.expect_download() as download:
-                page.locator('#export-filtered').click()
-            with Path(download.value.path()).open(encoding='utf-8-sig', newline='') as stream:
-                self.assertEqual([(r['消息ID'], r['项目']) for r in csv.DictReader(stream)], [('alpha-14-demo', '/alpha/app')])
+            self.assertEqual([(r['消息ID'], r['项目']) for r in _export_messages(page)], [('alpha-14-demo', '/alpha/app')])
 
             clear.click()
             self.assertCountEqual(messages.all_inner_texts(), baseline)
@@ -381,6 +508,7 @@ class BrowserIntegrationTests(unittest.TestCase):
                 page.keyboard.press('Enter')
                 self.assertEqual(total_header.get_attribute('aria-sort'), 'ascending')
                 page.locator('summary').filter(has_text='消息明细').click()
+                expect(page.locator('#message-prices')).to_be_hidden()
                 page.locator('#gprovider').click()
                 page.locator('#gprovider-options label').filter(has_text='p').locator('input').check()
                 page.locator('#gprovider-close').click()
@@ -453,10 +581,20 @@ class BrowserIntegrationTests(unittest.TestCase):
                 self.assertEqual(page.locator('#gmodel-options label').first.evaluate("element=>getComputedStyle(element).whiteSpace"), 'normal')
                 page.locator('#gmodel-close').click()
                 page.set_viewport_size({'width': 1440, 'height': 900})
-                page.locator('#settings-open').click()
+                page.locator('#missing-details').press('Enter')
+                expect(page.locator('#settings-dialog')).to_be_hidden()  # Drilling alone does not open settings.
+                prices = page.locator('button#message-prices')
+                expect(prices).to_have_accessible_name(re.compile('模型价格'))
+                reads = []  # Both requests use the same nonblocking workspace lock.
+                page.on('response', lambda r: reads.append('settings ready') if r.url.endswith('/settings-get') else None)
+                page.on('request', lambda r: reads.append('load prices') if r.url.endswith('/prices-get') else None)
+                with page.expect_response(lambda r: r.url.endswith('/prices-get')) as loaded:
+                    prices.press('Enter')
+                self.assertTrue(loaded.value.ok)
+                self.assertEqual(reads, ['settings ready', 'load prices'])
+                expect(page.locator('#settings-dialog #price-missing')).to_be_visible()  # Existing price group is open.
                 page.wait_for_function("!document.querySelector('#settings-save').disabled")
                 page.locator('#settings-dialog summary').get_by_text('同步设置').click()
-                page.locator('#settings-dialog summary').get_by_text('数据与维护').click()
                 shared = home/'shared-prices.json'
                 core.atomic_json(shared, [])
                 page.locator('#active-price-file').fill(str(shared))

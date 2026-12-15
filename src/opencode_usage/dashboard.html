@@ -39,7 +39,7 @@
     </div>
     <div class="scope-actions"><label class="compare-toggle"><input type="checkbox" id="compare-previous" aria-controls="period-comparison period-breakdown"> 对比上期</label><button type="button" class="session-button" id="greset">重置筛选</button></div>
   </div>
-  <button type="button" class="session-button project-chip" id="gproject-clear" hidden><span></span> <span aria-hidden="true">×</span></button>
+  <button type="button" class="session-button scope-chip" id="gproject-clear" hidden><span></span> <span aria-hidden="true">×</span></button>
 <dialog id="gdate-dialog" class="filter-dialog date-dialog" aria-labelledby="gdate-dialog-title"><div class="dialog-heading"><h2 id="gdate-dialog-title">日期筛选</h2><div class="dialog-actions"><button type="button" id="gdate-clear">清除日期</button><button type="button" id="gdate-close">完成</button></div></div><div class="date-presets" role="group" aria-label="日期快捷筛选"><button type="button" data-date-range="all" aria-pressed="true">全部</button><button type="button" data-date-range="7" aria-pressed="false">近 7 天</button><button type="button" data-date-range="30" aria-pressed="false">近 30 天</button><button type="button" data-date-range="month" aria-pressed="false">数据当月</button></div><div class="date-fields"><label>开始日期 <input type="date" id="gfrom" aria-describedby="date-error"></label><label>结束日期 <input type="date" id="gto" aria-describedby="date-error"></label></div><p class="filter-error" id="date-error" role="alert" hidden>开始日期不能晚于结束日期。</p></dialog>
 <div class="filter-empty" id="filter-empty" hidden><strong id="filter-empty-title">没有符合筛选条件的数据</strong><p id="filter-empty-note"></p><button type="button" class="session-button" id="empty-reset">重置筛选</button><button type="button" class="session-button" id="empty-refresh" hidden>刷新报告</button></div>
 <dialog id="gprovider-dialog" class="filter-dialog" aria-labelledby="gprovider-dialog-title"><div class="dialog-heading"><h2 id="gprovider-dialog-title">筛选供应商</h2><button type="button" id="gprovider-close">完成</button></div><label class="filter-mode">筛选方式 <select id="gprovider-mode"><option value="include">包含所选</option><option value="exclude">排除所选</option></select></label><div class="filter-search"><input type="search" id="gprovider-search" placeholder="搜索供应商…" autocomplete="off" aria-label="搜索供应商"><button type="button" class="session-button" id="gprovider-search-clear" hidden>清除</button></div><p class="filter-result" id="gprovider-result" role="status"></p><div id="gprovider-options" class="filter-dialog-options" tabindex="0" role="region" aria-label="供应商选项">
@@ -110,7 +110,8 @@
   </tr></thead><tbody></tbody></table></div>
 </details>
 
-<details class="card sync-panel"><summary>消息明细</summary>
+<details class="card sync-panel" id="message-details"><summary>消息明细</summary>
+  <div class="toolbar" id="message-scope" hidden><button type="button" class="session-button scope-chip" id="message-scope-clear" aria-controls="tab"><span></span> <span aria-hidden="true">×</span></button><button type="button" class="session-button" id="message-prices" aria-controls="settings-dialog" hidden>模型价格</button></div>
   <div class="message-toolbar">
     <div class="message-query"><label for="q">搜索消息</label><input type="search" id="q" placeholder="模型 / 会话 / 项目 / 设备…" autocomplete="off"></div>
     <div class="message-actions"><span class="muted" id="count" role="status" aria-live="polite"></span><button type="button" class="session-button" id="export-filtered">导出当前筛选 CSV</button></div>

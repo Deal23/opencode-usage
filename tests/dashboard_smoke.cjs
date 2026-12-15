@@ -100,7 +100,9 @@ const initialKpis=[...html.matchAll(/<div class="kpi"><div class="k-label">([^<]
 assert.equal(initialKpis.length,6);
 assert.match(initialKpis[4][1],/CNY/);assert.match(initialKpis[5][1],/USD/);
 for(const [selector,column] of [['.k-value',2],['.k-sub',3]]) {
-  assert.deepEqual(document.querySelectorAll(selector).map(el=>el.textContent),initialKpis.map(match=>match[column]));
+  const nodes=document.querySelectorAll(selector);
+  if(selector==='.k-sub') nodes[4]=element('#missing-details'); // The static cost note now contains a button.
+  assert.deepEqual(nodes.map(el=>el.textContent),initialKpis.map(match=>match[column]));
 }
 assert.equal(element('#manage-status').textContent,'','the page banner is enough for read-only sessions');
 assert.equal(element('#local-scope-note').hidden,true);
@@ -290,6 +292,7 @@ for(const groups of [DATA.models,DATA.sessions,DATA.daily])if(groups.length!==2 
 if(document.querySelectorAll('.k-value')[4].textContent!=='¥38.00' || DATA.days.length!==1 || DATA.activity_hours.length!==1)throw Error('mixed charge headline/activity mismatch');
 document.querySelector('#gfrom').value=feeOnly.d;applyGlobal();
 if(!document.querySelector('#filter-empty').hidden || DATA.days.length || !document.querySelectorAll('.k-sub')[3].textContent.startsWith('0 个') || !document.querySelector('#activity-insights').innerHTML.includes('无用量'))throw Error('cost-only date shown as empty or active');
+if($('#activity-stats').innerHTML.includes('data-day='))throw Error('a zero-token peak must not be actionable');
 const [hoursView,calendarView]=document.querySelectorAll('#heatmap-controls button');
 if($('#activity-summary').textContent!=='')throw Error('default heatmap repeats overview totals');
 calendarView.onclick();
@@ -300,8 +303,8 @@ if(!buildFilteredCsv().includes(',3,21,已知,') || document.querySelectorAll('.
 document.querySelector('#gfrom').value='';
 ORIGINAL.rows=baseRows.map(row=>({...row,cost:row.prov==='q'&&row.model==='model'?12:0,cost_missing:row.prov==='p'}));applyGlobal();
 function expectCostKpi(value,note){
-  const notes=document.querySelectorAll('.k-sub');
-  if(document.querySelectorAll('.k-value')[4].textContent!==value || notes[4].textContent!==note || notes[5].textContent!=='')throw Error('incorrect cost KPI: expected '+value+' / '+note);
+  const trigger=$('#missing-details');
+  if(document.querySelectorAll('.k-value')[4].textContent!==value || trigger.textContent!==note || trigger.hidden!==!note || document.querySelectorAll('.k-sub')[5].textContent!=='')throw Error('incorrect cost KPI: expected '+value+' / '+note);
 }
 expectCostKpi('¥12.00','1 条缺价未计入');
 if(DATA.models.find(model=>model.prov==='p').missing!==1 || DATA.sessions[0].missing!==1 || DATA.devices.find(device=>device.id==='device-a').missing!==1 || DATA.daily[0].missing!==1)throw Error('missing-price aggregates failed: '+JSON.stringify({models:DATA.models,sessions:DATA.sessions,devices:DATA.devices,daily:DATA.daily}));
@@ -321,7 +324,7 @@ document.querySelector('#gdevice').value='device-a';applyGlobal();
 if (DATA.rows.some(r=>!r.device_ids.includes('device-a'))) throw Error('device filter failed');
 document.querySelector('#gdevice').value='';applyGlobal();
 document.querySelector('#q').value='does-not-exist';render();
-if(filtered().length!==0 || !$('#local-scope-note').hidden) throw Error('detail search should not change global scope');
+if(messageRows().length!==0 || !$('#local-scope-note').hidden) throw Error('detail search should not change global scope');
 document.querySelector('#q').value='';render();
 const beforeCsv=DATA;
 DATA={...DATA,rows:[{...ORIGINAL.rows[0],message_id:'=formula',title:'needle, "quoted"\\nline',cost:0,cost_missing:true}]};
@@ -602,9 +605,14 @@ const scopeDates=(from,to)=>{element('#gfrom').value=from;element('#gto').value=
 assert.match(summary(),/全部日期（匹配记录：2024-01-10 至 2024-03-02）/);
 scopeDates('2024-03-01','2024-03-03');
 assert.equal(element('kpi4').textContent,'¥0.00','known zero alongside a missing price is not an all-missing total');
-assert.match(element('kpisub4').textContent,/1 条缺价/);
+assert.match(element('#missing-details').textContent,/1 条缺价/);
 const weekly=summary();assert.match(weekly,/总 Token：2,050 · 消息：2 条/);assert.match(weekly,/¥0\.00（仅已知部分） · 缺价 1 条/);assert.doesNotMatch(weekly,/private|上期/);
 vm.runInContext("$('#q').value='no-match';render();activitySpan=1;",share);assert.equal(summary(),weekly);
+const beforeDrill=[...storage];element('#missing-details').onclick();
+assert.equal(summary(),weekly,'a temporary message view must not change the shareable totals');
+assert.equal(vm.runInContext('messageRows().map(r=>r.message_id).join()',share),'private-msg-b');
+assert.deepEqual([...storage],beforeDrill,'viewing a message drilldown must not persist it');
+element('#message-scope-clear').onclick();assert.equal(element('#q').value,'no-match');
 element('#compare-previous').checked=true;element('#compare-previous').onchange();
 assert.match(summary(),/上期：2024-02-27 至 2024-02-29/);assert.match(summary(),/Token \+1,049（\+104\.8%） · 已知参考费用 −¥2\.00$/);assert.doesNotMatch(summary(),/private/);
 scopeDates('2024-03-02','2024-03-02');assert.match(summary(),/无法估算 · 缺价 1 条/);assert.match(summary(),/已知参考费用 无法比较/);

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import actions, core, safety, update
-from .interaction import compression_enabled, save_backup_compression
+from .interaction import compression_enabled, custom_export_retention, save_backup_compression
 from .paths import export_directory, local_path
 from .workspace import state_path
 
@@ -73,13 +73,23 @@ def settings_from_browser(context, action, data):
             compress = compression_enabled(data if 'compress_exports' in data else config, 'compress_exports')
             if not isinstance(value, str):
                 raise ValueError('导出目录无效。')
+            candidate = dict(config, compress_exports=compress)
             if value.strip():
                 folder = export_directory(home, dict(config, export_dir=value.strip()))
-                config['export_dir'] = str(folder)
+                candidate['export_dir'] = str(folder)
             else:
-                config.pop('export_dir', None)
-            config['compress_exports'] = compress
-            core.atomic_json(home/'menu-config.json', config)
+                candidate.pop('export_dir', None)
+            # Older dashboards omit the flag. Never transfer their old opt-in to a new path.
+            if candidate.get('export_dir') != config.get('export_dir'):
+                candidate.pop('keep_latest_custom_export', None)
+            if 'keep_latest_custom_export' in data:
+                enabled = custom_export_retention(data)
+                if enabled and not candidate.get('export_dir'):
+                    raise ValueError('请先设置自定义导出目录。')
+                candidate['keep_latest_custom_export'] = enabled
+            core.atomic_json(home/'menu-config.json', candidate)
+            config.clear()
+            config.update(candidate)
             return {'message': '本地快照导出设置已保存。'}
         if action in ('prices-get', 'prices-preview', 'prices-save'):
             from . import prices
@@ -267,6 +277,7 @@ def settings_from_browser(context, action, data):
                 'check_updates': config.get('check_updates', True), 'exchange': config.get('exchange', ''), 'price_sync_file': config.get('price_sync_file', ''), 'price_sync_mode': config.get('price_sync_mode', 'append'),
                 'sync_metadata': config.get('sync_metadata', False), 'relay_history': config.get('relay_history', False),
                 'compress_snapshots': config.get('compress_snapshots', False), 'compress_exports': compression_enabled(config, 'compress_exports'),
+                'keep_latest_custom_export': custom_export_retention(config),
                 'compress_backups': compression_enabled(config, 'compress_backups'),
                 'device_name': config.get('device_name', ''), 'db': config.get('db', ''),
                 'workspace': str(home.resolve()), 'price_path': config.get('active_price_file') or str(price_path(home, 'model-prices.json').resolve()), 'active_price_file': config.get('active_price_file', ''), 'export_dir': config.get('export_dir', '')}

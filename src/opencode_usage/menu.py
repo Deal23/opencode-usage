@@ -8,7 +8,7 @@ import sys
 from . import core
 from . import __version__, update
 from .terminal import menu, notice, prompt, paint
-from .interaction import (compression_enabled, configuration, discover, identity, local_source_enabled,
+from .interaction import (compression_enabled, configuration, custom_export_retention, discover, identity, local_source_enabled,
                           save_backup_compression, state, update_device_name, validate_source)
 from .sync import import_snapshot
 from .actions import show_report
@@ -165,31 +165,46 @@ def preferences(home, config):
         notice(f"[2] 默认快照导出目录：{config.get('export_dir') or '工作目录默认位置'}")
         compressed = compression_enabled(config, 'compress_exports')
         notice(f"[3] 压缩本地导出（gzip）：{'开' if compressed else '关'}")
+        retain = custom_export_retention(config)
+        notice(f"[4] 自定义目录仅保留本设备最新自动快照：{'开' if retain else '关'}")
         notice('[0] 返回')
         choice = prompt('选择要修改的项目：').strip()
         if choice == '0':
             return
+        candidate = dict(config)
         if choice == '1':
-            config['check_updates'] = not config.get('check_updates', True)
+            candidate['check_updates'] = not config.get('check_updates', True)
         elif choice == '2':
             value = prompt('已有目录路径（- 恢复默认，回车保留）：').strip()
             if value == '-':
-                config.pop('export_dir', None)
+                candidate.pop('export_dir', None)
+                candidate.pop('keep_latest_custom_export', None)
             elif value:
                 try:
                     folder = export_directory(home, dict(config, export_dir=value))
                 except (ValueError, OSError) as exc:
                     notice(str(exc), 'warn')
                     continue
-                config['export_dir'] = str(folder)
+                if str(folder) != config.get('export_dir'):
+                    candidate.pop('keep_latest_custom_export', None)
+                candidate['export_dir'] = str(folder)
             else:
                 continue
         elif choice == '3':
-            config['compress_exports'] = not compressed
+            candidate['compress_exports'] = not compressed
+        elif choice == '4':
+            if not config.get('export_dir'):
+                notice('请先设置自定义导出目录。', 'warn')
+                continue
+            if not retain and prompt('下次刷新时清理当前目录中有本机回执的旧自动快照？[y/N]：').strip().lower() != 'y':
+                continue
+            candidate['keep_latest_custom_export'] = not retain
         else:
-            notice('请选择 0–3。', 'warn')
+            notice('请选择 0–4。', 'warn')
             continue
-        core.atomic_json(home/'menu-config.json', config)
+        core.atomic_json(home/'menu-config.json', candidate)
+        config.clear()
+        config.update(candidate)
 
 
 def _size_label(size):

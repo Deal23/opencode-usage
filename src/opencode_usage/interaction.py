@@ -21,6 +21,13 @@ def compression_enabled(config, key):
     return enabled
 
 
+def custom_export_retention(config):
+    enabled = config.get('keep_latest_custom_export', False)
+    if type(enabled) is not bool:
+        raise ValueError('自定义目录设置 keep_latest_custom_export 必须为 true 或 false')
+    return enabled
+
+
 def save_backup_compression(home, config, enabled):
     """Commit the new-backup preference without changing existing artifacts."""
     candidate = dict(config, compress_backups=enabled)
@@ -37,6 +44,7 @@ def configuration(home):
         raise ValueError('菜单配置必须是 JSON 对象')
     for key in ('compress_exports', 'compress_snapshots', 'compress_backups'):
         compression_enabled(data, key)
+    custom_export_retention(data)
     for key in ('db', 'exchange'):
         if data.get(key):
             data[key] = str(local_path(data[key]))

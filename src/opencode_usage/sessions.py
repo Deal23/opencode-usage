@@ -1,5 +1,6 @@
 """Manage local OpenCode sessions through its authenticated CLI API."""
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -26,7 +27,9 @@ def opencode_command():
 def api(method, path, body=None):
     if method.lower() != 'get':
         # Both terminal and browser actions go through this boundary.
-        local_service()
+        session_delete = (method.lower() == 'delete' and body is None
+                          and re.fullmatch(r'/api/session/ses[A-Za-z0-9_-]+', path) is not None)
+        local_service(allow_tunnel=session_delete)
     command = [opencode_command(), 'api', method, path]
     if body is not None:
         command += ['--data', json.dumps(body, ensure_ascii=False)]
@@ -71,7 +74,7 @@ def local_service(*, allow_tunnel=False):
         if status.returncode == 0 and status.stdout.strip() in local:
             return
     if local and not allow_tunnel:
-        raise ValueError('OpenCode 启用了非本机入口；OCU 允许查看和进入会话，但不允许修改或删除。')
+        raise ValueError('OpenCode 启用了非本机入口；仅允许查看、进入会话和确认后的会话删除，不允许其他修改。')
     raise ValueError('无法确认连接的是 OpenCode 本机服务，已停止操作。')
 
 
@@ -138,7 +141,6 @@ def session_command(item):
 
 def parse_selection(value, count):
     """Parse comma-separated numbers and inclusive ranges into zero-based indices."""
-    import re
     result = set()
     for part in value.replace('，', ',').split(','):
         match = re.fullmatch(r'\s*([0-9]+)\s*(?:-\s*([0-9]+)\s*)?', part)

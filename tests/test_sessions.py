@@ -35,15 +35,34 @@ class SessionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     sessions.local_service(allow_tunnel=True)
 
-    def test_tunnel_rejects_write_before_dispatch(self):
+    def test_tunnel_deletes_only_after_checking_registered_loopback(self):
+        from subprocess import CompletedProcess
+        info = '{"urls":["https://tunnel.example","http://127.0.0.1:1234"]}'
+        for status, code, allowed in [('http://127.0.0.1:1234', 0, True), ('http://127.0.0.1:1234', 1, False),
+                                      ('http://127.0.0.1:4321', 0, False), ('https://tunnel.example', 0, False)]:
+            replies = [CompletedProcess([], 0, info), CompletedProcess([], code, status), CompletedProcess([], 0, '')]
+            with self.subTest(status=status, code=code), patch.object(sessions, 'opencode_command', return_value='opencode'), \
+                 patch.object(sessions.subprocess, 'run', side_effect=replies) as run:
+                if allowed:
+                    sessions.api('delete', '/api/session/ses-a')
+                else:
+                    with self.assertRaises(ValueError):
+                        sessions.api('delete', '/api/session/ses-a')
+                expected = [['opencode', 'api', 'get', '/api/info'], ['opencode', 'service', 'status']]
+                if allowed:
+                    expected.append(['opencode', 'api', 'delete', '/api/session/ses-a'])
+                self.assertEqual([call.args[0] for call in run.call_args_list], expected)
+
+    def test_tunnel_rejects_other_writes_before_dispatch(self):
         with patch.object(sessions, 'opencode_command', return_value='opencode'), \
              patch.object(sessions.subprocess, 'run') as run:
             run.return_value.returncode = 0
             run.return_value.stdout = '{"urls":["http://localhost:1234","https://tunnel.example"]}'
-            for method in ('patch', 'delete'):
+            for method, target in [('patch', '/api/session/ses-a'), ('delete', '/api/session'),
+                                   ('delete', '/api/session/ses-a/messages')]:
                 run.reset_mock()
                 with self.assertRaises(ValueError):
-                    sessions.api(method, '/api/session/ses-a')
+                    sessions.api(method, target)
                 self.assertEqual([call.args[0] for call in run.call_args_list],
                                  [['opencode', 'api', 'get', '/api/info']])
 

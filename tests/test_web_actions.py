@@ -49,6 +49,19 @@ class BrowserCompressionSettingsTests(unittest.TestCase):
         self.call('export-dir-save', path='', compress_exports=True)
         self.assertIs(self.call('settings-get')['compress_exports'], True)
 
+    def test_custom_export_retention_is_opt_in_and_scoped_to_chosen_directory(self):
+        key = 'keep_latest_custom_export'
+        self.assertIs(self.call('settings-get')[key], False)
+        with self.assertRaises(ValueError):
+            self.call('export-dir-save', path='', keep_latest_custom_export=True)
+        self.call('export-dir-save', path=str(self.home), keep_latest_custom_export=True)
+        self.call('export-dir-save', path=str(self.home), compress_exports=False)
+        self.assertIs(self.call('settings-get')[key], True)  # Older dashboard, same path.
+        self.assertIs(json.loads(self.config_path.read_text(encoding='utf-8'))[key], True)
+        with TemporaryDirectory() as new:
+            self.call('export-dir-save', path=new)
+        self.assertIs(self.call('settings-get')[key], False)
+
     def test_maintenance_save_is_independent_of_general_sync_and_export_settings(self):
         self.call('export-dir-save', path='', compress_exports=True)
         self.call('sync-save', **self.sync, compress_snapshots=True)
@@ -152,6 +165,7 @@ class BrowserCompressionSettingsTests(unittest.TestCase):
         on_disk = self.config_path.read_bytes()
         for invalid in (0, 1, 'false', None):
             for action, data in [('export-dir-save', dict(path='', compress_exports=invalid)),
+                                 ('export-dir-save', dict(path=str(self.home), keep_latest_custom_export=invalid)),
                                  ('sync-save', dict(self.sync, compress_snapshots=invalid)),
                                  ('backup-settings-save', dict(compress_backups=invalid))]:
                 with self.subTest(action=action, value=invalid), self.assertRaises(ValueError):

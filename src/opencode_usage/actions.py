@@ -13,8 +13,8 @@ import webbrowser
 
 from . import core
 from .files import file_stamp, snapshot_file_info
-from .interaction import DEFAULT_COMPRESS_EXPORTS, compression_enabled, state
-from .paths import export_directory
+from .interaction import DEFAULT_COMPRESS_EXPORTS, compression_enabled, custom_export_retention, state
+from .paths import export_directory, local_path
 from .terminal import notice
 from .workspace import state_path
 
@@ -72,33 +72,66 @@ def _previous_export(receipt, folder, device, managed):
     return None, None
 
 
-def _prune_exports(home, device, receipt, latest_stamp, verified):
-    """Retire older local snapshots only in the dedicated workspace exports directory."""
+def _prune_exports(folder, device, receipt, latest_stamp, verified, history=None):
+    """Only the dedicated workspace directory permits discovery by filename."""
     from .safety import _redirects_path
-    folder = Path(home)/'exports'
     latest = Path(receipt['path'])
     cutoff = datetime.fromisoformat(receipt['exported_at'])
     try:
-        if _redirects_path(folder.lstat()) or folder.resolve() != latest.parent:
+        if (_redirects_path(folder.lstat()) or folder.resolve() != latest.parent
+                or (history is not None and folder.absolute() != latest.parent)):
             return
-        for path in latest.parent.iterdir():
+        candidates = (latest.parent.iterdir() if history is None else
+                      (latest.parent/name for name in list(history) if Path(name).name == name))
+        for path in candidates:
             if path == latest or not AUTO_EXPORT_NAME.fullmatch(path.name):
                 continue
             try:
                 entry = path.lstat()
                 if not stat.S_ISREG(entry.st_mode) or _redirects_path(entry) or entry.st_nlink != 1:
                     continue
+                if history is not None:
+                    record = history[path.name]
+                    if not isinstance(record, dict) or record.get('stamp') != list(file_stamp(path) or ()):
+                        continue
                 info, stamp = verified[path] if path in verified else _export_version(path, device)
+                if history is not None and (record['stamp'] != list(stamp) or any(
+                        record.get(k) != info[k] for k in ('content_hash', 'exported_at'))):
+                    continue
                 if stamp == latest_stamp or datetime.fromisoformat(info['exported_at']) > cutoff:
                     continue
-                if _redirects_path(folder.lstat()) or file_stamp(latest) != latest_stamp:
+                retained = latest.lstat()
+                if (_redirects_path(folder.lstat()) or folder.resolve() != latest.parent
+                        or _redirects_path(retained) or retained.st_nlink != 1 or file_stamp(latest) != latest_stamp):
                     return  # A cloud client may have replaced the directory or the retained file.
                 if path.lstat().st_nlink == 1 and file_stamp(path) == stamp:
                     path.unlink()
+                    if history is not None:
+                        history.pop(path.name, None)
+            except FileNotFoundError:
+                if history is not None and not path.exists():
+                    history.pop(path.name, None)
             except (OSError, ValueError, RecursionError) as exc:
                 notice(f'旧导出未清理：{path.name} · {exc}', 'warn')
     except OSError as exc:
         notice(f'旧导出未清理：{folder} · {exc}', 'warn')
+
+
+def _custom_export_history(receipt, folder, previous, stamp):
+    """Keep local ownership evidence; manual exports use the same filename pattern."""
+    if not (isinstance(receipt, dict) and receipt.get('managed') is False
+            and isinstance(receipt.get('path'), str) and Path(receipt['path']).parent == folder):
+        return {}
+    history = dict(receipt['history']) if isinstance(receipt.get('history'), dict) else {}
+    if previous is not None and receipt.get('stamp', list(stamp)) == list(stamp):
+        history[previous.name] = dict(stamp=list(stamp), content_hash=receipt['content_hash'],
+                                      exported_at=receipt['exported_at'])
+    return history
+
+
+def _save_export_receipt(home, config, saved):
+    core.atomic_json(Path(home)/'menu-config.json', dict(config, last_auto_export=saved))
+    config['last_auto_export'] = saved
 
 
 def auto_export(home, ledger, device, config):
@@ -106,6 +139,7 @@ def auto_export(home, ledger, device, config):
     folder = export_directory(home, config)  # Recheck privacy even on a cache hit.
     compressed = compression_enabled(config, 'compress_exports')
     managed = not config.get('export_dir')
+    keep_latest = custom_export_retention(config)
     receipt = config.get('last_auto_export')
     previous, stamp = _previous_export(receipt, folder, device, managed)
     data = core.export_data(ledger, device, config['device_name'], include_metadata=True)
@@ -126,12 +160,21 @@ def auto_export(home, ledger, device, config):
         if current['content_hash'] != digest or current['exported_at'] != exported_at:
             raise ValueError(f'新导出内容校验失败，已保留旧快照：{dest.name}')
         saved = dict(path=str(dest), managed=managed, content_hash=digest, exported_at=exported_at)
-        core.atomic_json(Path(home)/'menu-config.json', dict(config, last_auto_export=saved))
-        config['last_auto_export'] = saved
-    if managed:
-        # Avoid re-reading the previous full snapshot during normal rotation.
+        if not managed:
+            saved.update(stamp=list(new_stamp), history=_custom_export_history(receipt, folder, previous, stamp))
+        _save_export_receipt(home, config, saved)
+    if managed or keep_latest:
+        # Only the default directory can be scanned. A custom directory may also
+        # contain manual exports, archives and cloud copies with identical names/content.
+        saved = config['last_auto_export']
         verified = {previous: (receipt, stamp)} if previous is not None else {}
-        _prune_exports(home, device, config['last_auto_export'], new_stamp, verified)
+        if managed:
+            _prune_exports(Path(home)/'exports', device, saved, new_stamp, verified)
+        elif isinstance(saved.get('history'), dict) and saved['history']:
+            remaining = dict(saved['history'])
+            _prune_exports(local_path(config['export_dir']), device, saved, new_stamp, verified, remaining)
+            if remaining != saved['history']:
+                _save_export_receipt(home, config, dict(saved, history=remaining))
     if file_stamp(dest) != new_stamp:
         raise ValueError(f'完整快照在校验后发生变化，请重新刷新：{dest.name}')
     info = snapshot_file_info(dest)

@@ -59,7 +59,7 @@ $('#version-check').onclick=async()=>{
   catch(e){status.textContent='检查更新失败：'+e.message;} finally {button.disabled=false;}
 };
 async function openSettings(atPrices=false){
-  const dialog=$('#settings-dialog'), fields=['settings-timezone','settings-rate','settings-updates','sync-exchange','sync-price-file','active-price-file','price-file-save','prices-load','sync-price-mode','sync-metadata','sync-relay','sync-compress','device-name','source-path','workspace-path','export-dir','export-compress','export-dir-save','backup-compress','backup-settings-save','open-workspace','migrate-workspace','settings-save','sync-save','device-save','source-save'];
+  const dialog=$('#settings-dialog'), fields=['settings-timezone','settings-rate','settings-updates','sync-exchange','sync-price-file','active-price-file','price-file-save','prices-load','sync-price-mode','sync-metadata','sync-relay','sync-compress','device-name','source-path','workspace-path','export-dir','export-compress','export-keep-latest','export-dir-save','backup-compress','backup-settings-save','open-workspace','migrate-workspace','settings-save','sync-save','device-save','source-save'];
   dialog.showModal();fields.forEach(id=>$('#'+id).disabled=true);$('#settings-status').textContent='正在加载设置…';
   try{
     const data=await manageRequest('settings-get');
@@ -70,6 +70,8 @@ async function openSettings(atPrices=false){
     $('#export-dir').value=data.export_dir;$('#export-compress').checked=data.compress_exports;$('#price-path').textContent=data.price_path;
     $('#backup-compress').checked=data.compress_backups===true;
     fields.forEach(id=>$('#'+id).disabled=false);$('#settings-status').textContent='';
+    $('#export-keep-latest').checked=data.keep_latest_custom_export===true;
+    $('#export-keep-latest').disabled=typeof data.keep_latest_custom_export!=='boolean';
     // This report may be served by an older OCU without the backup preference.
     if(typeof data.compress_backups!=='boolean'){
       $('#backup-compress').disabled=true;$('#backup-settings-save').disabled=true;
@@ -133,7 +135,8 @@ $('#install-update').onclick=async()=>{
     await runSetting('install-update','install-update',{confirm:true});
 };
 $('#migrate-workspace').onclick=async()=>{const path=prompt('输入尚不存在的新工作目录路径：');if(!path)return;if(!confirm('将备份并复制工作目录，原目录保留。迁移后须退出并重新运行 OCU，继续？'))return;const button=$('#migrate-workspace');button.disabled=true;settingsStatus($('#migrate-workspace')).textContent='正在迁移，请勿退出 OCU…';try{const result=await manageRequest('migrate-workspace',{path,confirm:true});settingsStatus($('#migrate-workspace')).textContent=result.message;}catch(e){settingsStatus($('#migrate-workspace')).textContent=e.message;}finally{button.disabled=false;}};
-$('#export-dir-save').onclick=()=>runSetting('export-dir-save','export-dir-save',{path:$('#export-dir').value,compress_exports:$('#export-compress').checked});
+$('#export-dir').oninput=()=>{$('#export-keep-latest').checked=false;};
+$('#export-dir-save').onclick=()=>runSetting('export-dir-save','export-dir-save',{path:$('#export-dir').value,compress_exports:$('#export-compress').checked,keep_latest_custom_export:$('#export-keep-latest').checked});
 $('#export-snapshot').onclick=()=>runSetting('export-snapshot','export-snapshot',{path:$('#snapshot-path').value,include_metadata:$('#snapshot-metadata').checked});
 $('#backup-settings-save').onclick=()=>runSetting('backup-settings-save','backup-settings-save',{compress_backups:$('#backup-compress').checked});
 $('#import-snapshot').onclick=async()=>{const button=$('#import-snapshot');button.disabled=true;try{const path=await manageRequest('choose-snapshot');if(!path)return;const result=await manageRequest('import-preview',{path}), p=result.preview;if(!await askAction("导入快照",`来源：${p.device}\n新增 ${p.added} · 更新 ${p.updated} · 重复 ${p.same}\n确认导入？`))return;let alias='';if(result.legacy){alias=await askAction('快照来源','输入旧快照来源设备名称：',{input:true,value:p.device});if(!alias)return;}const done=await manageRequest('import-confirm',{path,digest:result.digest,alias});settingsStatus($('#import-snapshot')).textContent=done.message;}catch(e){settingsStatus($('#import-snapshot')).textContent=e.message;}finally{button.disabled=false;}};

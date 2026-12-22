@@ -152,6 +152,115 @@ class SnapshotExportTests(unittest.TestCase):
                 self.assertEqual(Path(moved['export']).parent, (home/'exports').resolve())
                 self.assertEqual(set(folder.resolve().iterdir()), {first, latest})
 
+    def test_custom_retention_requires_local_receipts_and_survives_reopening(self):
+        with TemporaryDirectory() as tmp, patch.object(actions, 'notice'):
+            home = Path(tmp).resolve(); ledger = home/'ledger.db'; folder = home/'chosen'
+            folder.mkdir(); core.store([], ledger)
+            config = dict(device_name='local', export_dir=str(folder))
+
+            def export():
+                return Path(actions.auto_export(home, ledger, 'local', config)['export'])
+
+            first = export()
+            config['compress_exports'] = False
+            second = export()
+            config['compress_exports'] = True
+            third = export()
+            # Manual export can have exactly the same naming pattern as an automatic one.
+            with patch.object(core, 'DEFAULT_LEDGER', ledger):
+                manual = actions.export_snapshot(home, 'local', 'local', str(folder))
+            archive = folder/'usage-local-20200101-000000.snapshot.json.gz'
+            archive.write_bytes(first.read_bytes())
+            replaced = folder/'replacement'
+            replaced.write_bytes(second.read_bytes()); replaced.replace(second)
+            config = menu.configuration(home)
+            self.assertEqual(set(folder.iterdir()), {first, second, third, manual, archive})
+            config['keep_latest_custom_export'] = True
+            self.assertTrue(actions.auto_export(home, ledger, 'local', config)['export_reused'])
+            self.assertEqual(set(folder.iterdir()), {second, third, manual, archive})
+            config['compress_exports'] = False
+            latest = export()
+            self.assertEqual(set(folder.iterdir()), {latest, second, manual, archive})
+            # Disabling again leaves even fully verified older exports untouched.
+            config.update(keep_latest_custom_export=False, compress_exports=True)
+            self.assertNotEqual(export(), latest)
+            self.assertTrue(latest.is_file())
+
+    def test_custom_cleanup_revalidates_history_not_just_saved_stamps(self):
+        with TemporaryDirectory() as tmp, patch.object(actions, 'notice'):
+            home = Path(tmp).resolve(); ledger = home/'ledger.db'; folder = home/'chosen'
+            folder.mkdir(); core.store([], ledger)
+            config = dict(device_name='local', export_dir=str(folder), keep_latest_custom_export=True)
+            latest = Path(actions.auto_export(home, ledger, 'local', config)['export'])
+            data = core.read_snapshot(latest)
+            history = config['last_auto_export']['history']
+            foreign = dict(data, device='other')
+            foreign['content_hash'] = core.content_hash(foreign)
+            for i, candidate in enumerate([foreign, dict(data, content_hash='damaged'),
+                                           dict(data, exported_at='2099-01-01T00:00:00+00:00'), data]):
+                # Even inconsistent or stale local state cannot authorize deletion out of scope.
+                name = f'usage-local-20200101-00000{i}.snapshot.json'
+                if i == 3:
+                    name = '../' + name
+                path = folder/name
+                core.atomic_json(path, candidate)
+                history[name] = dict(stamp=list(actions.file_stamp(path)), exported_at=candidate['exported_at'],
+                                     content_hash=candidate['content_hash'])
+            before = {name: (folder/name).read_bytes() for name in history}
+            self.assertTrue(actions.auto_export(home, ledger, 'local', config)['export_reused'])
+            for name, blob in before.items():
+                self.assertEqual((folder/name).read_bytes(), blob)
+
+    def test_custom_retention_does_not_use_failed_publication_or_follow_links(self):
+        import os
+        with TemporaryDirectory() as tmp, patch.object(actions, 'notice'):
+            home = Path(tmp).resolve(); ledger = home/'ledger.db'; folder = home/'chosen'
+            folder.mkdir(); core.store([], ledger)
+            config = dict(device_name='local', export_dir=str(folder), keep_latest_custom_export=True)
+            old = Path(actions.auto_export(home, ledger, 'local', config)['export'])
+            config['compress_exports'] = False
+            write = core.atomic_json
+            def fail_receipt(path, *args, **kwargs):
+                if path.name == 'menu-config.json':
+                    raise OSError('disk full')
+                return write(path, *args, **kwargs)
+            with patch.object(core, 'atomic_json', side_effect=fail_receipt), self.assertRaises(OSError):
+                actions.auto_export(home, ledger, 'local', config)
+            self.assertTrue(old.exists())
+            alias = home/'alias'
+            try:
+                alias.symlink_to(folder, target_is_directory=True)
+                os.link(old, home/'archived-copy')
+            except OSError as exc:
+                self.skipTest(f'Links unavailable: {exc}')
+            config['export_dir'] = str(alias)
+            second = Path(actions.auto_export(home, ledger, 'local', config)['export'])
+            config['compress_exports'] = True
+            actions.auto_export(home, ledger, 'local', config)
+            self.assertTrue(second.exists())  # No pruning through a directory alias.
+            self.assertTrue(old.samefile(home/'archived-copy'))
+            config['export_dir'] = str(folder)
+            actions.auto_export(home, ledger, 'local', config)
+            self.assertFalse(second.exists())
+            self.assertTrue(old.samefile(home/'archived-copy'))
+
+    def test_custom_retention_terminal_opt_in_is_scoped_to_chosen_directory(self):
+        with TemporaryDirectory() as tmp, patch.object(menu, 'notice'):
+            home = Path(tmp); folder = home/'chosen'; folder.mkdir()
+            config = dict(device_name='local')
+            with patch.object(menu, 'prompt', side_effect=['4', '2', str(folder), '4', 'n', '0']):
+                menu.preferences(home, config)
+            self.assertFalse(menu.configuration(home).get('keep_latest_custom_export', False))
+            with patch.object(menu, 'prompt', side_effect=['4', 'y', '0']):
+                menu.preferences(home, config)
+            self.assertIs(menu.configuration(home)['keep_latest_custom_export'], True)
+            with patch.object(menu, 'prompt', side_effect=['2', str(home), '0']):
+                menu.preferences(home, config)
+            self.assertFalse(menu.configuration(home).get('keep_latest_custom_export', False))
+            core.atomic_json(home/'menu-config.json', dict(config, keep_latest_custom_export='false'))
+            with self.assertRaisesRegex(ValueError, 'keep_latest_custom_export'):
+                menu.configuration(home)
+
     def test_modified_or_missing_auto_export_is_never_reused_or_pruned(self):
         with TemporaryDirectory() as tmp, patch.object(actions, 'notice'):
             home = Path(tmp); ledger = home/'ledger.db'

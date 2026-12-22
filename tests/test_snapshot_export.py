@@ -1,13 +1,78 @@
+import os
 import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from opencode_usage import actions, core, menu
+from opencode_usage import actions, core, menu, sync
 
 
 class SnapshotExportTests(unittest.TestCase):
+    def test_auto_export_rechecks_once_when_ctime_settles(self):
+        for compressed in (False, True):
+            with self.subTest(compressed=compressed), TemporaryDirectory() as tmp, patch.object(actions, 'notice'):
+                home = Path(tmp); ledger = home/'ledger.db'
+                core.store([], ledger)
+                config = dict(device_name='local', compress_exports=compressed)
+                stamp = actions.file_stamp
+                seen = []
+
+                def delayed_ctime(path):
+                    current = stamp(path)
+                    if not seen:
+                        seen.append(path)
+                        return (*current[:4], current[4] + 1, current[5])
+                    return current
+
+                with patch.object(actions, 'file_stamp', side_effect=delayed_ctime), \
+                     patch.object(sync, 'read_publication', wraps=sync.read_publication) as read:
+                    latest = Path(actions.auto_export(home, ledger, 'local', config)['export'])
+                self.assertEqual(seen, [latest])
+                self.assertEqual(read.call_count, 2)
+                self.assertTrue(actions.auto_export(home, ledger, 'local', config)['export_reused'])
+
+    def test_unstable_new_export_preserves_previous_file_and_receipt(self):
+        for change, reason, count in [('churn', '时间戳持续变化', 2), ('replace', '被替换', 1),
+                                      ('corrupt', '内容哈希无效', 2), ('rewrite_time', '导出时间在校验时发生变化', 2)]:
+            with self.subTest(change=change), TemporaryDirectory() as tmp, patch.object(actions, 'notice'):
+                home = Path(tmp); ledger = home/'ledger.db'; config = dict(device_name='local')
+                core.store([], ledger)
+                old = Path(actions.auto_export(home, ledger, 'local', config)['export'])
+                receipt = (home/'menu-config.json').read_bytes()
+                old_bytes = old.read_bytes()
+                config['compress_exports'] = False  # Force a new, plain JSON file.
+                read = sync.read_publication
+                seen = []
+
+                def read_then_change(path, device):
+                    if path == old:
+                        return read(path, device)
+                    seen.append(path)
+                    self.assertLessEqual(len(seen), count)
+                    info = read(path, device)
+                    if len(seen) == 1 or change == 'churn':
+                        st = path.stat()
+                        if change == 'replace':
+                            other = home/'replacement'
+                            other.write_bytes(path.read_bytes())
+                            other.replace(path)  # Same bytes and size, different file.
+                        elif change == 'corrupt':
+                            path.write_bytes(path.read_bytes().replace(b'"device_name":"local"', b'"device_name":"other"'))
+                        elif change == 'rewrite_time':
+                            # exported_at is not part of the payload hash. Keep the size too.
+                            ts = info['exported_at'].encode('ascii')
+                            path.write_bytes(path.read_bytes().replace(ts, b'1000' + ts[4:]))
+                        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 4_000_000_000))
+                    return info
+
+                with patch.object(sync, 'read_publication', side_effect=read_then_change), self.assertRaisesRegex(ValueError, reason):
+                    actions.auto_export(home, ledger, 'local', config)
+                self.assertEqual(len(seen), count)
+                self.assertEqual(old.read_bytes(), old_bytes)
+                self.assertEqual((home/'menu-config.json').read_bytes(), receipt)
+                self.assertEqual(config['last_auto_export']['path'], str(old))
+
     def test_paths_privacy_and_existing_file(self):
         with TemporaryDirectory() as tmp:
             home = Path(tmp)

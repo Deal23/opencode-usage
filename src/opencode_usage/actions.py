@@ -48,13 +48,25 @@ AUTO_EXPORT_NAME = re.compile(r'usage-(?:(?:.+-)?\d{8}-\d{6}(?:-[0-9a-f]{32})?|\
 
 
 def _export_version(path, device):
-    """Read and verify once, without treating a declared content hash as proof."""
+    """Require a stable verified read; retry once if only filesystem times changed."""
     from .sync import read_publication
     before = file_stamp(path)
-    info = read_publication(path, device)
-    if not info or before is None or file_stamp(path) != before:
-        raise ValueError(f'快照无有效导出时间或在校验时发生变化：{path.name}')
-    return info, before
+    first = None
+    for _ in range(2):
+        info = read_publication(path, device)
+        if info is None:
+            raise ValueError(f'快照无有效导出时间：{path.name}')
+        after = file_stamp(path)
+        # A shared filesystem can settle ctime/mtime on the first read. Never
+        # retry a missing file or a change to its device, inode, mode or size.
+        if before is None or after is None or before[:4] != after[:4]:
+            raise ValueError(f'快照在校验时被替换或属性发生变化：{path.name}')
+        if first is not None and info != first:
+            raise ValueError(f'快照内容或导出时间在校验时发生变化：{path.name}')
+        if before == after:
+            return info, after
+        first, before = info, after
+    raise ValueError(f'快照时间戳持续变化，请稍后重新刷新：{path.name}')
 
 
 def _previous_export(receipt, folder, device, managed):

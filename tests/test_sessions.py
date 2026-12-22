@@ -22,6 +22,31 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sessions.local_service()
 
+    def test_tunnel_requires_matching_local_status(self):
+        info = {'urls': ['https://tunnel.example', 'http://127.0.0.1:1234']}
+        with patch.object(sessions, 'api', return_value=info), \
+             patch.object(sessions, 'opencode_command', return_value='opencode'), \
+             patch.object(sessions.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = info['urls'][1] + '\n'
+            sessions.local_service(allow_tunnel=True)
+            for status in (info['urls'][0], 'http://127.0.0.1:5555', ''):
+                run.return_value.stdout = status
+                with self.assertRaises(ValueError):
+                    sessions.local_service(allow_tunnel=True)
+
+    def test_tunnel_rejects_write_before_dispatch(self):
+        with patch.object(sessions, 'opencode_command', return_value='opencode'), \
+             patch.object(sessions.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = '{"urls":["http://localhost:1234","https://tunnel.example"]}'
+            for method in ('patch', 'delete'):
+                run.reset_mock()
+                with self.assertRaises(ValueError):
+                    sessions.api(method, '/api/session/ses-a')
+                self.assertEqual([call.args[0] for call in run.call_args_list],
+                                 [['opencode', 'api', 'get', '/api/info']])
+
     def test_pagination_and_archived_sessions(self):
         pages = [None, {'data': [{'id': 'ses-a'}], 'cursor': {'next': 'next'}},
                  {'data': [{'id': 'ses-b'}], 'cursor': {'next': None}},

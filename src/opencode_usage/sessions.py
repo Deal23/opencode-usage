@@ -24,6 +24,9 @@ def opencode_command():
 
 
 def api(method, path, body=None):
+    if method.lower() != 'get':
+        # Both terminal and browser actions go through this boundary.
+        local_service()
     command = [opencode_command(), 'api', method, path]
     if body is not None:
         command += ['--data', json.dumps(body, ensure_ascii=False)]
@@ -43,15 +46,37 @@ def api(method, path, body=None):
         raise ValueError('OpenCode 接口返回了无法识别的数据。') from exc
 
 
-def local_service():
+def local_service(*, allow_tunnel=False):
     info = api('get', '/api/info')
     urls = info.get('urls') if isinstance(info, dict) else None
-    if not urls or any(urlparse(url).hostname not in ('127.0.0.1', '::1', 'localhost') for url in urls):
-        raise ValueError('无法确认 OpenCode 服务仅在本机运行，已停止操作。')
+    if not isinstance(urls, list) or not urls or not all(isinstance(url, str) for url in urls):
+        raise ValueError('无法确认 OpenCode 本机服务地址。')
+    local = set()
+    for url in urls:
+        parsed = urlparse(url)
+        if (parsed.scheme in ('http', 'https') and parsed.hostname in ('127.0.0.1', '::1', 'localhost')
+                and parsed.username is None and parsed.password is None and parsed.path in ('', '/')
+                and not parsed.query and not parsed.fragment):
+            local.add(url)
+    if all(url in local for url in urls):
+        return
+    if allow_tunnel and local:
+        # The CLI uses authenticated service discovery, not a URL selected from /api/info.
+        # Cross-check its registered endpoint; never pass an advertised tunnel URL to it.
+        try:
+            status = subprocess.run([opencode_command(), 'service', 'status'], capture_output=True,
+                                    text=True, encoding='utf-8', timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError('无法读取 OpenCode 本机服务状态。') from exc
+        if status.returncode == 0 and status.stdout.strip() in local:
+            return
+    if local and not allow_tunnel:
+        raise ValueError('OpenCode 启用了非本机入口；OCU 允许查看和进入会话，但不允许修改或删除。')
+    raise ValueError('无法确认连接的是 OpenCode 本机服务，已停止操作。')
 
 
 def list_sessions():
-    local_service()
+    local_service(allow_tunnel=True)
     sessions = {}
     for archived in ('false', 'true'):
         cursor = None
@@ -100,7 +125,7 @@ def path(session_id):
 
 def session_command(item):
     """Validate an existing session before handing over the terminal."""
-    local_service()
+    local_service(allow_tunnel=True)
     response = api('get', path(item['id']))
     current = response.get('data') if isinstance(response, dict) else None
     if not isinstance(current, dict) or current.get('id') != item['id']:

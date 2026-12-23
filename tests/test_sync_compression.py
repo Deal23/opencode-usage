@@ -109,6 +109,56 @@ class SyncCompressionTests(unittest.TestCase):
         self.assertEqual(state.read_bytes(), receipt)
         self.assertEqual(self.heartbeat.read_bytes(), beat)
 
+    def test_new_slot_rechecks_one_timestamp_change(self):
+        read = sync.read_publication
+        calls = []
+
+        def touch_once(path, device):
+            result = read(path, device)
+            if not calls:
+                stamp = path.stat()
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+            calls.append(result)
+            return result
+
+        with patch.object(sync, 'read_publication', side_effect=touch_once):
+            self.publish()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertTrue(self.heartbeat.exists())
+
+    def test_unstable_new_slot_does_not_advance_heartbeat(self):
+        read = sync.read_publication
+
+        def touch_each_time(path, device):
+            result = read(path, device)
+            stamp = path.stat()
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+            return result
+
+        with patch.object(sync, 'read_publication', side_effect=touch_each_time) as verify, \
+                self.assertRaisesRegex(ValueError, '两次回读期间文件时间戳'):
+            self.publish()
+        self.assertEqual(verify.call_count, 2)
+        self.assertFalse(self.heartbeat.exists())
+        self.assertFalse(sync.load(self.home).get('published'))
+
+    def test_replaced_new_slot_is_not_retried(self):
+        read = sync.read_publication
+
+        def replace_after_read(path, device):
+            result = read(path, device)
+            copy = self.exchange/'replacement'
+            copy.write_bytes(path.read_bytes())
+            copy.replace(path)
+            return result
+
+        with patch.object(sync, 'read_publication', side_effect=replace_after_read) as verify, \
+                self.assertRaisesRegex(ValueError, '被替换'):
+            self.publish()
+        self.assertEqual(verify.call_count, 1)
+        self.assertFalse(self.heartbeat.exists())
+
     def test_toggle_receipt_heartbeat_and_stable_bytes(self):
         self.publish(compress_exports=True)  # Independent local-export setting.
         original = core.read_snapshot(self.plain)

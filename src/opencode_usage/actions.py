@@ -320,19 +320,28 @@ def view_report(home, refresh=None, settings=None, active=None, session_action=N
 
 def view_textboard(home):
     """View the saved snapshot without collecting, syncing or opening a browser."""
-    from .terminal import compatible
-    from .textboard import wrap
+    from .terminal import compatible, paint, supports_color
+    from .textboard import display_lines
     path = Path(home)/'reports/report.txt'
     if not path.is_file():
         notice('尚无文档看板，请在主菜单选 1 刷新生成。', 'warn')
         return
     width = max(1, shutil.get_terminal_size((80, 24)).columns - 2)
-    text = '\n'.join(part for line in path.read_text(encoding='utf-8').splitlines() for part in wrap(line, width)) + '\n'
+    color = sys.stdin.isatty() and supports_color()
+    lines = []
+    for line in display_lines(path.read_text(encoding='utf-8'), width):
+        style = None
+        if line.startswith(('OCU  /', '── ')):
+            style = '1;36'
+        elif line.startswith(('范围 ', '模型 / 供应商 ', '会话标题 ', '累计总览', '累计 ')):
+            style = '1'
+        lines.append(paint(line, style) if color and style else line)
+    text = '\n'.join(lines) + '\n'
     less = shutil.which('less')
     if less and sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get('TERM') != 'dumb':
         notice('文档报告：方向键 / 空格翻页，按 q 返回主菜单。')
         try:
-            subprocess.run([less, '-X'], input=compatible(text), text=True,
+            subprocess.run([less, '-X', *(['-R'] if color else [])], input=compatible(text), text=True,
                            env=dict(os.environ, LESSSECURE='1'), check=True)
             return
         except (OSError, subprocess.SubprocessError) as exc:

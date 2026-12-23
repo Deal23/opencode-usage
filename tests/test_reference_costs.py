@@ -90,7 +90,7 @@ class ReferenceCostsTests(unittest.TestCase):
                          {'session': (2, 17), 'solo': (1, 21)})
         self.assertEqual([(d['total'], d['cost']) for d in data['daily']], [(0, 21), (1000000, 17)])
         self.assertIn('| 全部 | 2026-11-17 | 2026-11-18 | 1,000,000 | ¥38.0000 |', page.with_suffix('.md').read_text(encoding='utf-8'))
-        self.assertIn('统计区间  2026-11-17 — 2026-11-18', page.with_suffix('.txt').read_text(encoding='utf-8'))
+        self.assertIn('记录区间  2026-11-17 至 2026-11-18', page.with_suffix('.txt').read_text(encoding='utf-8'))
         self.assertEqual(data['days'], ['2026-11-18'])
         self.assertEqual([h['date'] for h in data['activity_hours']], data['days'])
         html = page.read_text(encoding='utf-8')

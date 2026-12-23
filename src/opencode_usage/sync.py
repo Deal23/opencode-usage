@@ -250,10 +250,25 @@ def _publish_snapshot(ledger, device, config, destination, repair_receipt):
     core.atomic_json(destination, data, compress=destination.suffix == '.gz')
     del data  # Don't hold the ledger export while parsing its on-disk replacement.
     before = files.file_stamp(destination)
-    current = read_publication(destination, device)
-    if current is None or current['content_hash'] != digest or files.file_stamp(destination) != before:
-        raise ValueError(f'新发布快照验证失败：{destination.name}')
-    return current
+    for attempt in range(2):
+        current = read_publication(destination, device)
+        after = files.file_stamp(destination)
+        if current is None:
+            reason = '导出时间无效'
+        elif current['content_hash'] != digest:
+            reason = '回读内容与本次导出不一致'
+        elif after == before and before is not None:
+            return current
+        elif before is None or after is None or before[:4] != after[:4]:
+            reason = '回读期间目标消失、被替换或文件属性已改变'
+        elif attempt == 0:
+            # Same device, inode, mode and size. A sync client may have touched
+            # ctime/mtime: require a second complete, stable read, never rewrite.
+            before = after
+            continue
+        else:
+            reason = '两次回读期间文件时间戳均发生变化'
+        raise ValueError(f'新发布快照验证失败（{reason}）：{destination.name}；请等待交换目录同步完成后重试')
 
 
 def publish(home, ledger, device, config):

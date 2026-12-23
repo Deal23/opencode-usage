@@ -23,7 +23,7 @@
 
 报告生成时不再创建 `reports/total.snapshot.json`；最新报告全部生成并保存状态成功后，自动清理该旧报告快照（仅普通文件且快照格式有效，无法确认则保留）。菜单或交互式看板刷新时，默认在 `exports/` 维护一份完整快照；目录、格式和内容未变且能校验上次的文件时，直接复用，不改写文件和导出时间。
 
-`reports/` 默认生成 `report.html`、`report.md` 和精简文档看板 `report.txt`。主菜单 `t` 只读已保存的文档看板，适合 Linux / SSH；今日、近 7/30 天均以快照生成当天为基准，需要最新数据请先刷新。在“数据 → CSV”生成 `total.csv` 和 `reference-costs.csv`，固定文件名覆盖；已有 CSV 保留且不随报告更新。CLI 快照报告可用 `ocusage report ... --csv` 显式生成 CSV。
+`reports/` 默认生成 `report.html`、`report.md` 和精简文档看板 `report.txt`。主菜单 `t` 只读已保存的文档看板：用同一张表对比各时段的去重消息、Token 和参考费用，并按近 7 天 Token 列出前 5 个模型（占比以同期全部模型为分母）。会话排行列出累计 Token 前 5 的会话、消息数与参考费用。另有两张最近活跃榜：按最后消息时间分别列出 5 个不同的会话和模型（模型区分供应商），并展示其累计 Token。“最近活跃”使用快照时区；完整会话、设备和逐日趋势在 `v` 查看；今日、近 7/30 天均以快照生成当天为基准，需要最新数据请先刷新。在“数据 → CSV”生成 `total.csv` 和 `reference-costs.csv`，固定文件名覆盖；已有 CSV 保留且不随报告更新。CLI 快照报告可用 `ocusage report ... --csv` 显式生成 CSV。
 
 目录按需创建，空工作目录不会预先生成 `imports/`、`exports/`、`reports/`。正常使用后的结构为：
 

@@ -127,7 +127,10 @@ def _estimate(row, providers, settings=None, price_index=None):
             tariff = select_tariff(row, price, kind)
             if kind == 'deepseek_legacy':
                 _, rates = tariff
-                return sum(row[k] * rates[k] for k in ('input', 'cache_read', 'output')) / 1e6, False
+                keys = ('input', 'cache_read', 'output', 'reasoning')
+                if any(row[k] and rates.get(k) is None for k in keys):
+                    return 0.0, True
+                return sum(row[k] * (rates.get(k) or 0) for k in keys) / 1e6, False
             amount = context_amount(row, tariff)
             if amount is None:
                 return 0.0, True

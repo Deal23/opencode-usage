@@ -167,6 +167,27 @@ class PriceOverviewTests(unittest.TestCase):
                 self.assertNotIn(f'输入 ¥{3-rate:.4f}', text)
                 self.assertIn('推理 —', text)
 
+    def test_deepseek_legacy_can_explicitly_price_reasoning_peak_and_offpeak(self):
+        base = deepseek_rules()[0]
+        rule = dict(base, effective_from='2026-12-23', reasoning=4,
+                    peak={**base['peak'], 'reasoning': 8}, source='test')
+        for stamp, expected, label in (
+            ('2026-12-23 10:00:00', (100*2 + 5*.04 + 20*8 + 3*8) / 1e6, '峰时价'),
+            ('2026-12-23 12:00:00', (100 + 5*.02 + 20*4 + 3*4) / 1e6, '谷时价'),
+        ):
+            with self.subTest(stamp=stamp):
+                moment = datetime.fromisoformat(stamp + '+08:00')
+                row = dict(self.row('peak' if label == '峰时价' else 'off', 'deepseek', 'deepseek-flash'),
+                           created_ms=int(moment.timestamp()*1000), reasoning=3, cost=1)
+                text = self.checked_overview(row, [rule], expected)
+                self.assertIn(label, text)
+                self.assertIn('推理 ¥8.0000' if label == '峰时价' else '推理 ¥4.0000', text)
+                self.assertNotIn('本条缺推理单价', text)
+        partial = dict(base, effective_from='2026-12-23')
+        row = dict(self.row('missing', 'deepseek', 'deepseek-flash'), reasoning=3)
+        text = self.checked_overview(row, [partial], None)
+        self.assertIn('本条缺推理单价', text)
+
     def test_deepseek_unpriced_reasoning_cache_write_and_charge_only(self):
         rules = deepseek_rules()
         row = dict(self.row('reason', 'deepseek', 'deepseek-flash', cost=1), reasoning=1)

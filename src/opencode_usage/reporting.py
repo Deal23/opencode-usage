@@ -104,7 +104,12 @@ def reference_estimate(row, providers, settings=None, price_index=None):
     legacy = selected is not None and selected.get('pricing_type') == 'deepseek_legacy'
     builtin = (selected is None and row['model'] in ('deepseek-flash', 'deepseek-v4-pro')
                and not (settings and settings.get('deepseek_prices_migrated')))
-    return (0.0, True) if legacy or builtin else (amount, missing)
+    if legacy:
+        from .reference_costs import select_tariff
+        tariff = select_tariff(row, selected, 'deepseek_legacy')
+        if tariff is None or tariff[1].get('reasoning') is None:
+            return 0.0, True
+    return (0.0, True) if builtin else (amount, missing)
 
 
 def settings(home):
@@ -281,11 +286,13 @@ def validate(data):
                 raise ValueError('DeepSeek 峰谷日期无效') from exc
             if start_day > end_day:
                 raise ValueError('DeepSeek 峰谷日期无效')
-            for key in ('input', 'cache_read', 'output'):
-                for rates in (price, price['peak']):
+            for rates in (price, price['peak']):
+                for key in ('input', 'cache_read', 'output'):
                     rate = rates.get(key)
                     if not finite_number(rate) or rate < 0:
                         raise ValueError('DeepSeek 峰谷单价无效')
+                if 'reasoning' in rates and (not finite_number(rates['reasoning']) or rates['reasoning'] < 0):
+                    raise ValueError('DeepSeek 峰谷推理单价无效')
         elif price.get('pricing_type') == 'opencode_context':
             from .price_migration import validate_legacy_rule
             import re

@@ -52,6 +52,10 @@ class TextboardTests(unittest.TestCase):
         self.assertNotIn('model4', weekly)
         self.assertNotIn('model1', weekly)
         self.assertEqual(text.count('50.0 %'), 2)
+        weekly = text.split('── 近 7 天模型 · 按 Token 前 5 ──')[1].split('── 会话排行')[0]
+        self.assertRegex(weekly, r'参考费用')
+        self.assertRegex(weekly, r'50\.0 %\s+│\s+0\.00 元')
+        self.assertNotIn('最近活跃', weekly)
 
     def test_weekly_models_show_top_five_by_tokens(self):
         payload = self.payload()
@@ -62,6 +66,17 @@ class TextboardTests(unittest.TestCase):
         self.assertEqual([line.split(' / ')[0] for line in weekly.splitlines() if line.startswith('m')],
                          ['m6', 'm5', 'm4', 'm3', 'm2'])
         self.assertIn('28.6 %', weekly)  # 6 / 21, including the sixth model in the denominator.
+        self.assertRegex(weekly, r'm6 / intern\s+│\s+6 Token\s+│\s+28\.6 %\s+│\s+0\.00 元')
+
+    def test_model_costs_include_missing_prices_and_non_token_charges(self):
+        payload = self.payload()
+        payload['rows'][0].update(model='model3', cost=1.234, cost_missing=False)
+        payload['rows'][1].update(model='model3', cost=0.5, cost_missing=True)
+        text = textboard.render(payload, now=datetime(2026, 11, 18, tzinfo=timezone.utc))
+        weekly = next(line for line in text.split('── 会话排行')[0].splitlines() if 'model3 / intern' in line)
+        self.assertRegex(weekly, r'│\s+350 Token\s+│\s+100\.0 %\s+│\s+\*1\.73 元$')
+        recent = next(line for line in text.split('── 最近活跃模型 · 前 5 ──')[1].splitlines() if 'model3 / intern' in line)
+        self.assertRegex(recent, r'│\s+350 Token\s+│\s+\*1\.73 元\s+│\s+2026-11-18 08:00$')
 
     def test_model_last_activity_is_latest_message_not_last_token_charge(self):
         payload = self.payload()
@@ -71,6 +86,7 @@ class TextboardTests(unittest.TestCase):
         self.assertNotIn('最近活跃', usage)
         row = next(line for line in activity.splitlines() if 'model3 / intern' in line)
         self.assertIn('175 Token', row)
+        self.assertIn('0.00 元', row)
         self.assertTrue(row.endswith(payload['rows'][0]['t']))
 
     def test_periods_respect_report_timezone(self):
@@ -98,6 +114,17 @@ class TextboardTests(unittest.TestCase):
         self.assertNotIn('会话 2', text)
         self.assertNotIn('会话 0', text)
 
+    def test_recent_session_cost_includes_history_and_missing_prices(self):
+        payload = self.payload()
+        rows = payload['rows']
+        rows[0].update(sid='s', title='活跃会话', cost=1.234, cost_missing=False)
+        rows[1].update(sid='s', title='活跃会话', cost=0.5, cost_missing=True)
+        payload['rows'] = rows
+        text = textboard.render(payload)
+        recent = text.split('── 最近活跃会话 · 前 5 ──')[1].split('── 最近活跃模型')[0]
+        self.assertIn('参考费用', recent)
+        self.assertRegex(recent, r'1\. 活跃会话\s+│\s+350 Token\s+│\s+\*1\.73 元\s+│\s+2026-11-18 08:00')
+
     def test_recent_tables_rank_distinct_entries_by_activity_not_usage(self):
         payload = self.payload()
         base = payload['rows'][0]
@@ -112,7 +139,7 @@ class TextboardTests(unittest.TestCase):
             self.assertEqual(len(entries), 5)
             for rank, line in enumerate(entries, 1):
                 self.assertTrue(line.startswith(f'{rank}. ' + title.format(7-rank)))
-            self.assertRegex(entries[0], r'│\s+8 Token\s+│\s+2026-11-18 10:07$')
+            self.assertRegex(entries[0], r'│\s+8 Token\s+│\s+0\.00 元\s+│\s+2026-11-18 10:07$')
 
     def test_warnings_and_partial_cost_are_explicit(self):
         payload = self.payload()
@@ -180,9 +207,13 @@ class TextboardTests(unittest.TestCase):
         text = textboard.render(payload, now=datetime(2026, 11, 18, tzinfo=timezone.utc))
         lines = list(textboard.display_lines(text, 64))
         self.assertEqual(sum('┼' in line for line in lines), 5)
-        long_name = next(line for line in lines if line.startswith('长模型'))
-        self.assertRegex(long_name, r'…\s*│\s+175 Token\s+│\s+50\.0 %')
-        self.assertLessEqual(textboard.cell_width(long_name), 64)
+        weekly_name = next(line for line in lines if line.startswith('长模型'))
+        self.assertRegex(weekly_name, r'…\s*│\s+175 Token\s+│\s+50\.0 %\s+│\s+0\.00 元$')
+        self.assertLessEqual(textboard.cell_width(weekly_name), 64)
+        recent = lines[lines.index('── 最近活跃模型 · 前 5 ──'):]
+        recent_name = next(line for line in recent if line.startswith('1. 长模型'))
+        self.assertRegex(recent_name, r'…\s*│\s+175 Token\s+│\s+0\.00 元\s+│\s+2026-11-18 08:00$')
+        self.assertLessEqual(textboard.cell_width(recent_name), 64)
 
     def test_partial_cost_is_labelled_without_listing_all_missing_models(self):
         payload = self.payload()

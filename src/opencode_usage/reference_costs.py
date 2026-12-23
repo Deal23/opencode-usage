@@ -31,8 +31,9 @@ def select_tariff(row, price, kind):
             label, rates = '峰时价', price['peak']
         else:
             label, rates = '谷时价', price
-        # This tariff never supplied a reasoning or cache-write rate.
-        return label, {k: rates[k] for k in ('input', 'cache_read', 'output')}
+        # Historical tariffs lack reasoning and cache-write rates. An explicit
+        # rule may supply reasoning, but never infer an unbilled cache-write rate.
+        return label, {k: rates[k] for k in ('input', 'cache_read', 'output', 'reasoning') if k in rates}
     if kind not in ('reverix_legacy', 'opencode_context'):
         return '固定价', price
     return _context_tariff(row, price, overlay=kind == 'reverix_legacy')

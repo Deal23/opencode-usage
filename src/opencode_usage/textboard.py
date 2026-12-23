@@ -46,11 +46,14 @@ def wrap(text, width):
 
 SEP = ' │ '
 PERIOD = ('范围', 'Token', '消息', '参考费用')
-MODEL = ('模型 / 供应商', 'Token', '占比')
+MODEL = ('模型 / 供应商', 'Token', '占比', '参考费用')
 SESSION = ('会话标题', 'Token', '消息', '参考费用')
-RECENT_MODEL = (MODEL[0], '累计 Token', '最近活跃')
-RECENT_SESSION = (SESSION[0], '累计 Token', '最近活跃')
-RANK_HEADERS = (MODEL, SESSION, RECENT_MODEL, RECENT_SESSION, MODEL + ('最近活跃',), SESSION + ('最近活跃',))
+RECENT_MODEL = (MODEL[0], '累计 Token', '参考费用', '最近活跃')
+RECENT_SESSION = (SESSION[0], '累计 Token', '参考费用', '最近活跃')
+RANK_HEADERS = (MODEL, SESSION, RECENT_MODEL, RECENT_SESSION,
+                ('模型 / 供应商', 'Token', '占比'), ('会话标题', 'Token', '消息', '参考费用', '最近活跃'),
+                ('模型 / 供应商', 'Token', '累计 Token', '最近活跃'),
+                ('会话标题', 'Token', '累计 Token', '最近活跃'))
 
 
 def clip(text, width):
@@ -70,8 +73,8 @@ def token_amount(n):
     return f'{amount} Token'
 
 
-def reference_amount(cost, missing, messages):
-    amount = f'{cost:.4f} 元'
+def reference_amount(cost, missing, messages, digits=4):
+    amount = f'{cost:.{digits}f} 元'
     if missing:
         return '缺价' if missing == messages else '*' + amount
     return amount
@@ -140,7 +143,7 @@ def session_title(title, sid):
     return title if title and title != '未命名会话' else f"未命名 · {clean(sid[-8:]).replace('│', '|')}"
 
 
-def recent_activity(rows, header, key_for, name_for):
+def recent_totals(rows, key_for, name_for):
     # Dashboard rows are newest first (created_ms, before rounding for display).
     # Keep the first five distinct entries, but count their entire ledger history.
     latest = {}
@@ -149,11 +152,29 @@ def recent_activity(rows, header, key_for, name_for):
         if key not in latest:
             if len(latest) == 5:
                 continue
-            latest[key] = (name_for(row), row['t'], 0)
-        name, last, total = latest[key]
-        latest[key] = (name, last, total + row['tot'])
-    return [header, *[(f'{rank}. {name}', token_amount(total), last)
-                      for rank, (name, last, total) in enumerate(latest.values(), 1)]]
+            latest[key] = dict(name=name_for(row), last=row['t'], total=0, cost=0, missing=0, messages=0)
+        entry = latest[key]
+        entry['total'] += row['tot']
+        entry['cost'] += row['cost']
+        entry['messages'] += 1
+        entry['missing'] += int(bool(row.get('cost_missing')))
+    return latest.values()
+
+
+def recent_model_rows(rows):
+    entries = recent_totals(rows, lambda r: (r['prov'], r['model']),
+                            lambda r: clean(f"{r['model']} / {r['prov']}").replace('│', '|'))
+    return [RECENT_MODEL, *[(f"{rank}. {entry['name']}", token_amount(entry['total']),
+                             reference_amount(entry['cost'], entry['missing'], entry['messages'], 2), entry['last'])
+                            for rank, entry in enumerate(entries, 1)]]
+
+
+def recent_session_rows(rows):
+    entries = recent_totals(rows, lambda r: r['sid'],
+                            lambda r: session_title(r['title'], r['sid']))
+    return [RECENT_SESSION, *[(f"{rank}. {entry['name']}", token_amount(entry['total']),
+                               reference_amount(entry['cost'], entry['missing'], entry['messages'], 2), entry['last'])
+                              for rank, entry in enumerate(entries, 1)]]
 
 
 def render(payload, now=None, width=10000):
@@ -187,14 +208,19 @@ def render(payload, now=None, width=10000):
     totals = {}
     for r in week:
         key = (r['model'], r['prov'])
-        if r['tot']:
-            totals[key] = totals.get(key, 0) + r['tot']
-    if totals:
-        week_total = sum(totals.values())
+        entry = totals.setdefault(key, dict(total=0, cost=0, missing=0, messages=0))
+        entry['total'] += r['tot']
+        entry['cost'] += r['cost']
+        entry['messages'] += 1
+        entry['missing'] += int(bool(r.get('cost_missing')))
+    active = {key: entry for key, entry in totals.items() if entry['total']}
+    if active:
+        week_total = sum(entry['total'] for entry in active.values())
         models = [MODEL]
-        for (model, provider), n in sorted(totals.items(), key=lambda p: (-p[1], p[0]))[:5]:
+        for (model, provider), entry in sorted(active.items(), key=lambda p: (-p[1]['total'], p[0]))[:5]:
             name = clean(f'{model} / {provider}').replace('│', '|')
-            models.append((name, token_amount(n), f'{100*n/week_total:.1f} %'))
+            models.append((name, token_amount(entry['total']), f"{100*entry['total']/week_total:.1f} %",
+                           reference_amount(entry['cost'], entry['missing'], entry['messages'], 2)))
         lines += ['', '── 近 7 天模型 · 按 Token 前 5 ──', *table(models, width)]
 
     ranked = sorted((s for s in payload['sessions'] if s['total'] > 0),
@@ -208,12 +234,8 @@ def render(payload, now=None, width=10000):
         lines += ['', '── 会话排行 · 累计 Token 前 5 ──', *table(sessions, width)]
 
     if rows:
-        recent_sessions = recent_activity(rows, RECENT_SESSION, lambda r: r['sid'],
-                                          lambda r: session_title(r['title'], r['sid']))
-        recent_models = recent_activity(rows, RECENT_MODEL, lambda r: (r['prov'], r['model']),
-                                        lambda r: clean(f"{r['model']} / {r['prov']}").replace('│', '|'))
-        lines += ['', '── 最近活跃会话 · 前 5 ──', *table(recent_sessions, width),
-                  '', '── 最近活跃模型 · 前 5 ──', *table(recent_models, width)]
+        lines += ['', '── 最近活跃会话 · 前 5 ──', *table(recent_session_rows(rows), width),
+                  '', '── 最近活跃模型 · 前 5 ──', *table(recent_model_rows(rows), width)]
 
     alerts = list(payload.get('warnings', []))
     missing = sum(bool(r.get('cost_missing')) for r in rows)

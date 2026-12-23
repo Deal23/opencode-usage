@@ -364,6 +364,12 @@ class DeepSeekReasoningTests(unittest.TestCase):
         self.assertFalse(missing)
         self.assertAlmostEqual(amount, 1 + 14/1_000_000)
 
+    def test_deepseek_legacy_rejects_negative_peak_reasoning_rate(self):
+        rule = deepseek_rules()[0]
+        rule['peak'] = dict(rule['peak'], reasoning=-1)
+        with self.assertRaisesRegex(ValueError, '推理单价无效'):
+            reporting.validate(dict(reporting.DEFAULTS, prices=[rule]))
+
     def test_reference_refresh_leaves_uncertain_reasoning_rows_retryable(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

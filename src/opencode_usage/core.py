@@ -51,13 +51,14 @@ def metadata_schema(c):
 
 
 def _merged_usage(row, old):
-    """The four identity fields must match; keep each counter and cost at its high water."""
+    """Session, provider and model must match; retries can move creation time."""
     values = tuple(row[k] for k in FIELDS[1:])
     if old is None:
         return values
-    if old[:4] != values[:4]:
+    if old[0] != values[0] or old[2:4] != values[2:4]:
         return None
-    return values[:4] + tuple(max(n, p) for n, p in zip(values[4:], old[4:]))
+    return (values[0], max(values[1], old[1]), *values[2:4],
+            *tuple(max(n, p) for n, p in zip(values[4:], old[4:])))
 
 
 def compare(row, old):

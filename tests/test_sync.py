@@ -583,6 +583,7 @@ class SyncTests(unittest.TestCase):
         snapshot = dict(version=2, device='remote', records=[self.row])
         old = tuple(self.row[k] for k in core.FIELDS[1:])
         for key, row in (('same', self.row), ('updated', dict(self.row, output=self.row['output']+1)),
+                         ('updated', dict(self.row, created_ms=self.row['created_ms']+1)),
                          ('conflicts', dict(self.row, model='different'))):
             self.assertEqual(core.compare(row, old), key)
             data = dict(snapshot, records=[row])
@@ -592,6 +593,18 @@ class SyncTests(unittest.TestCase):
                     merge_snapshot(data, self.ledger)
             else:
                 self.assertEqual(merge_snapshot(data, self.ledger)[key], 1)
+
+    def test_retry_timestamp_is_mutable_but_keeps_high_water(self):
+        from opencode_usage.sync import merge_snapshot
+        core.store([self.row], self.ledger)
+        newer = dict(self.row, created_ms=2000, input=8)
+        snapshot = dict(version=2, device='remote', records=[newer])
+        self.assertEqual(merge_snapshot(snapshot, self.ledger)['updated'], 1)
+        older = dict(self.row, created_ms=1500, output=4)
+        snapshot['records'] = [older]
+        self.assertEqual(merge_snapshot(snapshot, self.ledger)['updated'], 1)
+        with closing(core.readonly(self.ledger)) as db:
+            self.assertEqual(db.execute('SELECT created_ms,input,output FROM usage').fetchone(), (2000, 8, 4))
 
     def test_unchanged_refresh_omits_zero_counts_and_repeated_paths(self):
         from opencode_usage.automation import refresh

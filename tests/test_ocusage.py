@@ -721,6 +721,17 @@ class UsageTests(unittest.TestCase):
         with closing(sqlite3.connect(self.ledger)) as c:
             self.assertEqual(c.execute("SELECT input, cost FROM usage").fetchone(), (20, 0.5))
 
+    def test_retry_timestamp_and_usage_update_is_collected(self):
+        ocusage.collect(self.db, self.ledger)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            data = json.loads(c.execute("SELECT data FROM session_message WHERE id='m'").fetchone()[0])
+            data['time'] = {'created': 2000}
+            data['tokens'] = {'input': 7, 'output': 3}
+            c.execute("UPDATE session_message SET time_created=2000,data=? WHERE id='m'", (json.dumps(data),))
+        ocusage.collect(self.db, self.ledger)
+        with closing(ocusage.readonly(self.ledger)) as c:
+            self.assertEqual(c.execute('SELECT created_ms,input,output FROM usage').fetchone(), (2000, 7, 3))
+
     def test_incompatible_change_rolls_back(self):
         ocusage.collect(self.db, self.ledger)
         with closing(sqlite3.connect(self.db)) as c, c:

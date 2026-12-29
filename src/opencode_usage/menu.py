@@ -71,7 +71,7 @@ def merge_files(paths, home, config):
         unique.setdefault(Path(p).resolve(), Path(p))
     for source in unique.values():
         try:
-            data = core.read_snapshot(source)
+            data = core.verified_snapshot(source)
             info = actions.preview(data, ledger)
             notice(f"{Path(source).name} · {info['device']} · {info['start']} — {info['end']}")
             notice(f"新增 {info['added']} · 更新 {info['updated']} · 重复/旧值 {info['same']} · 冲突 {info['conflicts']} · {'含标题/路径' if info['metadata'] else '无标题/路径'}")
@@ -139,8 +139,13 @@ def main():
     from .terminal import configure_output
     configure_output()
     try:
+        from .maintenance import Scheduler
         with workspace_lock(core.DEFAULT_LEDGER.parent):
-            command = _main()
+            scheduler = Scheduler()
+            try:
+                command = _main(scheduler)
+            finally:
+                scheduler.close()
         if command:
             import os
             import subprocess
@@ -219,6 +224,7 @@ def diagnostics(home, config):
     from .sync import status as sync_status
     result = diagnose(home, config)
     labels = {'source': ('本机数据库', '在设置中检查数据库路径'),
+              'pricing': ('价格设置', '核对价格文件、规则日期及汇率'),
               'ledger': ('历史台账', '检查磁盘或从有效备份恢复，不要删除台账'),
               'exchange': ('快照交换目录', '检查目录是否存在且可写')}
     for check in result['checks']:
@@ -418,7 +424,11 @@ def sync_preferences(home, config):
                             sync_file(home, config['active_price_file'], 'append')
                         except (ValueError, OSError) as exc:
                             notice(f'无法合并共享价格：{exc}；本地价格可能过期。', 'warn')
-                            if prompt('仍使用本地价格？输入 LOCAL 确认：').strip() != 'LOCAL':
+                            if '价格规则冲突' in str(exc):
+                                if prompt('备份本地并使用共享同键价格？输入 MERGE 确认：').strip() != 'MERGE':
+                                    continue
+                                sync_file(home, config['active_price_file'], 'overwrite')
+                            elif prompt('仍使用本地价格？输入 LOCAL 确认：').strip() != 'LOCAL':
                                 continue
                     config.pop('active_price_file', None)
                 elif value:
@@ -605,6 +615,10 @@ def price_entry(home, device):
     current = report_settings(home)
     validate(dict(current, prices=[*current['prices'], rule]))
     count = prices.preview_rule(home, rule)
+    from .pricing.engine import price_providers
+    channels = price_providers(rule['provider'])
+    if len(channels) > 1:
+        notice('、'.join(channels) + ' 共用此价格。')
     notice(f'价格预览：{rule}；预计补算 {count} 条。已保存的参考费用不会改变；历史回算仅为估算。')
     if prompt('确认保存并补算？[y/N]：').strip().lower() != 'y':
         return
@@ -674,7 +688,7 @@ def data_menu(home, config, device):
             notice(f'操作未完成：{exc}；已保存历史保留。', 'error')
 
 
-def _main():
+def _main(scheduler=None):
     home = core.DEFAULT_LEDGER.parent
     config_path = home / "menu-config.json"
     try:
@@ -762,13 +776,15 @@ def _main():
         )
         def settings_from_browser(action, data):
             return web_actions.settings_from_browser(browser_settings, action, data)
+        if scheduler:
+            scheduler.start(home, config, refresh_from_browser)
         while True:
             summary = actions.summary(home)
             pending = len(snapshot_files(inbox(home)))
             if pending:
                 summary += f'\n待重试导入 {pending} 份 · 数据 → r'
             menu(__version__, config["device_name"], home.resolve(), '\n'.join(v for v in (status, summary) if v))
-            choice = prompt("选择 [0-4/v/t/?]：").strip().lower()
+            choice = prompt("选择操作：").strip().lower()
             if restart_required.is_set() and choice != '0':
                 notice('更新或迁移已完成，请选择 0 退出并重新运行 OCU。', 'warn')
                 continue

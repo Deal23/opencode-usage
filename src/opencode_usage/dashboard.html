@@ -6,11 +6,149 @@
 @@CSS@@
 </style></head><body><main class="wrap">
 <header class="hero">
-  <div><div class="report-title"><h1>用量总览</h1><span id="readonly-banner" role="status" title="刷新报告或管理会话，请从 OCU 主菜单打开。" hidden>只读报告</span></div>
+  <div><div class="report-title"><h1>OpenCode 用量</h1><button type="button" class="version-button" id="version-check" title="检查更新" aria-label="检查更新，当前版本 @@VERSION@@">v@@VERSION@@</button><span id="readonly-banner" role="status" title="刷新报告或管理会话，请从 OCU 主菜单打开。" hidden>只读报告</span></div>
     <p class="report-meta"><span>数据日期 <b>@@START@@ — @@END@@</b></span><span>生成于 @@GENERATED@@ ·　北京时间</span></p></div>
-  <div class="report-actions"><div class="hero-actions"><button type="button" class="session-button primary" id="refresh-report">刷新报告</button><button type="button" class="session-button" id="view-local" aria-controls="local-sessions">本机会话</button><button type="button" class="session-button" id="settings-open">设置</button><button type="button" class="version-button" id="version-check" title="检查更新" aria-label="检查更新，当前版本 @@VERSION@@">v@@VERSION@@</button></div><span id="refresh-status" role="status"></span></div>
+  <div class="report-actions"><div class="hero-actions">
+    <button type="button" class="session-button primary" id="refresh-report">刷新报告</button>
+    <button type="button" class="session-button" id="settings-open" aria-haspopup="dialog">设置</button>
+    <button type="button" id="theme-toggle" aria-pressed="false" aria-label="深色模式" title="切换深色模式">
+      <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path class="moon" d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/>
+        <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></g>
+      </svg><span>深色模式</span>
+    </button>
+  </div><span id="refresh-status" role="status"></span></div>
 </header>
-<dialog id="settings-dialog" aria-labelledby="settings-title"><div class="dialog-heading"><h2 id="settings-title">设置</h2><button type="button" id="settings-close">关闭</button></div><details class="settings-group" open><summary>常规设置</summary><h3>设备与数据源</h3><div class="settings-row"><label>设备名称 <input id="device-name" type="text"></label><button class="session-button" type="button" id="device-save">更新设备</button></div><div class="settings-row"><label>数据库路径 <input id="source-path" type="text"></label><button class="session-button" type="button" id="source-save">更新数据源</button></div><h3>报告设置</h3><label class="settings-check"><input id="settings-updates" type="checkbox"> 启动时检查更新</label><div class="settings-row"><label>UTC 时差 <input id="settings-timezone" type="number" min="-12" max="14" step="any"></label><label>美元汇率 <input id="settings-rate" type="number" min="0.000001" max="10000" step="any"></label><button type="button" class="session-button" id="settings-save">更新报告设置</button></div><p class="group-status" role="status"></p></details><details class="settings-group"><summary>同步设置</summary>
+<nav id="dashboard-nav" aria-label="看板导航">
+  <button id="nav-overview" aria-pressed="true">用量总览</button><button id="nav-costs" aria-pressed="false">费用分析</button>
+  <button id="prices-open" aria-controls="prices-dialog" aria-haspopup="dialog">模型价格</button>
+  <button id="nav-expenses" aria-haspopup="dialog" aria-controls="expenses-dialog">实际支出</button>
+  <button id="view-local" aria-controls="local-sessions">本机会话</button>
+  <button id="nav-backups" aria-haspopup="dialog" aria-controls="backups-dialog">备份与恢复</button>
+</nav>
+<dialog id="expenses-dialog" aria-labelledby="expenses-title">
+  <div class="dialog-heading"><h2 id="expenses-title">实际支出与预算</h2><button data-close-dialog>关闭</button></div>
+  <div class="settings-row"><label>统计月份<input type="month" id="expense-month"></label><label>供应商筛选<select id="expense-filter"></select></label></div>
+  <div id="expense-overview"></div>
+  <details class="explain"><summary>支出、余额与预算怎么算？</summary>
+    <p>订阅、按量付费和充值按付款日计入支出。余额 = 累计充值 + 赠送 − 余额抵扣。预算按供应商和自然月核对，参考费用取当月完整台账。</p>
+  </details>
+  <h3 id="expense-heading">新增记录</h3>
+  <form id="expense-form">
+    <div class="settings-fields">
+      <label>供应商<input id="expense-provider" list="expense-providers" required maxlength="200"></label><datalist id="expense-providers"></datalist>
+      <label>类型<select id="expense-kind"><option>订阅</option><option>按量付费</option><option>充值</option><option>赠送</option><option>余额抵扣</option><option>月预算</option></select></label>
+      <label>金额（元）<input type="number" id="expense-amount" min="0" step=".01" required></label>
+      <label>日期<input type="date" id="expense-date" required></label>
+      <label>到期日（可选）<input type="date" id="expense-end"></label>
+    </div>
+    <div class="settings-row"><label>备注<input id="expense-note" maxlength="500"></label><button class="primary">保存记录</button><button type="button" id="expense-reset">重置</button></div>
+  </form>
+  <p id="expense-status" role="status"></p><div id="expense-rows" class="scroll"></div>
+</dialog>
+<dialog id="backups-dialog" aria-labelledby="backups-title">
+  <div class="dialog-heading"><h2 id="backups-title">备份与恢复</h2><button data-close-dialog>关闭</button></div>
+  <p class="note">完整备份含台账、价格、支出、配置及同步状态，可能包含个人信息。恢复完整备份会在工作目录旁创建独立副本。台账恢复会替换当前台账。</p>
+  <div class="toolbar"><button class="primary" id="snapshot-workspace">创建完整备份</button><button id="snapshot-ledger">备份台账</button><button id="check-backups">重新校验</button></div>
+  <p role="status" id="backup-info"></p><div class="scroll" id="backup-table"></div>
+</dialog>
+<dialog id="prices-dialog" aria-labelledby="prices-title">
+  <div class="dialog-heading"><h2 id="prices-title">模型价格</h2><button type="button" id="prices-close">关闭</button></div>
+  <div id="prices-panel" hidden>
+    <div class="toolbar price-toolbar">
+      <div class="period-controls price-tabs" role="group" aria-label="价格视图">
+        <button type="button" id="price-latest" aria-pressed="true">我的模型</button>
+        <button type="button" id="price-unpriced" aria-pressed="false">待补价</button>
+        <button type="button" id="price-files" aria-pressed="false">全部规则</button>
+        <button type="button" id="price-recalc" aria-pressed="false">重算</button>
+        <button type="button" id="price-history" aria-pressed="false">修改历史</button>
+      </div>
+      <input type="search" id="price-search" placeholder="搜索供应商、模型或来源" aria-label="搜索价格">
+      <button type="button" id="price-new">新增价格</button>
+    </div>
+    <p class="note" id="prices-status" role="status"></p>
+    <p id="price-feedback" role="status"></p>
+    <div id="price-journal" hidden></div>
+    <div id="price-content" hidden>
+      <div id="price-list">
+      <div id="price-tools" class="toolbar">
+        <button id="rule-export">导出 JSON</button><button id="rule-csv">导出 CSV</button>
+        <button id="rule-import">导入价格表</button><input type="file" id="rule-file" accept=".json,.csv" hidden>
+        <button id="rule-adjust">调整所选倍率</button>
+        <button id="rule-delete" class="session-button-danger">删除所选规则</button>
+        <div id="rule-selection" hidden><span role="status"></span><button class="detail-link" id="rule-clear">清空选择</button></div>
+      </div>
+      <div id="price-rules" tabindex="0" role="region" aria-label="模型价格列表"></div>
+      <details class="explain price-file-info"><summary>价格文件路径</summary><p id="price-path"></p></details>
+      </div>
+      <section id="price-editor" hidden aria-labelledby="price-editor-title">
+      <div class="toolbar"><button id="price-back" type="button">‹ 返回列表</button><h3 id="price-editor-title">新增价格</h3><button id="price-copy">复制为新价</button><button id="price-free">设为免费</button></div>
+      <p class="note" id="price-hint"></p>
+      <div class="settings-fields" id="price-identity">
+        <div id="price-summary" hidden><b></b><p class="note"></p></div>
+        <label>供应商<input id="price-provider"></label><label>模型<input id="price-model"></label>
+        <label id="price-date-field">生效日期<input id="price-date" type="date"></label>
+        <label>币种<select id="price-currency"><option>CNY</option><option>USD</option></select></label>
+      </div>
+      <p class="note" id="price-unit">每百万 Token 单价。留空表示未知，0 表示免费。</p>
+      <div class="settings-fields" id="price-base" role="group" aria-label="基础单价" aria-describedby="price-unit">
+        <label>输入<input id="price-input" type="number" min="0" step="any"></label>
+        <label>输出<input id="price-output" type="number" min="0" step="any"></label>
+        <label>推理<input id="price-reasoning" type="number" min="0" step="any"></label>
+        <label>缓存读<input id="price-cache_read" type="number" min="0" step="any"></label>
+        <label>缓存写<input id="price-cache_write" type="number" min="0" step="any"></label>
+      </div>
+      <div id="price-bands" hidden></div>
+      <details id="price-advanced"><summary>更多选项 · 倍率、阶梯与来源</summary>
+        <div class="settings-fields"><label>倍率（0.8 表示八折）<input id="price-factor" type="number" value="1" min="0" max="10000" step="any"></label>
+        <label>美元锁定汇率（可选）<input id="price-fx" type="number" min="0.000001" max="10000" step="any"></label></div>
+        <div id="custom-tiers"><p class="note">上下文 = 输入 + 缓存读写。使用超过的最高阈值，空白项继承基础价。</p>
+        <div id="price-tiers"></div><button id="tier-add">添加阶梯</button>
+        </div>
+        <div id="price-rule-fields" class="settings-row"><label>价格来源<input id="price-source" placeholder="网址或说明"></label></div>
+      </details>
+      <label class="settings-check"><input id="price-override" type="checkbox" aria-controls="price-messages">只改指定消息，不改价格规则</label>
+      <div id="price-messages" hidden>
+        <div class="settings-fields">
+          <label>处理方式<select id="lock-mode"><option value="rate">锁定单价</option><option value="total">锁定每条总费用</option><option value="auto">恢复自动计价</option></select></label>
+          <label id="amount-field" hidden>每条金额（CNY）<input id="lock-amount" type="number" step="any" min="0"></label>
+          <label>范围<select id="lock-scope"><option value="ids">勾选消息（可跨页）</option><option value="all">全选符合条件的历史</option></select></label>
+        </div>
+        <div id="lock-batch" hidden>
+          <p class="note">使用下方独立范围及上方供应商、模型；空白表示全部。按台账实时查询，覆盖所有页。恢复自动计价时，仍缺价的消息会跳过。</p>
+          <div class="settings-fields"><label>开始日期<input type="date" id="lock-start"></label><label>结束日期<input type="date" id="lock-end"></label><label>设备<select id="lock-device"></select></label><label>项目<select id="lock-project"></select></label><label>会话 ID<input id="lock-session"></label></div>
+          <label class="settings-check"><input id="lock-missing" type="checkbox">仅补算缺价消息</label>
+          <label class="settings-check"><input id="lock-exclude" type="checkbox" checked>排除手动锁定</label>
+        </div>
+        <div id="lock-explicit">
+        <p class="note">显示当前全局筛选内的匹配消息。锁定单价随用量变化重新计算，锁定总费用保持金额。搜索、翻页保留勾选。</p>
+        <div class="settings-row"><label>查找消息<input type="search" id="price-query" placeholder="日期、会话、消息 ID、设备或项目"></label></div>
+        <div class="scroll five-rows" tabindex="0" role="region" aria-label="选择要覆盖的消息">
+          <table><thead><tr><th class="l">选择 / 时间</th><th>参考费用</th><th>Token</th><th class="l">会话 / 消息 ID</th><th class="l">设备</th></tr></thead><tbody id="price-rows"></tbody></table>
+        </div>
+        <div class="pagination"><span id="price-count"></span><button type="button" id="price-prev">上一页</button><button type="button" id="price-next">下一页</button></div>
+        <div class="toolbar"><span id="selected-count"></span><button id="price-page-all">全选本页</button><button id="price-clear">清空选择</button></div>
+        </div>
+      </div>
+      <div class="toolbar price-submit"><button class="session-button primary" type="button" id="price-save">预览并保存</button><button id="job-cancel" hidden>取消任务</button></div>
+      </section>
+    </div>
+  </div>
+</dialog>
+<dialog id="settings-dialog" aria-labelledby="settings-title">
+<div class="dialog-heading"><h2 id="settings-title">设置</h2><button type="button" id="settings-close">关闭</button></div>
+<details class="settings-group" open><summary>常规设置</summary>
+<div class="settings-row"><label>设备名称 <input id="device-name" type="text"></label><button class="session-button" type="button" id="device-save">更新设备</button></div>
+<div class="settings-row"><label>数据库路径 <input id="source-path" type="text"></label><button class="session-button" type="button" id="source-save">更新数据源</button></div>
+<h3>报告设置</h3>
+<label class="settings-check"><input id="settings-updates" type="checkbox"> 启动时检查更新</label>
+<details class="explain"><summary>历史汇率</summary>
+<label class="message-query">历史美元汇率（每行：生效日期 汇率）<textarea id="fx-history" rows="3" placeholder="2026-01-01 7.1"></textarea></label>
+</details>
+<div class="settings-row"><label>UTC 时差 <input id="settings-timezone" type="number" min="-12" max="14" step="any"></label><label>美元汇率 <input id="settings-rate" type="number" min="0.000001" max="10000" step="any"></label><button type="button" class="session-button" id="settings-save">更新报告设置</button></div>
+<p class="group-status" role="status"></p></details>
+<details class="settings-group"><summary>同步设置</summary>
+<button id="nav-sync" class="detail-link">查看同步状态</button>
 <div class="settings-row"><label>本机价格文件 <input id="active-price-file" type="text" placeholder="留空使用工作目录默认文件"></label><button type="button" class="session-button" id="price-file-save">保存价格文件</button></div>
 <h3>设备间同步</h3>
 <div class="settings-fields"><label>交换目录 <input id="sync-exchange" type="text" placeholder="留空关闭同步"></label><label>价格同步文件 <input id="sync-price-file" type="text" placeholder="JSON 文件路径，留空关闭"></label></div>
@@ -21,13 +159,25 @@
 <label class="settings-check"><input id="export-keep-latest" type="checkbox"> 自定义目录仅保留本设备最新自动快照（刷新时清理有本机回执的旧文件）</label>
 <div class="settings-row"><label>默认导出目录 <input id="export-dir" type="text" placeholder="留空使用工作目录默认位置"></label><button class="session-button" type="button" id="export-dir-save">保存导出设置</button></div>
 <p class="note">指定文件时以 .json 或 .json.gz 后缀为准。完整快照含标题和路径，仅交给可信设备。</p>
-<label class="settings-check"><input id="snapshot-metadata" type="checkbox" checked> 本次导出包含标题和项目路径</label><div class="settings-row"><label>导出路径 <input id="snapshot-path" type="text" placeholder="默认目录"></label><button class="session-button" type="button" id="export-snapshot">导出快照</button></div><h3>工作目录</h3><div class="settings-row"><label>当前目录 <input id="workspace-path" type="text" readonly></label><button class="session-button" type="button" id="open-workspace">打开</button><button class="session-button" type="button" id="migrate-workspace">迁移</button></div><h3>模型价格</h3><p class="note">价格文件：<span id="price-path">加载中</span></p><button class="session-button" type="button" id="prices-load">加载模型价格</button><div id="prices-panel" hidden><p id="prices-status" role="status"></p><label>缺价模型 <select id="price-missing"><option value="">请选择或手动输入</option></select></label><div class="settings-fields"><label>供应商 <input id="price-provider"></label><label>模型 <input id="price-model"></label><label>生效日期 <input id="price-date" type="date"></label><label>币种 <select id="price-currency"><option>CNY</option><option>USD</option></select></label></div>
-<p class="note" id="price-unit">每百万 Token 单价：留空为未知，0 表示该项免费。分档、分时价格请编辑价格文件。</p>
-<div class="settings-fields" role="group" aria-label="固定单价" aria-describedby="price-unit"><label>输入 <input id="price-input" type="number" min="0" step="any"></label><label>输出 <input id="price-output" type="number" min="0" step="any"></label><label>推理 <input id="price-reasoning" type="number" min="0" step="any"></label><label>缓存读 <input id="price-cache_read" type="number" min="0" step="any"></label><label>缓存写 <input id="price-cache_write" type="number" min="0" step="any"></label></div><div class="settings-row"><label>价格来源 <input id="price-source" placeholder="网址或说明"></label><button class="session-button" type="button" id="price-save">预览并保存</button></div><details><summary>已保存的自定义规则</summary><pre id="price-rules"></pre></details></div>
+<label class="settings-check"><input id="snapshot-metadata" type="checkbox" checked> 本次导出包含标题和项目路径</label><div class="settings-row"><label>导出路径 <input id="snapshot-path" type="text" placeholder="默认目录"></label><button class="session-button" type="button" id="export-snapshot">导出快照</button></div><h3>工作目录</h3><div class="settings-row"><label>当前目录 <input id="workspace-path" type="text" readonly></label><button class="session-button" type="button" id="open-workspace">打开</button><button class="session-button" type="button" id="migrate-workspace">迁移</button></div>
 <h3>台账维护</h3>
 <div class="settings-row"><label class="settings-check"><input id="backup-compress" type="checkbox" aria-describedby="backup-compress-note"> 压缩新台账备份（gzip）</label><button class="session-button" type="button" id="backup-settings-save">保存备份设置</button></div>
 <p class="note" id="backup-compress-note">仅影响新备份，两种格式合计轮换。旧版 OCU 无法恢复压缩备份。</p>
-<div class="toolbar" id="settings-actions"><button class="session-button" type="button" id="install-update">更新程序</button><button class="session-button" type="button" data-action="export-csv">导出 CSV</button><button class="session-button" type="button" id="import-snapshot">导入快照</button><button class="session-button" type="button" data-action="backup-create">备份台账</button><button class="session-button" type="button" data-action="backup-restore">恢复备份</button><button class="session-button" type="button" data-action="diagnose">运行诊断</button></div><p class="note">自动备份仅含台账。换机请另存 ledger.db、价格文件（含外置文件）及已有的 report-settings.json；新设备使用独立身份。</p><p class="group-status" role="status"></p></details><p id="settings-status" role="status"></p></dialog><dialog id="confirm-dialog" aria-labelledby="confirm-title"><h2 id="confirm-title"></h2><p id="confirm-message" style="white-space:pre-wrap;overflow-wrap:anywhere"></p><input id="confirm-input" type="text" style="width:100%" hidden><div class="toolbar"><button type="button" class="session-button" id="confirm-cancel">取消</button><button type="button" class="session-button" id="confirm-accept">确认</button></div></dialog>
+<div class="toolbar" id="settings-actions">
+  <button type="button" id="import-snapshot">导入快照</button>
+  <button type="button" data-action="export-csv">导出 CSV</button>
+  <button type="button" data-action="diagnose">运行诊断</button>
+  <button type="button" id="install-update">更新程序</button>
+</div>
+<p class="note">自动备份仅含台账。换机前请在「备份与恢复」创建完整备份。</p>
+<p class="group-status" role="status"></p></details><p id="settings-status" role="status"></p></dialog>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-message"></p>
+  <details id="confirm-details" class="explain" hidden><summary>查看完整变更</summary><pre></pre></details>
+  <input id="confirm-input" type="text" style="width:100%" hidden>
+  <div class="toolbar"><button type="button" class="session-button" id="confirm-cancel">取消</button><button type="button" class="session-button" id="confirm-accept">确认</button></div>
+</dialog>
 <div class="card overview-panel">
 <section class="scope-panel" aria-labelledby="scope-title">
   <h2 id="scope-title">筛选范围</h2>
@@ -41,6 +191,15 @@
     <div class="scope-actions"><label class="compare-toggle"><input type="checkbox" id="compare-previous" aria-controls="period-comparison period-breakdown"> 对比上期</label><button type="button" class="session-button" id="greset">重置筛选</button></div>
   </div>
   <button type="button" class="session-button scope-chip" id="gproject-clear" hidden><span></span> <span aria-hidden="true">×</span></button>
+  <details class="explain" id="view-options"><summary>常用筛选、表格列与自动刷新</summary>
+    <div class="toolbar"><select id="favorites" aria-label="收藏的筛选"></select><button id="favorite-save">收藏筛选</button><button id="favorite-load">应用</button><button id="favorite-remove">移除</button></div>
+    <div class="toolbar" id="column-options"></div>
+    <div id="refresh-options" hidden>
+      <div class="settings-row"><label>OCU 运行时自动刷新间隔（分钟，0 关闭）<input type="number" id="auto-minutes" min="0" max="1440" value="0"></label><button id="auto-save">保存</button></div>
+      <label class="settings-check"><input type="checkbox" id="sync-locks">在可信设备间随快照交换锁定单价与总费用（双方需开启，冲突保留本机）</label>
+      <p class="note" id="auto-status" role="status"></p>
+    </div>
+  </details>
 <dialog id="gdate-dialog" class="filter-dialog date-dialog" aria-labelledby="gdate-dialog-title"><div class="dialog-heading"><h2 id="gdate-dialog-title">日期筛选</h2><div class="dialog-actions"><button type="button" id="gdate-clear">清除日期</button><button type="button" id="gdate-close">完成</button></div></div><div class="date-presets" role="group" aria-label="日期快捷筛选"><button type="button" data-date-range="all" aria-pressed="true">全部</button><button type="button" data-date-range="7" aria-pressed="false">近 7 天</button><button type="button" data-date-range="30" aria-pressed="false">近 30 天</button><button type="button" data-date-range="month" aria-pressed="false">数据当月</button></div><div class="date-fields"><label>开始日期 <input type="date" id="gfrom" aria-describedby="date-error"></label><label>结束日期 <input type="date" id="gto" aria-describedby="date-error"></label></div><p class="filter-error" id="date-error" role="alert" hidden>开始日期不能晚于结束日期。</p></dialog>
 <div class="filter-empty" id="filter-empty" hidden><strong id="filter-empty-title">没有符合筛选条件的数据</strong><p id="filter-empty-note"></p><button type="button" class="session-button" id="empty-reset">重置筛选</button><button type="button" class="session-button" id="empty-refresh" hidden>刷新报告</button></div>
 <dialog id="gprovider-dialog" class="filter-dialog" aria-labelledby="gprovider-dialog-title"><div class="dialog-heading"><h2 id="gprovider-dialog-title">筛选供应商</h2><button type="button" id="gprovider-close">完成</button></div><label class="filter-mode">筛选方式 <select id="gprovider-mode"><option value="include">包含所选</option><option value="exclude">排除所选</option></select></label><div class="filter-search"><input type="search" id="gprovider-search" placeholder="搜索供应商…" autocomplete="off" aria-label="搜索供应商"><button type="button" class="session-button" id="gprovider-search-clear" hidden>清除</button></div><p class="filter-result" id="gprovider-result" role="status"></p><div id="gprovider-options" class="filter-dialog-options" tabindex="0" role="region" aria-label="供应商选项">
@@ -70,6 +229,13 @@
 </section>
 </div>
 
+<section class="card cost-panel" id="cost-panel" hidden>
+  <div class="section-heading"><h2>费用分析</h2><p>按全局筛选汇总 · 参考费用与原始费用分别统计</p></div>
+  <div id="cost-metrics" class="kpis"></div><p id="cost-alert" role="status"></p>
+  <div class="toolbar"><label>分组 <select id="cost-group"><option value="provider">供应商</option><option value="model">模型</option><option value="project">项目</option><option value="device">设备</option></select></label>
+  <label>日环比提醒阈值（%）<input id="cost-threshold" type="number" min="0" value="50"></label></div>
+  <div class="scroll" id="cost-table"></div><p class="note">缓存命中率按缓存读占输入和缓存读写之和估算。节省额仅按可匹配的固定或阶梯单价模拟缓存读改为普通输入的差额，未计缓存写成本；历史账单可能不同。设备分项可重叠。</p>
+</section>
 <div class="activity-layout">
   <section class="card activity-card" aria-labelledby="trend-title">
     <div class="section-heading"><h2 id="trend-title">每日趋势</h2><p>柱：Token · 线：参考花费</p></div>
@@ -112,14 +278,14 @@
 </details>
 
 <details class="card sync-panel" id="message-details"><summary>消息明细</summary>
-  <div class="toolbar" id="message-scope" hidden><button type="button" class="session-button scope-chip" id="message-scope-clear" aria-controls="tab"><span></span> <span aria-hidden="true">×</span></button><button type="button" class="session-button" id="message-prices" aria-controls="settings-dialog" hidden>模型价格</button></div>
+  <div class="toolbar" id="message-scope" hidden><button type="button" class="session-button scope-chip" id="message-scope-clear" aria-controls="tab"><span></span> <span aria-hidden="true">×</span></button><button type="button" class="session-button" id="message-prices" aria-controls="prices-dialog" aria-haspopup="dialog" hidden>补充模型价格</button></div>
   <div class="message-toolbar">
     <div class="message-query"><label for="q">搜索消息</label><input type="search" id="q" placeholder="模型 / 会话 / 项目 / 设备…" autocomplete="off"></div>
     <div class="message-actions"><span class="muted" id="count" role="status" aria-live="polite"></span><button type="button" class="session-button" id="export-filtered">导出当前筛选 CSV</button></div>
   </div>
   <span class="export-status" id="export-status" role="status" aria-live="polite"></span>
   <div class="scroll five-rows" tabindex="0" role="region" aria-label="消息明细列表"><table id="tab"><thead><tr>
-    <th data-k="tot">总 token</th><th data-k="cost">参考花费</th><th class="l" data-k="t">时间（北京时间）</th><th class="l" data-k="model">模型</th><th class="l" data-k="title">会话</th><th data-k="in">输入</th><th data-k="out">输出</th><th data-k="reason">推理</th><th data-k="cr">缓存读</th><th class="l" data-k="devices">设备来源</th><th class="l" data-k="proj">项目</th>
+    <th data-k="tot">总 token</th><th data-k="cost">参考花费</th><th class="l" data-k="t">时间（北京时间）</th><th class="l" data-k="model">模型</th><th class="l" data-k="title">会话</th><th data-k="in">输入</th><th data-k="out">输出</th><th data-k="reason">推理</th><th data-k="cr">缓存读</th><th class="l" data-k="devices">设备来源</th><th class="l" data-k="proj">项目</th><th class="l" data-k="price_source">计价来源</th>
   </tr></thead><tbody></tbody></table></div>
   <p class="note csv-source">完整明细：@@CSVPATH@@</p>
 </details>

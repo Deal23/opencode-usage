@@ -63,6 +63,41 @@ class PriceOverviewTests(unittest.TestCase):
         self.assertIn('missing', text)
         self.assertIn('缺价 1 条', text)
 
+    def test_latest_empty_message_does_not_hide_live_tier(self):
+        now = datetime.fromisoformat('2026-12-29T22:26:11+08:00')
+        model = 'gpt-6.3-astra-fast'
+        costs = [{'input': 8, 'output': 40},
+                 {'input': 16, 'output': 60, 'tier': {'type': 'context', 'size': 272000}}]
+        core.atomic_json(self.home/'.config/opencode/opencode.json',
+                         {'providers': {'openai': {'models': {model: {'cost': costs}}}}})
+        core.atomic_json(self.home/'report-settings.json', {'usd_to_cny': 7, 'timezone_offset': 8})
+        used = dict(self.row('used', 'openai', model), created_ms=int(now.timestamp()*1000),
+                    input=272001, cache_read=0)
+        empty = dict(used, message_id='empty', created_ms=used['created_ms']+1000, input=0, output=0)
+        core.store([dict(used, message_id='older', created_ms=used['created_ms']-1000, input=10),
+                    used, dict(empty, message_id='charge', cost=1), empty], self.ledger)
+        with patch('opencode_usage.dashboard.datetime', wraps=datetime) as clock:
+            clock.now.return_value = now
+            sample, = prices.latest_prices(self.home)
+            text = '\n'.join(prices.overview(self.home, 'local'))
+        self.assertTrue(sample['live'])
+        self.assertEqual(sample['source'], '~/.config/opencode/opencode.json')
+        self.assertEqual(sample['tier'], '上下文 > 272,000')
+        self.assertIn('输入 ¥112.0000', sample['rates'])
+        self.assertIn(sample['rates'], text)
+        self.assertIn('22:26:11', text)
+
+    def test_price_sample_fallback_without_token_usage(self):
+        empty = dict(self.row('empty', 'p', 'only-empty'), **dict.fromkeys(core.COUNTS, 0))
+        core.store([empty, dict(empty, message_id='new', model='fee'),
+                    dict(empty, message_id='old', model='fee', cost=1, created_ms=0)], self.ledger)
+        fee, blank = prices.latest_prices(self.home)
+        self.assertEqual(fee['source'], '消息原始费用')
+        self.assertEqual(blank['source'], '无计费用量')
+        text = '\n'.join(prices.overview(self.home, 'local'))
+        self.assertIn('无 Token 明细', text)
+        self.assertIn('无 Token 用量或原始费用', text)
+
     def test_live_and_migrated_opencode_tiers_and_real_fallback(self):
         config = {'reverix': {'models': {'model': {'cost': [
             {'input': 1, 'output': 2, 'cache': {'read': .1}},
@@ -144,23 +179,44 @@ class PriceOverviewTests(unittest.TestCase):
         # Unlike a missing rule, a partial site tariff cannot fall back to the recorded fee.
         self.assertEqual(text.count('缺价 1 条'), 2)
 
+    def test_shared_reverix_overview_uses_same_sample_but_preserves_channels(self):
+        now = datetime.fromisoformat('2026-12-29T12:00:00+08:00')
+        current = dict(self.row('new', 'reverix', 'm'), created_ms=int(now.timestamp()*1000))
+        past = dict(self.row('old', 'reverix_sdu', 'm'), created_ms=0, cost=1)
+        core.store([current, past], self.ledger)
+        core.atomic_json(self.home/'.config/opencode/opencode.json', {'providers': {
+            'reverix': {'models': {'m': {'cost': {'input': 1, 'output': 2, 'cache': {'read': .1}}}}}}})
+        with patch('opencode_usage.dashboard.datetime', wraps=datetime) as clock:
+            clock.now.return_value = now
+            primary, alias = prices.latest_prices(self.home)
+            text = '\n'.join(prices.overview(self.home, 'local'))
+        self.assertEqual(primary['provider'], 'reverix')
+        self.assertEqual(alias['provider'], 'reverix_sdu')
+        self.assertEqual(alias['sample_provider'], 'reverix')
+        self.assertTrue(primary['live'])
+        self.assertEqual(primary['rates'], alias['rates'])
+        self.assertEqual(text.count(primary['rates']), 2)
+        self.assertIn('共用 reverix', text)
+        self.assertNotIn('当天及以后', text)
+
     def test_migrated_deepseek_peak_boundaries_and_window_fallback(self):
         row = dict(self.row('ds', 'deepseek', 'deepseek-flash'), input=1_000_000, output=0, cache_read=0)
         rules = deepseek_rules()
         for i, (stamp, tier, rate) in enumerate([
-            ('2026-09-24 23:59:59.999', '峰时价（窗口外回退）', 2),
+            ('2026-09-24 23:59:59.999', '峰时价', 2),
             ('2026-09-25 10:00:00', '谷时价', 1),  # holiday, despite weekday peak hours
             ('2026-11-18 08:59:59.999', '谷时价', 1), ('2026-11-18 09:00:00', '峰时价', 2),
             ('2026-11-18 10:00:00', '峰时价', 2), ('2026-11-18 12:00:00', '谷时价', 1),
             ('2026-11-18 14:00:00', '峰时价', 2), ('2026-11-18 18:00:00', '谷时价', 1),
             ('2026-11-21 10:00:00', '谷时价', 1), ('2026-12-31 23:59:59', '谷时价', 1),
-            ('2027-01-01 00:00:00', '峰时价（窗口外回退）', 2),
+            ('2027-01-01 00:00:00', '峰时价', 2),
         ]):
             with self.subTest(stamp=stamp):
                 moment = datetime.fromisoformat(stamp + '+08:00')
                 sample = dict(row, message_id=f'ds{i}', created_ms=round(moment.timestamp()*1000))
                 text = self.checked_overview(sample, rules, rate)
-                self.assertIn(f'{stamp}+08:00 · 上下文 1,000,000 · {tier}', text)
+                self.assertIn(f'  {stamp}+08:00 · 上下文 1,000,000 · {tier}', text.splitlines())
+                self.assertEqual(prices.latest_prices(self.home/sample['message_id'])[0]['tier'], tier)
                 self.assertIn(f'输入 ¥{rate:.4f}', text)
                 self.assertIn(f'输出 ¥{4*rate:.4f}', text)
                 self.assertIn(f'缓存读 ¥{.02*rate:.4f}', text)

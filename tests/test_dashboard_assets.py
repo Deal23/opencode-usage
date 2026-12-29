@@ -32,6 +32,7 @@ class DashboardAssetTests(unittest.TestCase):
         package_data = metadata.split('[tool.setuptools.package-data]', 1)[1].split('\n[', 1)[0]
         for name in DASHBOARD_ASSETS:
             self.assertIn(f'"{name}"', package_data)
+        self.assertIn('"dashboard_*.js"', package_data)
 
     def test_render_inlines_assets_and_preserves_script_contract(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -44,7 +45,10 @@ class DashboardAssetTests(unittest.TestCase):
 
             rendered = page.read_text(encoding='utf-8')
             styles = (PACKAGE / 'dashboard.css').read_text(encoding='utf-8').rstrip('\n')
-            script = (PACKAGE / 'dashboard.js').read_text(encoding='utf-8').rstrip('\n')
+            script = dashboard.dashboard_script()
+            self.assertNotIn('/* include:', script)
+            for asset in PACKAGE.glob('dashboard_*.js'):
+                self.assertIn(asset.read_text(encoding='utf-8').splitlines()[0], script)
             self.assertIn(styles, rendered)
             self.assertEqual(rendered.count('<style>'), 1)
             self.assertEqual(rendered.count('<script>'), 1)
@@ -99,8 +103,12 @@ class DashboardAssetTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, f'wheel build failed:\n{result.stdout}\n{result.stderr}')
             with zipfile.ZipFile(next(output.glob('*.whl'))) as wheel:
                 names = set(wheel.namelist())
-                for name in DASHBOARD_ASSETS:
+                modules = [p.name for p in PACKAGE.glob('dashboard_*.js')]
+                for name in (*DASHBOARD_ASSETS, *modules):
                     asset = f'opencode_usage/{name}'
                     self.assertIn(asset, names)
                     self.assertEqual(wheel.read(asset), (PACKAGE / name).read_bytes())
                 self.assertIn('opencode_usage/web_actions.py', names)
+                self.assertIn('opencode_usage/live_report.py', names)
+                for module in (PACKAGE / 'pricing').glob('*.py'):
+                    self.assertIn(f'opencode_usage/pricing/{module.name}', names)

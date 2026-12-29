@@ -12,7 +12,8 @@ from .paths import local_path
 
 STATE_FILES = ('collection-status.json', 'last-sync.json', 'report-status.json',
                'sync-state.json', 'update-check.json', 'pending-update.json',
-               'sync.log', 'sync.previous.log', 'diagnostics.json')
+               'sync.log', 'sync.previous.log', 'diagnostics.json', 'refresh-backup.json',
+               'render-cache.json', 'scheduled.json', 'expenses.json', 'view.json')
 
 PRICE_FILES = ('model-prices.json', 'reverix-prices.json')
 

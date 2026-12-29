@@ -200,6 +200,8 @@ class ReportServerHandle(str):
 def start(report, refresh=None, settings=None, active=None, session_action=None):
     """Serve one report while the OCU process remains alive."""
     report = Path(report).resolve()
+    from .live_report import LiveReport
+    live = LiveReport(report)
     token = secrets.token_urlsafe(32)
 
     class Handler(BaseHTTPRequestHandler):
@@ -231,7 +233,7 @@ def start(report, refresh=None, settings=None, active=None, session_action=None)
                 if not supplied or not secrets.compare_digest(supplied, token):
                     return self.send(403, b'Forbidden')
             try:
-                self.send(200, report.read_bytes(), 'text/html; charset=utf-8')
+                self.send(200, live.read(), 'text/html; charset=utf-8')
             except OSError:
                 self.send(404, b'Not found')
 
@@ -243,13 +245,16 @@ def start(report, refresh=None, settings=None, active=None, session_action=None)
                 if active is not None and not active():
                     raise ValueError('操作已完成，请退出并重新运行 OCU。')
                 length = int(self.headers.get('Content-Length', '0'))
-                if length < 2 or length > 65536:
+                limit = 4 * 1024 * 1024 if self.path.startswith(('/prices-batch-', '/prices-override-')) else 65536
+                if length < 2 or length > limit:
                     raise ValueError('请求大小无效。')
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError('请求格式无效。')
                 action = self.path.lstrip('/')
-                if action == 'refresh-report':
+                if action == 'report-page':
+                    result = live.page(data)
+                elif action == 'refresh-report':
                     if refresh is None:
                         raise ValueError('报告刷新不可用，请重新从主菜单打开看板。')
                     result = refresh()
@@ -262,7 +267,10 @@ def start(report, refresh=None, settings=None, active=None, session_action=None)
                                 'import-preview', 'import-confirm', 'open-workspace', 'export-csv', 'export-snapshot',
                                 'export-dir-save', 'price-file-save', 'backup-settings-save', 'backup-create',
                                 'backup-list', 'backup-restore', 'diagnose', 'install-update', 'migrate-workspace',
-                                'prices-get', 'prices-preview', 'prices-save'):
+                                'prices-get', 'prices-preview', 'prices-save', 'prices-override-preview', 'prices-override-save',
+                                'prices-history', 'prices-undo', 'prices-export', 'prices-batch-preview', 'prices-batch-save',
+                                'workspace-backup','workspace-recover','backup-inspect','schedule-get','schedule-save',
+                                'expenses-get','expenses-save','expenses-delete','job-status','job-cancel','view-get','view-save'):
                     if settings is None:
                         raise ValueError('设置不可用，请重新从主菜单打开看板。')
                     result = settings(action, data)

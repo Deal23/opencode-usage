@@ -245,13 +245,14 @@ class RefreshTimingTests(unittest.TestCase):
         self.assertIsNone(result['scale']['ledger_rows'])
         self.assertIsNone(result['scale']['ledger_free_bytes'])
 
-    def test_doctor_row_metric_failure_does_not_fail_ledger_check(self):
+    def test_doctor_rejects_unrelated_sqlite_schema(self):
         with closing(sqlite3.connect(self.ledger)) as db, db:
             db.execute('CREATE TABLE other (value TEXT)')
         result = automation.diagnose(self.home, {'db': str(self.source)})
-        self.assertTrue(result['ok'], result.get('checks'))
+        self.assertFalse(result['ok'])
         ledger = next(check for check in result['checks'] if check['name'] == 'ledger')
-        self.assertTrue(ledger['ok'])
+        self.assertFalse(ledger['ok'])
+        self.assertIn('表结构', ledger['error'])
         self.assertTrue(result['scale']['ledger_exists'])
         self.assertGreater(result['scale']['ledger_bytes'], 0)
         self.assertIsNone(result['scale']['ledger_rows'])

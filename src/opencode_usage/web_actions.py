@@ -1,7 +1,8 @@
 """Browser settings operations with explicit menu-owned dependencies."""
 from dataclasses import dataclass
-import json
+from datetime import datetime, timezone
 from pathlib import Path
+import sqlite3
 from typing import Any, Callable
 
 from . import actions, core, safety, update
@@ -24,16 +25,123 @@ class BrowserSettingsContext:
     update_device_name: Callable[..., Any]
 
 
+def _price_action(home, device, action, data, progress=None):
+    from . import prices
+    from .pricing import rules as rule_files, history
+    from .reference_costs import refresh as refresh_costs
+
+    if action == 'prices-get':
+        from .pricing.engine import SHARED_PROVIDERS
+        groups = prices.missing_models(home)
+        for group in groups:
+            group['fields'] = sorted(group['fields'])
+        path, _, rules, version = prices.price_file(home)
+        return {'path': str(path.resolve()), 'missing': groups, 'rules': rules, 'shared': SHARED_PROVIDERS,
+                'version': version, 'latest': prices.latest_prices(home)}
+
+    if action == 'prices-history':
+        return history.listing(home, data.get('offset', 0))
+    if action == 'prices-undo':
+        if data.get('confirm') is not True:
+            raise ValueError('撤销需要确认')
+        history.undo(home, data.get('id'))
+        rendered = actions.show_report(device, open_report=False)
+        return dict(message='已撤销。' if rendered is not None else '已撤销，请重新生成报告。', reload=rendered is not None)
+    if action == 'prices-export':
+        return dict(csv=rule_files.export_csv(prices.price_file(home)[2]))
+    if action in ('prices-batch-preview', 'prices-batch-save'):
+        return rule_files.batch(home, data, action.endswith('-save'))
+    override = action in ('prices-override-preview', 'prices-override-save')
+    mode = data.get('mode', 'rate')
+    rule = data.get('rule')
+    required = ('provider', 'model', 'currency') if override else ('provider', 'model', 'currency', 'effective_from')
+    if override and mode in ('auto','total'):
+        required = ()
+    if not isinstance(rule, dict) or any(not isinstance(rule.get(k), str) or not rule[k].strip() for k in required):
+        raise ValueError('请填写供应商、模型、币种及规则生效日期。')
+    if any(not isinstance(rule.get(k,''), str) for k in ('provider','model','source')):
+        raise ValueError('供应商、模型或来源无效')
+    if set(rule) - {*required, 'provider','model','currency','source','fixed_fx','multiplier','context_rates', *core.COUNTS}:
+        raise ValueError('价格规则包含无效字段。')
+    if required and not any(rule.get(k) is not None for k in core.COUNTS):
+        raise ValueError('请至少填写一项单价，免费请输入 0。')
+    save = action.endswith('-save')
+    if save and data.get('confirm') is not True:
+        raise ValueError('保存价格需要确认。')
+    if override:
+        result = prices.override_messages(home, rule, data.get('ids'), save=save, digest=data.get('digest'),
+                                          mode=mode, filters=data.get('filters'), amount=data.get('amount'), progress=progress)
+        if not save:
+            return result
+        costs = {change['id']: change['after'] for change in result['changes']}
+        message = f"已覆盖 {result['count']} 条消息的参考费用，价格文件和原始费用不变。"
+    else:
+        options = dict(replace_index=data.get('replace_index'), version=data.get('version'), bands=data.get('bands'))
+        count = prices.preview_rule(home, rule, **options)
+        if not save:
+            return {'count': count}
+        saved = prices.save_rule(home, dict(rule, updated_at=datetime.now(timezone.utc).isoformat()), **options)
+        try:
+            costs = refresh_costs(home/'ledger.db', home, only_rule=saved)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise ValueError(f'价格已保存，但补算失败：{exc}；请刷新报告。') from exc
+        message = f'价格已保存；补算 {len(costs)} 条缺价消息。'
+    rendered = actions.show_report(device, open_report=False)
+    reload = (result['count'] if override else len(costs)) > 100 and rendered is not None
+    details = {}
+    if rendered and not reload:
+        for row in rendered.get('rows', ()):
+            if row['message_id'] in costs:
+                details[row['message_id']] = {k: row[k] for k in ('price_source','locked_rate','saving','lock') if k in row}
+    return {'costs': {} if reload else costs, 'reload': reload, 'updated': rendered is not None, 'details': details,
+            'message': message + ('报告已更新。' if rendered is not None else '报告更新失败，请稍后刷新。')}
+
+
 def settings_from_browser(context, action, data):
     """Dispatch one browser settings action without importing the menu loop."""
     from .reporting import settings as report_settings, validate
 
     home, config, device = context.home, context.config, context.device
+    if action == 'view-get':
+        from .maintenance import load
+        return load(state_path(home, 'view.json')) or None
+    if action in ('job-status', 'job-cancel'):
+        job = getattr(context, 'job', None)
+        if not job or job['id'] != data.get('job'):
+            return {'phase':'等待任务','n':0}
+        if action == 'job-cancel' and job['phase'] != '提交费用':
+            job['cancel'] = True
+        return dict(job)
     if not context.operation_lock.acquire(blocking=False):
         raise ValueError('OCU 正在执行其他操作，请稍后再试。')
     try:
         if context.restart_required.is_set():
             raise ValueError('请退出并重新运行 OCU。')
+        if action == 'view-save':
+            if not isinstance(data.get('view'),dict):
+                raise ValueError('视图偏好无效')
+            core.atomic_json(state_path(home,'view.json'),data['view'])
+            return {}
+        if action in ('workspace-backup','workspace-recover','backup-inspect'):
+            from .workspace_backup import manage
+            return manage(home, action, data)
+        if action in ('expenses-get','expenses-save','expenses-delete'):
+            from .expenses import manage
+            return manage(home, action, data)
+        if action == 'schedule-get':
+            from .maintenance import load
+            return dict(minutes=config.get('refresh_minutes',0), pricing=config.get('sync_locks',False),
+                        last=load(state_path(home,'scheduled.json')), sync=load(state_path(home,'last-sync.json')))
+        if action == 'schedule-save':
+            minutes, locks = data.get('minutes'), data.get('pricing')
+            if type(minutes) is not int or not 0 <= minutes <= 1440 or type(locks) is not bool:
+                raise ValueError('刷新间隔必须是 0–1440 的整数分钟')
+            if locks and data.get('confirm') is not True:
+                raise ValueError('交换手动计价需确认')
+            candidate = dict(config, refresh_minutes=minutes, sync_locks=locks)
+            core.atomic_json(home/'menu-config.json', candidate)
+            config.update(candidate)
+            return {'message':'自动刷新和交换选项已保存。'}
         if action == 'install-update':
             if data.get('confirm') is not True:
                 raise ValueError('更新需要确认。')
@@ -91,39 +199,18 @@ def settings_from_browser(context, action, data):
             config.clear()
             config.update(candidate)
             return {'message': '本地快照导出设置已保存。'}
-        if action in ('prices-get', 'prices-preview', 'prices-save'):
-            from . import prices
-            from .workspace import active_price_path
-            from .reporting import report_settings as pricing_settings, validate as validate_prices
-            if action == 'prices-get':
-                groups = prices.missing_models(home)
-                for group in groups:
-                    group['fields'] = sorted(group['fields'])
-                path = active_price_path(home)
-                rules = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
-                return {'path': str(path.resolve()), 'missing': groups, 'rules': rules}
-            rule = data.get('rule')
-            if not isinstance(rule, dict) or any(not isinstance(rule.get(k), str) or not rule[k].strip() for k in ('provider', 'model', 'effective_from', 'currency')):
-                raise ValueError('请输入供应商、模型、日期和币种。')
-            allowed = {'provider', 'model', 'effective_from', 'currency', 'source', *core.COUNTS}
-            if set(rule) - allowed or ('source' in rule and not isinstance(rule['source'], str)):
-                raise ValueError('价格规则包含无效字段。')
-            current = pricing_settings(home)
-            validate_prices(dict(current, prices=[*current['prices'], rule]))
-            count = prices.preview_rule(home, rule)
-            if action == 'prices-preview':
-                return {'count': count}
-            if data.get('confirm') is not True:
-                raise ValueError('保存价格需要确认。')
-            from datetime import datetime, timezone
-            rule = dict(rule, updated_at=datetime.now(timezone.utc).isoformat())
-            prices.save_rule(home, rule)
-            before = sum(g['messages'] for g in prices.missing_models(home))
-            from .reference_costs import refresh as refresh_costs
-            refresh_costs(core.DEFAULT_LEDGER, home)
-            after = sum(g['messages'] for g in prices.missing_models(home))
-            rendered = actions.show_report(device, open_report=False)
-            return {'message': f'价格已保存；补算 {before-after} 条，仍有 {after} 条缺价。' + ('报告已更新，请刷新页面。' if rendered is not None else '报告更新失败，请稍后刷新。')}
+        if action.startswith('prices-'):
+            if action.startswith('prices-override-') and isinstance(data.get('job'), str):
+                context.job = dict(id=data['job'],phase='准备',n=0,cancel=False)
+                def progress(phase, n):
+                    context.job.update(phase=phase,n=n)
+                    if context.job['cancel']:
+                        raise ValueError('已取消，未更改参考费用。')
+                try:
+                    return _price_action(home, device, action, data, progress)
+                finally:
+                    context.job = None
+            return _price_action(home, device, action, data)
         if action == 'backup-settings-save':
             save_backup_compression(home, config, data.get('compress_backups'))
             return {'message': '台账备份设置已保存。'}
@@ -151,7 +238,7 @@ def settings_from_browser(context, action, data):
         if action == 'diagnose':
             from .automation import diagnose
             result = diagnose(home, config)
-            labels = {'source': '本机数据库', 'ledger': '历史台账', 'exchange': '交换目录'}
+            labels = {'source': '本机数据库', 'ledger': '历史台账', 'exchange': '交换目录', 'pricing': '价格设置'}
             return {'message': '；'.join(f"{labels.get(c['name'], c['name'])}：{'已跳过' if c.get('skipped') else '正常' if c['ok'] else '异常'}" for c in result['checks'])}
         if action == 'device-save':
             context.update_device_name(core.DEFAULT_LEDGER, config, device, data.get('name'))
@@ -169,7 +256,7 @@ def settings_from_browser(context, action, data):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError('请输入快照路径。')
             source = local_path(value.strip())
-            snapshot = core.read_snapshot(source)
+            snapshot = core.verified_snapshot(source)
             info = actions.preview(snapshot, core.DEFAULT_LEDGER)
             digest = core.content_hash(snapshot)
             if info['conflicts']:
@@ -249,8 +336,10 @@ def settings_from_browser(context, action, data):
                 if config.get('active_price_file'):
                     from .prices import sync_file
                     try:
-                        sync_file(home, config['active_price_file'], 'append')
+                        sync_file(home, config['active_price_file'], 'overwrite' if data.get('merge_shared') is True else 'append')
                     except (ValueError, OSError) as exc:
+                        if '价格规则冲突' in str(exc):
+                            raise ValueError(f'{exc}。可备份本地并采用共享文件中的同键价格。') from exc
                         if data.get('confirm_local') != 'LOCAL':
                             raise ValueError(f'无法合并共享价格：{exc}；本地价格可能过期，需确认切回。') from exc
                 config.pop('active_price_file', None)
@@ -264,6 +353,8 @@ def settings_from_browser(context, action, data):
                 if type(value) not in (int, float):
                     raise ValueError('请输入有效的时区和汇率。')
                 candidate[key] = value
+            if 'fx_history' in data:
+                candidate['fx_history'] = data['fx_history']
             validate(candidate)
             check_updates = data.get('check_updates')
             if type(check_updates) is not bool:
@@ -273,7 +364,7 @@ def settings_from_browser(context, action, data):
             core.atomic_json(home/'menu-config.json', config)
             current = report_settings(home)
         from .workspace import price_path
-        return {'timezone_offset': current['timezone_offset'], 'usd_to_cny': current['usd_to_cny'],
+        return {'timezone_offset': current['timezone_offset'], 'usd_to_cny': current['usd_to_cny'], 'fx_history': current.get('fx_history', {}),
                 'check_updates': config.get('check_updates', True), 'exchange': config.get('exchange', ''), 'price_sync_file': config.get('price_sync_file', ''), 'price_sync_mode': config.get('price_sync_mode', 'append'),
                 'sync_metadata': config.get('sync_metadata', False), 'relay_history': config.get('relay_history', False),
                 'compress_snapshots': config.get('compress_snapshots', False), 'compress_exports': compression_enabled(config, 'compress_exports'),

@@ -21,13 +21,12 @@ import test_sync
 
 
 @contextmanager
-def _chromium_browser(*, home=None):
-    edge = Path('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')
-    browser_path = os.environ.get('OCU_BROWSER_PATH') or (str(edge) if edge.is_file() else None)
-    # Isolate the browser process without hiding Playwright's installed executable from its driver.
-    env = dict(os.environ, HOME=str(home)) if home is not None else None
+def _chromium_browser():
+    # Playwright creates a disposable profile. Redirecting HOME can break macOS
+    # keychain lookup; only launch a system browser if explicitly requested.
+    browser_path = os.environ.get('OCU_BROWSER_PATH') or None
     with sync_playwright() as playwright:
-        with playwright.chromium.launch(headless=True, executable_path=browser_path, env=env) as browser:
+        with playwright.chromium.launch(headless=True, executable_path=browser_path) as browser:
             yield browser
 
 
@@ -75,7 +74,7 @@ def _drilldown_page():
     rows += [_message('flight', 14, 'beacon', 900, 'unpriced', mid='batch-away'),
              _message('flight-copy', 13, 'freight', 10000, 'unpriced', mid='away-peak')]
     sessions = [(sid, 'Parallel survey', '/sample/dock') for sid in ('flight', 'flight-copy')]
-    with TemporaryDirectory() as folder, _chromium_browser(home=folder) as browser, browser.new_context(offline=True) as context:
+    with TemporaryDirectory() as folder, _chromium_browser() as browser, browser.new_context(offline=True) as context:
         page = context.new_page()
         page.goto(_offline_report(Path(folder), rows, sessions, sources).resolve().as_uri())
         page.locator('#gdevice').select_option('dock')
@@ -102,6 +101,250 @@ def _export_messages(page):
 
 @unittest.skipUnless(sync_playwright, 'Playwright is optional')
 class BrowserIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        # Keep OCU pricing and workspace discovery separate from the browser's OS home.
+        isolated = TemporaryDirectory()
+        self.addCleanup(isolated.cleanup)
+        home = patch.object(Path, 'home', return_value=Path(isolated.name))
+        home.start()
+        self.addCleanup(home.stop)
+
+    def test_compact_finance_preferences_backup_and_bulk_undo(self):
+        from threading import Event, Lock
+        from types import SimpleNamespace
+        from opencode_usage import reference_costs, web_actions
+        from opencode_usage.live_report import LiveReport
+        with TemporaryDirectory() as folder, _chromium_browser() as browser:
+            home = Path(folder)
+            ledger, report = home/'ledger.db', home/'reports/report.html'
+            core.atomic_json(home/'prices/model-prices.json', [
+                dict(provider='demo', model='chosen', effective_from='2024-01-01', input=2)])
+            core.store([_message('sample', 1, 'chosen', 1000000, mid=f'id-{i}') for i in range(101)], ledger)
+            reference_costs.refresh(ledger, home, providers={})
+            dashboard.render(ledger, report, local_sessions=[])
+            # Load a report exported by a previous Windows build, then regenerate it on save.
+            report.write_bytes(report.read_bytes().replace(b'\n', b'\r\n'))
+            context = SimpleNamespace(home=home, device='local', config={'check_updates': False},
+                                      operation_lock=Lock(), restart_required=Event())
+            def settings(action, data):
+                return web_actions.settings_from_browser(context, action, data)
+            with patch.object(core, 'DEFAULT_LEDGER', ledger), patch.object(core, 'DEFAULT_DB', home/'unused.db'), \
+                    patch.object(LiveReport, 'threshold', 0), patch.object(Path, 'home', return_value=home), \
+                    report_server.start(report, settings=settings, session_action=lambda *_: []) as url:
+                page = browser.new_page()
+                page.add_init_script("Object.defineProperty(crypto,'randomUUID',{value:undefined})")
+                page.set_default_timeout(6000)
+                errors = []
+                page.on('pageerror', lambda e: errors.append(str(e)))
+                page.goto(url)
+                page.wait_for_function('preferencesReady')
+                self.assertTrue(page.evaluate('!!ORIGINAL.paged'))
+                self.assertTrue(page.evaluate('ORIGINAL.rows.every(r=>r.price_source)'))
+                expect(page.locator('#tab th[data-k="price_source"]')).to_have_count(1)
+                page.click('#nav-costs')
+                expect(page.locator('#cost-table')).to_contain_text('¥202.00')
+                page.select_option('#cost-group', 'device')
+                expect(page.locator('#cost-table')).to_contain_text('来源未知')
+                page.set_viewport_size({'width': 320, 'height': 760})
+                self.assertTrue(page.locator('#cost-table').evaluate('el=>el.scrollWidth<=el.clientWidth+1'))
+                page.click('#theme-toggle')
+                page.click('#view-options summary')
+                page.fill('#auto-minutes', '10')
+                page.click('#auto-save')
+                expect(page.locator('#auto-status')).to_contain_text('已保存')
+                page.click('#nav-expenses')
+                expect(page.locator('#expense-status')).to_be_empty()
+                page.fill('#expense-provider', 'demo')
+                page.fill('#expense-amount', '12.5')
+                page.click('#expense-form .primary')
+                expect(page.locator('#expense-kpis')).to_contain_text('¥12.50')
+                for selector in ('#expenses-dialog', '#expense-rows', '#expense-by-provider'):
+                    self.assertTrue(page.locator(selector).evaluate('el=>el.scrollWidth<=el.clientWidth+1'), selector)
+                page.click('#expenses-dialog [data-close-dialog]')
+                page.click('#nav-backups')
+                expect(page.locator('#backup-info')).to_contain_text('共')
+                page.click('#snapshot-workspace')
+                expect(page.locator('#backup-table')).to_contain_text('恢复副本')
+                self.assertTrue(page.locator('#backup-table').evaluate('el=>el.scrollWidth<=el.clientWidth+1'))
+                page.click('#backups-dialog [data-close-dialog]')
+                page.set_viewport_size({'width': 1280, 'height': 900})
+                page.click('#message-details summary')
+                expect(page.locator('#tab tbody tr')).to_have_count(100)
+                page.locator('[data-row-price]').first.click()
+                expect(page.locator('#selected-count')).to_contain_text('已选 1 条')
+                page.fill('#price-query', '')
+                page.click('#price-clear')
+                page.locator('#price-rows input').first.check()
+                page.click('#price-next')
+                page.locator('#price-rows input').first.check()
+                page.select_option('#lock-mode', 'total')
+                page.fill('#lock-amount', '5')
+                page.click('#price-save')
+                expect(page.locator('#confirm-message')).to_contain_text('¥4 → ¥10')
+                with page.expect_navigation():
+                    page.click('#confirm-accept')
+                page.wait_for_function('preferencesReady')
+                self.assertTrue(page.evaluate('preferences.dark'))
+                self.assertEqual(page.evaluate('DATA.rows.reduce((s,r)=>s+r.cost,0)'), 208)
+                page.click('#prices-open')
+                expect(page.locator('.price-card')).to_have_count(1)
+                page.click('#price-history')
+                page.click('#price-journal > details > summary')
+                expect(page.locator('#price-journal')).to_contain_text('已知合计 ¥4 → ¥10')
+                page.click('[data-undo]')
+                with page.expect_navigation():
+                    page.click('#confirm-accept')
+                self.assertEqual(page.evaluate('DATA.rows.reduce((s,r)=>s+r.cost,0)'), 202)
+                self.assertEqual(errors, [])
+
+    def test_edit_fixed_price_and_override_one_message(self):
+        from threading import Event, Lock
+        from types import SimpleNamespace
+        from opencode_usage import reference_costs, web_actions
+        with TemporaryDirectory() as folder, _chromium_browser() as browser:
+            home = Path(folder)
+            ledger, report = home/'ledger.db', home/'reports/report.html'
+            path = home/'prices/model-prices.json'
+            core.atomic_json(path, [dict(provider='demo', model='chosen', effective_from='2024-01-01', input=2),
+                                    dict(provider='demo', model='other', effective_from='2024-01-01', input=1)])
+            core.store([_message('sample', 1, 'chosen', 1000000, mid='first'),
+                        _message('sample', 2, 'chosen', 1000000, mid='second')], ledger)
+            reference_costs.refresh(ledger, home, providers={})
+            dashboard.render(ledger, report, local_sessions=[])
+            context = SimpleNamespace(home=home, device='local', config={'check_updates': False},
+                                      operation_lock=Lock(), restart_required=Event())
+            def settings(action, data):
+                return web_actions.settings_from_browser(context, action, data)
+            with patch.object(core, 'DEFAULT_LEDGER', ledger), patch.object(core, 'DEFAULT_DB', home/'unused.db'), \
+                    report_server.start(report, settings=settings, session_action=lambda *_: []) as url:
+                page = browser.new_page(viewport={'width': 390, 'height': 900})
+                with page.expect_response(lambda r: r.url.endswith('/settings-get')):
+                    page.goto(url)
+                page.locator('#prices-open').click()
+                expect(page.locator('#price-latest')).to_have_attribute('aria-pressed','true')
+                expect(page.locator('.price-card')).to_have_count(1)
+                expect(page.locator('#price-editor')).to_be_hidden()
+                page.get_by_role('button', name='编辑价格', exact=True).click()
+                expect(page.locator('#price-input')).to_have_value('2')
+                expect(page.locator('#price-date')).to_have_value('2024-01-01')
+                expect(page.locator('#price-list')).to_be_hidden()
+                page.set_viewport_size({'width':320,'height':800})
+                for key in ('#price-editor-title','#price-copy','#price-free'):
+                    self.assertLess(page.locator(key).bounding_box()['height'], 44)
+                page.click('#price-back')
+                page.click('#price-files')
+                expect(page.locator('.price-card')).to_have_count(2)
+                for width in (320, 740, 390):
+                    page.set_viewport_size({'width':width,'height':900})
+                    for selector in ('#prices-dialog','#price-rules'):
+                        self.assertTrue(page.locator(selector).evaluate('e=>e.scrollWidth<=e.clientWidth+1'), (width,selector))
+                page.locator('.price-card input').first.check()
+                page.locator('#price-search').fill('other')
+                expect(page.locator('#rule-selection')).to_contain_text('已选 1 条')
+                page.locator('#price-search').fill('chosen')
+                expect(page.locator('.price-card input')).to_be_checked()
+                page.click('#rule-adjust')
+                page.fill('#confirm-input', '0.8')
+                page.click('#confirm-accept')
+                expect(page.locator('#confirm-message')).to_contain_text('倍率 1 → 0.8')
+                expect(page.locator('#confirm-details pre')).to_be_hidden()
+                page.click('#confirm-details summary')
+                expect(page.locator('#confirm-details pre')).to_contain_text('"multiplier": 0.8')
+                page.click('#confirm-cancel')
+                page.click('#rule-clear')
+                expect(page.locator('#rule-delete')).to_be_disabled()
+                page.locator('.price-card button').click()
+                expect(page.locator('#price-model')).to_have_attribute('readonly', '')
+                page.locator('#price-input').fill('4')
+                page.locator('#price-save').click()
+                expect(page.locator('#confirm-message')).to_contain_text('原单价')
+                expect(page.locator('#confirm-details')).to_be_hidden()
+                page.locator('#confirm-cancel').click()
+                page.locator('#price-save').click()
+                page.locator('#confirm-accept').click()
+                expect(page.locator('#price-feedback')).to_contain_text('价格已保存')
+                page.locator('#price-latest').click()
+                expect(page.locator('#price-rules')).to_contain_text('输入 ¥4.0000')
+                page.locator('#price-files').click()
+                page.locator('.price-card').filter(has_text='chosen').locator('button').click()
+                page.locator('#price-override').check()
+                page.locator('#price-query').fill('first')
+                page.locator('#price-rows input').check()
+                page.locator('#price-save').click()
+                expect(page.locator('#confirm-message')).to_contain_text('first：¥2 → ¥4')
+                page.locator('#confirm-accept').click()
+                expect(page.locator('#price-feedback')).to_contain_text('已覆盖 1 条')
+                self.assertEqual(page.evaluate('DATA.rows.reduce((s,r)=>s+r.cost,0)'), 6)
+                page.reload()
+                self.assertEqual(page.evaluate('Object.fromEntries(DATA.rows.map(r=>[r.message_id,r.cost]))'),
+                                 {'first': 4, 'second': 2})
+
+    def test_price_shortcuts_and_peak_editor_on_small_screen(self):
+        from threading import Event, Lock
+        from types import SimpleNamespace
+        from opencode_usage import reference_costs, web_actions
+        from opencode_usage.price_migration import deepseek_rules
+        with TemporaryDirectory() as folder, _chromium_browser() as browser:
+            home=Path(folder)
+            ledger, report=home/'ledger.db', home/'reports/report.html'
+            rule=deepseek_rules()[0]
+            shared = dict(provider='reverix', model='shared', input=2, effective_from='2024-01-01')
+            core.atomic_json(home/'prices/model-prices.json', [rule, shared])
+            core.store([_message('peak', 1, rule['model'], 500, provider='deepseek'),
+                        _message('main', 3, 'shared', 500, provider='reverix'),
+                        _message('sdu', 2, 'shared', 500, provider='reverix_sdu'),
+                        _message('a', 1, 'no-price', 100), _message('b', 3, 'no-price', 200)], ledger)
+            reference_costs.refresh(ledger, home, providers={})
+            dashboard.render(ledger, report, local_sessions=[])
+            ctx=SimpleNamespace(home=home, device='local', config={'check_updates':False},
+                                operation_lock=Lock(), restart_required=Event())
+            def settings(action, data):
+                return web_actions.settings_from_browser(ctx, action, data)
+            with patch('opencode_usage.actions.show_report',return_value={}), \
+                    report_server.start(report, settings=settings, session_action=lambda *_: []) as url:
+                page=browser.new_page(viewport={'width':320,'height':800})
+                page.goto(url)
+                page.wait_for_function('preferencesReady')
+                page.click('#prices-open')
+                page.get_by_role('button',name='补充价格',exact=True).click()
+                expect(page.locator('#price-date')).to_have_value('2024-05-01')
+                expect(page.locator('#price-model')).to_have_value('no-price')
+                expect(page.locator('#price-hint')).to_contain_text('2 条缺价')
+                page.click('#price-back')
+                page.locator('.price-card').filter(has_text='deepseek-flash').locator('button').click()
+                expect(page.locator('#price-summary')).to_contain_text('不限起始日期')
+                expect(page.locator('#price-input')).to_have_value('1')
+                expect(page.locator('#price-cache_write')).to_be_hidden()
+                peak=page.locator('#price-bands input[data-field="input"]')
+                expect(peak).to_have_value('2')
+                self.assertTrue(page.locator('#prices-dialog').evaluate('e=>e.scrollWidth<=e.clientWidth+1'))
+                peak.fill('3')
+                page.click('#price-save')
+                expect(page.locator('#confirm-message')).to_contain_text('峰时价：输入 2 → 3')
+                page.click('#confirm-accept')
+                expect(page.locator('#price-feedback')).to_contain_text('价格已保存')
+                saved=settings('prices-get', {})['rules'][0]
+                self.assertEqual(saved['peak']['input'], 3)
+                self.assertEqual(saved['holidays'], rule['holidays'])
+                page.locator('.price-card').filter(has_text='reverix_sdu').locator('button').click()
+                expect(page.locator('#price-summary')).to_contain_text('reverix、reverix_sdu')
+                expect(page.locator('#price-input')).to_have_value('2')
+                page.check('#price-override')
+                expect(page.locator('#price-rows tr')).to_have_count(1)
+                expect(page.locator('#price-rows')).to_contain_text('sdu-2-reverix_sdu')
+                page.uncheck('#price-override')
+                page.fill('#price-input', '3')
+                page.click('#price-save')
+                expect(page.locator('#confirm-message')).to_contain_text('共用此价格')
+                page.click('#confirm-accept')
+                shared_rows=page.locator('.price-card').filter(has_text='reverix')
+                expect(shared_rows.filter(has_text='输入 ¥3.0000')).to_have_count(2)
+                self.assertEqual(len(settings('prices-get', {})['rules']), 2)
+                page.click('#price-recalc')
+                expect(page.locator('#lock-mode')).to_have_value('auto')
+                expect(page.locator('#lock-project option').first).to_have_text('全部项目')
+                expect(page.locator('#lock-exclude')).to_be_checked()
+
     def test_offline_peak_day_and_hour_message_drilldown(self):
         with _drilldown_page() as page:
             summary = page.locator('details#message-details > summary')
@@ -246,7 +489,7 @@ class BrowserIntegrationTests(unittest.TestCase):
             self.assertEqual(main_view.all_inner_texts(), before_drill)
 
     def test_offline_responsive_layout_and_keyboard_flow(self):
-        with TemporaryDirectory() as folder, _chromium_browser(home=folder) as browser, \
+        with TemporaryDirectory() as folder, _chromium_browser() as browser, \
                 patch.dict(os.environ, HOME=folder), browser.new_context(offline=True) as context:
             page = context.new_page()
             long_name = 'sampleworkstation' * 20  # No convenient line breaks.
@@ -345,8 +588,35 @@ class BrowserIntegrationTests(unittest.TestCase):
             page.locator('#greset').click()
             expect(scope_note).to_be_hidden()
 
+    def test_offline_theme_and_favorites_without_storage(self):
+        with TemporaryDirectory() as folder, _chromium_browser() as browser, \
+                browser.new_context(offline=True, viewport={'width': 360, 'height': 800}) as context:
+            page = context.new_page()
+            errors = []
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            page.add_init_script("""for(const key of ['localStorage','sessionStorage']){
+              Object.defineProperty(window,key,{get(){throw Error('storage denied')}});
+            }""")
+            page.goto(_project_report(Path(folder), device_name='示例设备').as_uri())
+            heat = page.locator('#activity-heatmap rect').first
+            initial = heat.evaluate('el=>getComputedStyle(el).fill')
+            page.click('#theme-toggle')
+            self.assertNotEqual(heat.evaluate('el=>getComputedStyle(el).fill'), initial)
+            page.select_option('#gdevice','beta-device')
+            page.click('#view-options summary')
+            page.click('#favorite-save')
+            page.fill('#confirm-input','仅一台设备')
+            page.click('#confirm-accept')
+            page.click('#greset')
+            expect(page.locator('#gdevice')).to_have_value('')
+            page.click('#favorite-load')
+            expect(page.locator('#gdevice')).to_have_value('beta-device')
+            page.click('#favorite-remove')
+            expect(page.locator('#favorite-load')).to_be_disabled()
+            self.assertEqual(errors, [])
+
     def test_offline_copy_usage_summary(self):
-        with TemporaryDirectory() as folder, _chromium_browser(home=folder) as browser, \
+        with TemporaryDirectory() as folder, _chromium_browser() as browser, \
                 patch.dict(os.environ, HOME=folder), browser.new_context(offline=True) as context:
             page = context.new_page()
             page.add_init_script("""
@@ -585,16 +855,21 @@ class BrowserIntegrationTests(unittest.TestCase):
                 expect(page.locator('#settings-dialog')).to_be_hidden()  # Drilling alone does not open settings.
                 prices = page.locator('button#message-prices')
                 expect(prices).to_have_accessible_name(re.compile('模型价格'))
-                reads = []  # Both requests use the same nonblocking workspace lock.
+                reads = []  # The missing-price shortcut bypasses settings.
                 page.on('response', lambda r: reads.append('settings ready') if r.url.endswith('/settings-get') else None)
                 page.on('request', lambda r: reads.append('load prices') if r.url.endswith('/prices-get') else None)
                 with page.expect_response(lambda r: r.url.endswith('/prices-get')) as loaded:
                     prices.press('Enter')
                 self.assertTrue(loaded.value.ok)
-                self.assertEqual(reads, ['settings ready', 'load prices'])
-                expect(page.locator('#settings-dialog #price-missing')).to_be_visible()  # Existing price group is open.
+                self.assertEqual(reads, ['load prices'])
+                expect(page.locator('#price-unpriced')).to_have_attribute('aria-pressed', 'true')
+                expect(page.locator('#price-rules')).to_be_visible()
+                expect(page.locator('#settings-dialog')).to_be_hidden()
+                page.click('#prices-close')
+                page.click('#settings-open')
                 page.wait_for_function("!document.querySelector('#settings-save').disabled")
                 page.locator('#settings-dialog summary').get_by_text('同步设置').click()
+                page.locator('#settings-dialog summary').get_by_text('数据与维护').click()
                 shared = home/'shared-prices.json'
                 core.atomic_json(shared, [])
                 page.locator('#active-price-file').fill(str(shared))
@@ -643,18 +918,26 @@ class BrowserIntegrationTests(unittest.TestCase):
                     opener.assert_called_once_with(home)
                 page.locator('#settings-timezone').fill('9')
                 page.locator('#settings-rate').fill('7')
+                page.locator('#settings-dialog summary').get_by_text('历史汇率').click()
+                page.fill('#fx-history', '2024-01-01 7.1')
                 page.locator('#backup-compress').check()
                 page.locator('#settings-save').click()
                 page.locator('.group-status').get_by_text('已更新', exact=False).wait_for()
                 settings = callbacks['settings']('settings-get', {})
                 self.assertEqual(settings['timezone_offset'], 9)
+                self.assertEqual(settings['fx_history'], {'2024-01-01':7.1})
                 self.assertIs(settings['compress_backups'], False)
                 page.locator('#backup-settings-save').click()
                 page.locator('.group-status').get_by_text('台账备份设置已保存', exact=False).wait_for()
                 self.assertIs(callbacks['settings']('settings-get', {})['compress_backups'], True)
-                page.locator('[data-action="backup-create"]').click()
-                page.locator('.group-status').get_by_text('备份已保存', exact=False).wait_for()
-                page.get_by_text('换机请另存 ledger.db', exact=False).wait_for()
+                page.click('#settings-close')
+                page.click('#nav-backups')
+                expect(page.locator('#backup-info')).to_contain_text('共')
+                page.click('#snapshot-ledger')
+                expect(page.locator('#backup-info')).to_contain_text('备份已保存')
+                page.click('#backups-dialog [data-close-dialog]')
+                page.click('#settings-open')
+                page.wait_for_function("!document.querySelector('#settings-save').disabled")
                 page.locator('[data-action="export-csv"]').click()
                 page.locator('.group-status').get_by_text('CSV 已导出', exact=False).wait_for()
                 self.assertTrue((home/'reports'/'total.csv').is_file())
@@ -696,6 +979,7 @@ class BrowserIntegrationTests(unittest.TestCase):
                 readonly.locator('#readonly-banner').wait_for(state='visible')
                 self.assertTrue(readonly.locator('#refresh-report').is_disabled())
                 self.assertTrue(readonly.locator('#settings-open').is_disabled())
+                expect(readonly.locator('#dashboard-nav button:visible')).to_have_count(3)
                 readonly.get_by_label('对比上期').check()
                 readonly.locator('#gdate').click()
                 readonly.locator('[data-date-range="7"]').click()

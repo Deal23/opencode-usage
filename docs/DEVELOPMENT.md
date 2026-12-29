@@ -27,7 +27,7 @@ git diff --check
 
 Windows 编码兼容性可使用 `py -3 -X utf8=0` 运行测试。CI 覆盖多平台及非 UTF-8 环境；独立程序构建需手动触发。真实云盘跨设备传输、完整在线更新与正式独立发行仍需单独验收。
 
-更新 README 看板截图可运行 `PYTHONPATH=src python3 scripts/dashboard_screenshot.py`；脚本使用临时目录中的虚构数据和本机 Microsoft Edge，不读取真实台账。可通过 `--browser` 指定 Chromium 兼容浏览器路径。
+浏览器测试与 README 截图默认使用 Playwright 的无头 Chromium 和临时浏览器配置，不自动启动系统 Edge，也不修改浏览器的 `HOME`。开发环境可用 `python3 -m pip install playwright`、`python3 -m playwright install chromium --only-shell` 准备。运行 `PYTHONPATH=src python3 scripts/dashboard_screenshot.py` 可用虚构数据更新截图。若需指定 Chromium 兼容浏览器，测试使用 `OCU_BROWSER_PATH`，截图使用 `--browser`。
 
 ## 数据与兼容性约定
 

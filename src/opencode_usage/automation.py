@@ -91,6 +91,9 @@ def diagnose(home, config):
                 try:
                     with core.source_connection(ledger) as db:
                         result = db.execute('PRAGMA quick_check').fetchone()
+                        from .safety import _schema_ok
+                        if not _schema_ok(db):
+                            raise ValueError('台账表结构不完整，请校验备份。')
                         scale['ledger_free_bytes'] = _ledger_free_bytes(db)
                         try:
                             rows = db.execute('SELECT COUNT(*) FROM usage').fetchone()[0]
@@ -113,6 +116,17 @@ def diagnose(home, config):
                                    path=str(folder), transport='unknown'))
             except (OSError, ValueError, TypeError) as exc:
                 checks.append(dict(name='exchange', ok=False, error=str(exc), transport='unknown'))
+    try:
+        from .reporting import report_settings
+        from .prices import _validate_rules
+        from .workspace import active_price_path
+        from .reference_costs import legacy_snapshot
+        if active_price_path(home).exists() or (home/'report-settings.json').exists() or legacy_snapshot(home):
+            _validate_rules(report_settings(home)['prices'])
+            legacy_snapshot(home)
+            checks.append(dict(name='pricing', ok=True))
+    except (ValueError, OSError) as exc:
+        checks.append(dict(name='pricing', ok=False, error=str(exc)))
     with timings.stage('backup'):
         scale['backup_count'], scale['backup_bytes'] = _backup_scale(home)
     report = home/'reports'/'report.html'
@@ -142,7 +156,7 @@ def diagnostic_bundle(home, config):
                 errors = value.get('errors', [])
                 if not isinstance(errors, list):
                     errors = []
-                safe['last_sync']['failed_stages'] = sorted({str(e).split(':', 1)[0].split(' ', 1)[0] for e in errors} & {'collect', 'import', 'export', 'report'})
+                safe['last_sync']['failed_stages'] = sorted({str(e).split(':', 1)[0].split(' ', 1)[0] for e in errors} & {'collect', 'import', 'export', 'report','pricing'})
         except (OSError, ValueError, TypeError):
             pass
     path = state_path(home, 'diagnostics.json')
@@ -261,13 +275,13 @@ def _finish_refresh(result, home, timings):
 
 
 def _refresh(config, device, home, ledger_diff, request_input=None, open_report=None, timings=None, *, local_export=False):
-    from . import actions, dashboard, safety, sync
+    from . import actions, dashboard, maintenance, sync
     if timings is None:
         timings = profiling.StageTimer(REFRESH_TIMING_STAGES)
     ledger = core.DEFAULT_LEDGER
     collect_local = local_source_enabled(config)
     with timings.stage('backup'):
-        safety.backup(home, 'refresh')
+        maintenance.refresh_backup(home)
     errors = []
     with timings.stage('setup'):
         if config.get('price_sync_file') and not config.get('active_price_file'):
@@ -295,7 +309,7 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
             if db is not None:
                 with core.source_connection(db) as source:
                     source.execute('BEGIN')
-                    core.collect(source, ledger, device, config['device_name'])
+                    core.collect(source, ledger, device, config['device_name'], incremental=True)
                     collected = True
                     try:
                         dashboard.refresh_metadata(source, ledger)
@@ -380,6 +394,8 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
                 published = sync.publish(home, ledger, device, config)
                 scope = '全部历史' if config.get('relay_history') else '本机来源'
                 privacy = '含标题/路径，请仅用于可信设备' if config.get('sync_metadata') else '仅用量'
+                if config.get('sync_locks') is True:
+                    privacy = ('含标题/路径、' if config.get('sync_metadata') else '含') + '手动计价，请仅用于可信设备'
                 actions.notice(f'已发布{scope}快照 · {privacy} · {actions.snapshot_storage_label(published)}；云盘传输待同步工具确认。', 'ok')
             except (ValueError, OSError, sqlite3.Error) as exc:
                 errors.append(f'export: {exc}')
@@ -406,9 +422,10 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
             errors.append(f'pricing: {exc}')
             actions.notice(f'参考费用更新失败：{exc}', 'warn')
     with timings.stage('report'):
-        if actions.show_report(device, local_sessions, open_report=open_report) is None:
+        generated, reused = maintenance.refresh_report(home, device, local_sessions, config, open_report)
+        if not generated:
             errors.append('report: 报告生成失败')
-    result = dict(ok=not errors, errors=errors, records=ledger_diff.count(),
+    result = dict(ok=not errors, report_updated=generated, report_reused=reused, errors=errors, records=ledger_diff.count(),
         imported=dict(added=added, updated=changed, metadata_updated=metadata_updated, skipped=skipped, failed=failures),
         at=datetime.now(timezone.utc).isoformat())
     if published is not None:

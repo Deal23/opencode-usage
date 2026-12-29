@@ -81,17 +81,17 @@ def menu(version, name, home, status=None):
         print(style(left + "─" * (width-2) + right, "2"))
     print()
     rule("╭", "╮")
-    row(f"OCU  /  OpenCode 用量", "1;36")
-    row(f"设备  {name}    ·    v{version}")
+    row(f"OpenCode 用量  ·  v{version}", "1;36")
+    row(f"设备  {name}")
     if status:
         for line in status.splitlines():
             row(line, "2")
     rule()
-    row("[1] 刷新          更新统计并导出快照", "1")
-    row("[2] 数据          导入、同步与 CSV")
-    row("[3] 会话          进入、重命名与删除")
-    row("[4] 设置          偏好、报表与更新")
-    row()
-    row("[v] 可视化报告    [t] 文档报告（分页按 q 返回）", "2")
-    row("[?] 帮助          [0] 退出", "2")
+    row("[v] 网页看板    [1] 刷新并导出快照", "1")
+    row("[t] 文档报告（分页按 q 返回）")
+    if inner >= 44:
+        row("[2] 数据        [3] 会话        [4] 设置")
+    else:
+        row("[2] 数据   [3] 会话   [4] 设置")
+    row("[?] 帮助        [0] 退出", "2")
     rule("╰", "╯")

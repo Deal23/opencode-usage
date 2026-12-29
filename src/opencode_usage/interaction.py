@@ -45,6 +45,11 @@ def configuration(home):
     for key in ('compress_exports', 'compress_snapshots', 'compress_backups'):
         compression_enabled(data, key)
     custom_export_retention(data)
+    if type(data.get('sync_locks',False)) is not bool:
+        raise ValueError('计价锁同步设置 sync_locks 必须为 true 或 false')
+    minutes = data.get('refresh_minutes',0)
+    if type(minutes) is not int or not 0 <= minutes <= 1440:
+        raise ValueError('刷新间隔必须是 0–1440 的整数分钟')
     for key in ('db', 'exchange'):
         if data.get(key):
             data[key] = str(local_path(data[key]))

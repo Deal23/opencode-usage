@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from .core import finite_number
+from .pricing.engine import price_providers
 from .workspace import price_path, active_price_path
 
 DEFAULTS = dict(timezone_offset=8, usd_to_cny=6.666,
@@ -63,7 +64,7 @@ def stage_report_settings(home, target):
     active = active_price_path(home)
     active_bytes = active.read_bytes() if active.exists() else None
     core.atomic_json(target/'report-settings.json',
-                     {key: base[key] for key in DEFAULTS})
+                     {key: base[key] for key in (*DEFAULTS, 'fx_history') if key in base})
     if active_bytes is not None:
         core.atomic_bytes(target/'prices/model-prices.json', active_bytes)
     for name in PRICE_MIGRATION_MARKERS:
@@ -77,7 +78,7 @@ def price_rule_index(settings):
     """Group rules once so per-message estimation does not scan the full file."""
     index = {}
     for rule in (settings or {}).get('prices', []):
-        index.setdefault((rule['provider'], rule['model']), []).append(rule)
+        index.setdefault((price_providers(rule['provider'])[0], rule['model']), []).append(rule)
     for rules in index.values():
         rules.sort(key=lambda rule: rule['effective_from'])
     return index
@@ -192,8 +193,12 @@ def migrate_price_rules(home):
             # The old fallback only used OpenCode prices for Reverix providers.
             providers = {k: v for k, v in opencode_providers().items() if k.startswith('reverix')}
             candidates = convert_opencode(providers, datetime.now(settings(home)['tz']).date().isoformat())
-            existing_models = {(p.get('provider'), p.get('model')) for p in merged}
-            imported = [p for p in candidates if (p['provider'], p['model']) not in existing_models]
+            existing_models = {(price_providers(p['provider'])[0], p['model']) for p in merged}
+            for p in sorted(candidates, key=lambda r: r['provider'] != price_providers(r['provider'])[0]):
+                key = (price_providers(p['provider'])[0], p['model'])
+                if key not in existing_models:
+                    imported.append(p)
+                    existing_models.add(key)
             merged.extend(imported)
             opencode_ready = True
         except (ValueError, OSError, TypeError) as exc:
@@ -246,6 +251,8 @@ def initialize_prices(home):
 def validate(data):
     """Validate a candidate before writing it, without changing caller data."""
     data = dict(data)
+    from .pricing.engine import validate_fx, validate_extras
+    validate_fx(data.get('fx_history', {}))
     for key, low, high in [('timezone_offset', -12, 14), ('usd_to_cny', 0.000001, 10000)]:
         if not finite_number(data[key]) or not low <= data[key] <= high:
             raise ValueError(f'报表设置 {key} 无效')
@@ -258,6 +265,7 @@ def validate(data):
         if not isinstance(price, dict) or any(not isinstance(price.get(k), str) for k in ('provider', 'model', 'effective_from')):
             raise ValueError('价格规则需要 provider、model 和 effective_from')
         date.fromisoformat(price['effective_from'])
+        validate_extras(price)
         if price.get('currency', 'CNY') not in ('CNY', 'USD'):
             raise ValueError('价格规则 currency 必须是 CNY 或 USD')
         if price.get('pricing_type') == 'reverix_legacy':

@@ -1,6 +1,8 @@
 :root{
   --bg:#f4f6fa;--card:#fff;--soft:#f6f8fb;--ink:#1b2840;--muted:#53647a;--line:#dee5ee;
-  --accent:#4054ba;--tint:#eef1ff;--radius:16px;--pad:clamp(16px,1.6vw,24px);--gap:clamp(14px,1.5vw,22px)
+  --accent:#4054ba;--tint:#eef1ff;--radius:16px;--pad:clamp(16px,1.6vw,24px);--gap:clamp(14px,1.5vw,22px);
+  --grid:#e9edf5;--bar:#aebbee;--cost-line:#d45e71;--heat:#5468ed;--calendar:#edf0f7;
+  --positive:#15725a;--negative:#a42632
 }
 *{box-sizing:border-box}
 [hidden]{display:none!important}
@@ -38,7 +40,10 @@ input[type=checkbox]{margin:0;accent-color:var(--accent)}
 .report-meta{gap:2px 18px;margin-top:7px;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
 .report-meta b{font-weight:550;color:var(--ink)}
 .report-actions{max-width:100%;text-align:right}
-.version-button{border-color:transparent;background:transparent;color:var(--muted);font-variant-numeric:tabular-nums}
+.version-button,.version-button:disabled{min-height:26px;padding:3px 7px;border-color:transparent;background:var(--tint);color:var(--accent);font-size:12px;font-variant-numeric:tabular-nums}
+#theme-toggle{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px}
+#theme-toggle .sun,.dark #theme-toggle .moon{display:none}
+.dark #theme-toggle .sun{display:inline}
 #refresh-status,#summary-copy-status,.export-status,.group-status,#settings-status{color:var(--accent);font-size:13px;overflow-wrap:anywhere}
 #refresh-status:not(:empty),.group-status:not(:empty),#settings-status:not(:empty){display:block;margin-top:8px}
 
@@ -148,7 +153,7 @@ tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#f8faff}
 .sync-help{margin-top:12px}#device-summary,#sync-status{overflow-wrap:anywhere}
 
 /* Dialog controls retain native keyboard behaviour and a bounded scroll area. */
-dialog{width:min(760px,94vw);max-height:85vh;min-width:0;border:1px solid var(--line);border-radius:var(--radius);padding:var(--pad);box-shadow:0 20px 80px #18233833;color:var(--ink)}
+dialog{width:min(760px,94vw);max-height:85vh;max-height:85dvh;min-width:0;border:1px solid var(--line);border-radius:var(--radius);padding:var(--pad);box-shadow:0 20px 80px #18233833;color:var(--ink);background:var(--card);overscroll-behavior:contain}
 dialog::backdrop{background:#16243d80}
 .dialog-heading,.dialog-actions,.filter-search,.settings-row{display:flex;align-items:center;gap:8px}
 .dialog-heading{justify-content:space-between;gap:12px;margin-bottom:12px}.dialog-heading h2{font-size:19px;overflow-wrap:anywhere}
@@ -172,15 +177,155 @@ dialog::backdrop{background:#16243d80}
 .settings-row input:not([type=checkbox]),.settings-row select,.settings-fields input,.settings-fields select{min-width:0;width:100%;height:38px;color:var(--ink)}
 .settings-row button{flex:none;min-height:38px;white-space:nowrap}.settings-row .settings-check{flex:1;align-self:center;margin:0}
 .settings-check{display:flex;margin:8px 0;color:var(--muted)}.toolbar{margin:10px 0}
-#price-rules{max-width:100%;overflow:auto}
+#prices-dialog,#expenses-dialog,#backups-dialog{width:min(1040px,96vw)}
+#dashboard-nav{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:6px;border:1px solid var(--line);border-radius:12px;background:var(--card)}
+#dashboard-nav button{background:transparent;border-color:transparent}
+#dashboard-nav button[aria-pressed=true],#dashboard-nav button:enabled:hover{background:var(--tint);color:var(--accent)}
+.cost-panel{padding:var(--pad);display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.cost-panel .toolbar{margin:0;gap:12px 20px;font-size:13px;color:var(--muted)}
+.cost-panel label{display:flex;align-items:center;gap:8px}
+.cost-panel select,.cost-panel input{color:var(--ink)}
+#cost-alert:empty{display:none}
+#cost-threshold{width:86px}
+#cost-alert:not(:empty),#expense-status:not(:empty),#backup-info:not(:empty){background:var(--tint);padding:10px 14px;border-radius:10px;color:var(--accent);margin:10px 0;overflow-wrap:anywhere}
+.finance-table :is(th,td):first-child{text-align:left}
+.finance-table td:first-child,#expense-rows td:nth-child(6),#backup-table td:nth-child(2),#backup-table td:nth-child(5){white-space:normal;overflow-wrap:anywhere;max-width:36ch}
+#backup-table :is(th,td):nth-child(2),#expense-rows :is(th,td):nth-child(6){text-align:left}
+.finance-table .empty-row td:first-child{text-align:center;padding:18px 12px;color:var(--muted);max-width:none}
+.verified{color:var(--positive)}
+.invalid,.over-budget,.filter-error{color:var(--negative)}
+#expense-overview{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin:14px 0}
+#expense-heading{margin-top:16px}
+#expense-form{padding-bottom:6px}
+#view-options[open]>summary{margin-bottom:12px}
+#view-options input[type=checkbox],.price-card input{vertical-align:middle}
+#column-options{gap:6px 14px}
+#column-options label{cursor:pointer;padding:4px 0}
+#refresh-options{border-top:1px solid var(--line)}
+#favorites{max-width:100%}
+.price-tabs{flex-wrap:wrap}
+#prices-panel{min-width:0;overflow-wrap:anywhere}
+#prices-panel .note{margin:6px 0}
+#price-search{flex:1 1 190px;min-width:0}
+#rule-adjust{margin-left:auto}
+#rule-selection{display:flex;align-items:center;gap:8px;flex-basis:100%;font-size:13px;color:var(--muted)}
+#price-rules{max-height:52vh;overflow:auto;border:1px solid var(--line);border-radius:10px}
+#price-rules>.note{padding:7px 12px}
+.price-file-info{margin:10px 0 14px}
+#price-path{user-select:all;overflow-wrap:anywhere}
+.price-card:has(input:checked){background:var(--tint)}
+.price-card td.l{white-space:normal;overflow-wrap:anywhere;min-width:144px;max-width:42ch}
+.price-card td:first-child{min-width:185px}
+.price-card button{color:var(--accent)}
+.unit-prices{display:flex;flex-wrap:wrap;gap:2px 12px;font-variant-numeric:tabular-nums}
+.unit-prices span{max-width:100%}
+#prices-panel pre,#tab pre,#confirm-details pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:28vh;overflow:auto}
+#tab pre{width:min(40ch,68vw)}
+#price-editor-title{margin-right:auto}
+#price-editor{margin-top:12px;border-top:1px solid var(--line)}
+#price-identity.editing{display:flex;align-items:center;justify-content:space-between}
+#price-identity.editing label{flex:0 0 90px}
+#price-summary{min-width:0}
+#prices-panel #price-summary p{margin:2px 0 0}
+#price-bands fieldset{min-width:0;margin:12px 0;padding:0 12px 2px;border:1px solid var(--line);border-radius:10px}
+#price-bands legend{padding:0 5px;font-weight:600;font-size:14px}
+#prices-panel #price-hint:empty,#price-feedback:empty{display:none}
+#price-feedback:not(:empty){margin:10px 0}
+.price-submit{justify-content:flex-end;margin:14px 0 0}
+.price-submit button{min-width:120px;min-height:38px}
+#price-advanced{background:var(--soft);padding:10px;border-radius:10px;font-size:13px}
+#price-advanced summary{cursor:pointer}
+#prices-panel input:read-only:not([type=checkbox]){background:var(--soft)}
+#price-feedback{flex:1 1 180px;color:var(--accent);font-size:13px}
+#price-messages{padding:8px 12px;border-radius:10px;background:var(--soft)}
+#price-messages .scroll{background:var(--card)}
+#price-rows label{cursor:pointer}
+#confirm-message{margin:12px 0;max-height:55vh;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}
+#confirm-dialog .toolbar{justify-content:flex-end}
+:root.dark{
+  color-scheme:dark;--bg:#101621;--card:#192234;--soft:#202d42;--ink:#e7edf9;--muted:#afbfd6;
+  --line:#354562;--accent:#a8bbff;--tint:#293856;--grid:#354562;--bar:#8398e0;--cost-line:#ff96a9;
+  --heat:#96a9ff;--calendar:#27344d;--positive:#72dbc2;--negative:#ffb6c7
+}
+.dark button:not(.detail-link,.version-button),.dark input,.dark select,.dark textarea,.dark .kpi:first-child{border-color:var(--line)}
+.dark .primary:enabled,.dark .period-controls [aria-pressed=true],.dark .period-breakdown [aria-pressed=true],.dark .date-presets [aria-pressed=true]{background:#4054ba;color:#fff}
+.dark .period-controls button,.dark #dashboard-nav button{border-color:transparent}
+.dark .distribution-track,.dark .bar{background:var(--line)}
+.dark .sync-state.warn{color:#ffd19b}
+.dark #theme-toggle{background:var(--card);color:var(--accent)}
+.dark #theme-toggle:hover{background:var(--tint)}
+.dark tbody tr:hover{background:var(--soft)}
+.dark .trend-chart svg text{fill:var(--muted)}
+.dark .session-button-danger:enabled{background:#472735;color:#ffb6c7}
+.dark #readonly-banner,.dark .filter-empty{background:var(--soft);color:var(--ink)}
 
 @media(max-width:1100px){.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:900px){
   .scope-toolbar{display:grid;gap:8px}.scope-actions{min-height:0;justify-content:space-between}
   .activity-layout{grid-template-columns:minmax(0,1fr);row-gap:var(--gap)}.activity-card{grid-row:auto;grid-template-rows:auto}
 }
+/* Keep the same table and controls; on small screens each row carries its own labels. */
+@media(max-width:740px){
+  .price-tabs{width:100%;gap:2px}
+  .price-tabs button{flex:1 1 auto;white-space:nowrap;padding-inline:3px}
+  #price-search{flex:1 1 120px}
+  #price-rules{max-height:50vh}
+  #price-rules table,.finance-table,#price-rules tbody,.finance-table tbody{display:block}
+  #price-rules thead,.finance-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .price-card,.finance-table tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 14px;padding:12px}
+  .price-card+.price-card,.finance-table tr+tr{border-top:1px solid var(--line)}
+  .price-card td,.price-card td.l,.price-card td:first-child,.finance-table tr td,
+  .finance-table td:first-child,#expense-rows td:nth-child(6),#backup-table td:nth-child(2),#backup-table td:nth-child(5){
+    min-width:0;max-width:none;white-space:normal;overflow-wrap:anywhere;text-align:left;padding:0;border:0
+  }
+  .finance-table td:first-child,.price-card td:first-child,.price-card .price-origin,.rates-latest .price-value,
+  #backup-table td:nth-child(2),#expense-rows td:nth-child(6),#expense-rows td:last-child{grid-column:1/-1}
+  .finance-table td:first-child,.price-card td:first-child{font-weight:600}
+  .finance-table tr.empty-row{padding:0}
+  .finance-table .empty-row td:first-child{font-weight:400}
+  .finance-table td:not(:first-child)::before,.price-value::before{
+    content:attr(data-label);display:block;margin-bottom:2px;color:var(--muted);font-size:12px;font-weight:400
+  }
+  #expense-rows td:last-child::before,#backup-table td:last-child::before{content:none}
+  #backup-table td:last-child{align-self:center;text-align:right}
+  #cost-table td:last-child{grid-column:1/-1}
+  .price-card{grid-template-columns:repeat(5,minmax(0,1fr));gap:9px 6px}
+  .rates-unpriced .price-card{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .price-card td:first-child{grid-row:1;padding-right:5.5em;align-self:center}
+  .price-card td:first-child .muted{font-weight:400;font-size:12px}
+  .price-card td:nth-child(2){grid-area:1/1/2/-1;justify-self:end;align-self:start}
+  .price-card .price-origin{color:var(--muted);font-size:12px}
+  .price-card .price-origin::before{content:attr(data-label)'：'}
+  #dashboard-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+  #dashboard-nav button{min-height:36px;padding:6px 2px}
+}
 @media(max-width:600px){
-  .hero{align-items:flex-start;gap:10px}.report-actions{text-align:left}.hero-actions{gap:6px}.hero-actions button{padding-inline:9px}
+  .hero{align-items:flex-start;gap:10px}.report-actions{width:100%;text-align:left}
+  .hero-actions{gap:6px}
+  .hero-actions button{min-height:38px;padding-inline:8px}
+  .hero-actions button:not(#theme-toggle){flex:1}
+  #theme-toggle{min-height:38px}
+  dialog{max-width:calc(100vw - 16px);max-height:92vh;max-height:92dvh;padding:12px}
+  .price-tabs button{font-size:12px;min-height:36px;padding-inline:1px}
+  #price-tools{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}
+  #price-tools button{grid-column:span 2;padding-inline:3px;font-size:12px;min-height:34px}
+  #price-tools #rule-adjust,#price-tools #rule-delete{grid-column:span 3;margin:0}
+  #rule-selection{grid-column:1/-1;justify-content:space-between}
+  #price-editor>.toolbar:first-child{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  #price-back{justify-self:start}
+  #price-editor-title{justify-self:end;margin:0}
+  .price-submit button{flex:1}
+  #price-copy,#price-free{padding-inline:4px}
+  #price-rows td.l{white-space:normal;overflow-wrap:anywhere;min-width:120px}
+  #backups-dialog .toolbar button{flex:1 1 auto;padding-inline:5px;min-height:36px;font-size:12px}
+  #expense-form .settings-row{display:grid;grid-template-columns:1fr 1fr}
+  #expense-form .settings-row label{grid-column:1/-1}
+  .cost-panel .toolbar{display:grid;grid-template-columns:1fr 1.6fr;gap:8px}
+  .cost-panel label{display:grid;align-self:end;gap:4px;min-width:0}
+  .cost-panel select,#cost-threshold{width:100%;min-width:0;height:38px}
+  #column-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+  #column-options b{grid-column:1/-1}
+  #favorites{width:100%}
   .scope-fields,.kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.scope-actions{margin-top:2px}
   .scope-field select,.message-query input,input:not([type=checkbox]),select,textarea{font-size:16px}
   .scope-field select,.filter-trigger{height:42px}.filter-trigger{font-size:15px}

@@ -156,6 +156,29 @@ class PriceMigrationTests(unittest.TestCase):
         providers['reverix']['models']['m']['cost'] = {'output': 1}
         self.assertEqual(dashboard.estimate(row, providers, settings), (3, False))
 
+    def test_shared_reverix_tariff_priority_and_migration(self):
+        now = datetime.now(timezone.utc)
+        row = dict(provider='reverix_sdu', model='m', created_ms=int(now.timestamp()*1000),
+                   input=1000000, output=0, reasoning=0, cache_read=0, cache_write=0, cost=0)
+        settings = reporting.validate(dict(reporting.DEFAULTS, timezone_offset=0, usd_to_cny=1, prices=[]))
+        providers = {p: {'models': {'m': {'cost': {'input':v}}}}
+                     for p, v in [('reverix_sdu', 9), ('reverix', 2)]}
+        self.assertEqual(dashboard.estimate(row, providers, settings), (2, False))
+        self.assertEqual(dashboard.estimate(dict(row, created_ms=0), providers, settings), (0, True))
+        self.assertEqual(dashboard.local_price(row, settings, snapshot={'models':{'m':{'input':6}}})[0], 'snapshot')
+        core.atomic_json(Path.home()/'.config/opencode/opencode.json', {'providers': providers})
+        path = reporting.initialize_prices(Path.home()/'workspace')
+        migrated = [r for r in json.loads(path.read_bytes()) if r['model']=='m']
+        self.assertEqual([(r['provider'], r['input']) for r in migrated], [('reverix', 2)])
+        base = dict(provider='reverix', model='m', effective_from='1970-01-01', input=2)
+        settings['prices'] = [dict(base, provider='reverix_sdu', input=3), base,
+                              dict(base, provider='reverix_sdu', input=5, effective_from='1970-01-02')]
+        for index in (None, reporting.price_rule_index(settings)):
+            for provider in providers:
+                for day, expected in ((0, 2), (86400000, 5)):
+                    sample = dict(row, provider=provider, created_ms=day)
+                    self.assertEqual(dashboard.estimate(sample, {}, settings, index), (expected, False))
+
     def test_opencode_migrated_once_and_old_records_not_backfilled(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

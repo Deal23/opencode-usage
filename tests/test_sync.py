@@ -715,6 +715,7 @@ class SyncTests(unittest.TestCase):
         core.export(self.ledger, 'remote', new, include_metadata=True)
         data = core.read_snapshot(new)
         data['sessions'][0].update(title='old', project='/old', time_updated=100)
+        data['content_hash'] = core.content_hash(data)
         core.atomic_json(old, data)
         seen = []
         def render(ledger, dest, **kwargs):
@@ -867,11 +868,13 @@ class SyncTests(unittest.TestCase):
         target = self.home/'target.db'
         menu.import_snapshot(path, target)
         data['sessions'][0].update(title='old', project='/old', time_updated=100)
+        data['content_hash'] = core.content_hash(data)
         core.atomic_json(path, data)
         menu.import_snapshot(path, target)
         with closing(core.readonly(target)) as db:
             self.assertEqual(db.execute('SELECT title,project FROM session_meta').fetchone(), ('new','/new'))
         data['sessions'][0].update(title='newest', project='', time_updated=400)
+        data['content_hash'] = core.content_hash(data)
         core.atomic_json(path, data)
         menu.import_snapshot(path, target)
         with closing(core.readonly(target)) as db:
@@ -997,6 +1000,7 @@ class SyncTests(unittest.TestCase):
         core.export(self.ledger, 'remote', a)
         data = json.loads(a.read_text(encoding='utf-8'))
         data['records'][0]['model'] = 'different-model'
+        data['content_hash'] = core.content_hash(data)
         core.atomic_json(b, data)
         page = self.home/'conflicts.html'
         count, conflicts = core.report([a,b], page)

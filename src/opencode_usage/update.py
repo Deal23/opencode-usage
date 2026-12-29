@@ -82,9 +82,9 @@ def clean_workspace(home, mode):
             raise ValueError('内部状态目录不可用，未清理工作目录')
         candidates.extend((p, p.lstat()) for p in state.iterdir())
     for name in (*LEDGER_ARTIFACTS, *PRICE_FILES, *PRICE_MIGRATION_MARKERS, 'prices', 'backups',
-                 'workspace-owner.json', 'report-settings.json'):
+                 'workspace-owner.json', 'report-settings.json', 'expenses.json', 'view.json'):
         protect(home / name, missing_ok=True)
-    for name in (*PRICE_MIGRATION_MARKERS, 'pending-update.json', 'inbox'):
+    for name in (*PRICE_MIGRATION_MARKERS, 'pending-update.json', 'inbox', 'expenses.json', 'view.json'):
         protect(state / name, missing_ok=True)
 
     # Read one configuration snapshot; a malformed explicit path must not become a default.

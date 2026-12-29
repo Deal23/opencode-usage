@@ -11,6 +11,7 @@ from pathlib import Path
 from . import core
 from .core import metadata_schema
 from .files import atomic_output
+from .pricing.engine import exchange_rate, fixed_amount, price_providers
 
 FX = 6.666
 BEIJING = timezone(timedelta(hours=8))
@@ -41,7 +42,18 @@ def refresh_metadata(source, ledger):
     with closing(core.connect(ledger)) as c, c:
         metadata_schema(c)
         for sid, title, directory, created, updated in rows:
-            c.execute("INSERT INTO session_meta VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title,directory=excluded.directory,project=excluded.project,time_updated=excluded.time_updated,last_seen=excluded.last_seen", (sid,title,directory,directory,None,created,updated,int(datetime.now().timestamp()*1000)))
+            core.merge_metadata(c, sid, title, directory, updated, local=True, created=created,
+                                seen=int(datetime.now().timestamp()*1000))
+
+
+def _configured_cost(row, providers):
+    for name in price_providers(row['provider']):
+        provider = providers.get(name)
+        models = provider.get('models') if isinstance(provider, dict) else None
+        model = models.get(row['model']) if isinstance(models, dict) else None
+        if isinstance(model, dict) and model.get('cost') is not None:
+            return model['cost']
+    return None
 
 
 def configured_tariff(row, providers, settings):
@@ -54,14 +66,13 @@ def configured_tariff(row, providers, settings):
     from .price_migration import convert_opencode
     from .reference_costs import context_amount, select_tariff
     try:
-        provider = providers.get(row['provider'], {})
-        model = provider.get('models', {}).get(row['model'])
-        if isinstance(model, dict) and 'cost' in model:
-            price, = convert_opencode({row['provider']: {'models': {row['model']: model}}}, '0001-01-01')
+        cost = _configured_cost(row, providers)
+        if cost is not None:
+            price, = convert_opencode({row['provider']: {'models': {row['model']: {'cost': cost}}}}, '0001-01-01')
             tariff = select_tariff(row, price, 'opencode_context')
             amount = context_amount(row, tariff)
             if amount is not None:
-                cny = amount * settings['usd_to_cny']
+                cny = amount * exchange_rate(row, settings)
                 if core.finite_number(cny):
                     return tariff, cny
     except (ValueError, TypeError, AttributeError):
@@ -79,13 +90,14 @@ def select_price_rule(row, settings, price_index=None):
     if not settings:
         return None
     date = datetime.fromtimestamp(row['created_ms']/1000, settings['tz']).date().isoformat()
-    rules = price_index.get((row['provider'], row['model']), []) if price_index is not None else settings['prices']
+    names = price_providers(row['provider'])
+    rules = price_index.get((names[0], row['model']), []) if price_index is not None else settings['prices']
     applicable = [price for price in rules
-                  if price['provider'] == row['provider'] and price['model'] == row['model']
+                  if price['provider'] in names and price['model'] == row['model']
                   and price['effective_from'] <= date]
     # max() returns the first rule on ties. report_settings() appends active-file
     # rules after explicit report rules, so this keeps the documented precedence.
-    return max(applicable, key=lambda price: price['effective_from']) if applicable else None
+    return max(applicable, key=lambda price: (price['effective_from'], price['provider'] == names[0]), default=None)
 
 
 def local_price(row, settings, price_index=None, snapshot=None):
@@ -94,7 +106,7 @@ def local_price(row, settings, price_index=None, snapshot=None):
     price = select_price_rule(row, settings, price_index)
     if price is not None and price.get('pricing_type') != 'deepseek_legacy':
         return 'rule', price
-    if price is None and provider == 'reverix' and snapshot and row['model'] in snapshot.get('models', {}):
+    if price is None and price_providers(provider)[0] == 'reverix' and snapshot and row['model'] in snapshot.get('models', {}):
         return 'snapshot', snapshot['models'][row['model']]
     if provider in (settings['free_providers'] if settings else {'relay-ai', 'intern', 'paratera'}):
         return 'free', None
@@ -110,7 +122,7 @@ def local_price(row, settings, price_index=None, snapshot=None):
 
 def _estimate(row, providers, settings=None, price_index=None):
     """Port the local report's reference pricing, without changing stored cost."""
-    fx = settings['usd_to_cny'] if settings else FX
+    fx = exchange_rate(row, settings) if settings else FX
     if row['cost'] and not any(row[k] for k in core.COUNTS):
         # No token breakdown to price: the only evidence is the recorded charge.
         return row['cost'] * fx, False
@@ -130,17 +142,15 @@ def _estimate(row, providers, settings=None, price_index=None):
                 keys = ('input', 'cache_read', 'output', 'reasoning')
                 if any(row[k] and rates.get(k) is None for k in keys):
                     return 0.0, True
-                return sum(row[k] * (rates.get(k) or 0) for k in keys) / 1e6, False
+                return sum(row[k] * (rates.get(k) or 0) for k in keys) / 1e6 * price.get('multiplier', 1), False
             amount = context_amount(row, tariff)
             if amount is None:
                 return 0.0, True
-            return amount * (fx if kind == 'opencode_context' else 1), False
-        if any(row[k] and price.get(k) is None for k in core.COUNTS):
-            return 0.0, True
-        amount = sum(row[k] * (price.get(k) or 0) for k in core.COUNTS)/1e6
-        return amount * (fx if price.get('currency', 'CNY') == 'USD' else 1), False
+            return amount * (exchange_rate(row, settings, price) if kind == 'opencode_context' else 1) * price.get('multiplier', 1), False
+        amount = fixed_amount(row, price, settings)
+        return (amount or 0.0), amount is None
     if row["provider"].startswith("reverix") and row["cost"] == 0 and sum(row[k] for k in core.COUNTS) and settings is None:
-        prices = providers.get(row["provider"], {}).get("models", {}).get(row["model"], {}).get("cost")
+        prices = _configured_cost(row, providers)
         prices = [prices] if isinstance(prices, dict) else prices
         if not isinstance(prices, list):
             return 0.0, True
@@ -199,15 +209,25 @@ def _dashboard_asset(name):
     return Path(__file__).with_name(name).read_text(encoding="utf-8")
 
 
+def dashboard_script():
+    """Assemble packaged JS modules in dependency order for standalone offline HTML."""
+    import re
+    def include(match):
+        return re.sub(r'/\* include:(\w+) \*/', include, _dashboard_asset('dashboard_'+match[1]+'.js').rstrip())
+    return re.sub(r'/\* include:(\w+) \*/', include, _dashboard_asset('dashboard.js').rstrip('\n'))
+
+
 def render(ledger, dest, db=None, device_name="本机", local_sessions=None, warnings=None, include_csv=False, csv_only=False):
     from .reporting import price_rule_index, report_settings as read_settings, reference_estimate, opencode_providers
     settings = read_settings(Path(ledger).parent)
     price_index = price_rule_index(settings)
     with closing(core.readonly(ledger)) as c:
+        c.execute('BEGIN')
         rows = [dict(zip(core.FIELDS, r)) for r in c.execute("SELECT " + ",".join(core.FIELDS) + " FROM usage ORDER BY created_ms DESC")]
         tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        frozen = {mid: cost for mid, cost in c.execute('SELECT message_id,cost_cny FROM reference_costs')
+        frozen = {mid: (cost, source) for mid, cost, source in c.execute('SELECT message_id,cost_cny,source FROM reference_costs')
                   if core.finite_number(cost) and cost >= 0} if 'reference_costs' in tables else {}
+        locks = {mid: json.loads(spec) for mid,spec in c.execute('SELECT message_id,spec FROM price_locks')} if 'price_locks' in tables else {}
         meta = {r[0]: r[1:] for r in c.execute("SELECT session_id,title,project FROM session_meta")} if "session_meta" in tables else {}
         sources = {}
         if "message_sources" in tables:
@@ -224,7 +244,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
         date, hour = local.strftime("%Y-%m-%d"), local.hour
         total = sum(r[k] for k in core.COUNTS)
         if r['message_id'] in frozen:
-            cost, uncovered = frozen[r['message_id']], False
+            cost, uncovered = frozen[r['message_id']][0], False
         elif 'reference_costs' in tables and (total or r['cost']):
             cost, uncovered = 0.0, True
         else:
@@ -239,6 +259,25 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
         rec.update({"in": r["input"], "out": r["output"]})
         rec['original_cost'] = r['cost']
         rec['cost_missing'] = bool(uncovered)
+        rec['price_source'] = frozen.get(r['message_id'], (None,'缺价' if uncovered else '即时估算'))[1]
+        lock = locks.get(r['message_id'])
+        if lock or rec['price_source']=='手动覆盖':
+            rec['lock'] = lock['mode'] if lock else 'total'
+            if rec['lock'] == 'rate':
+                rec['locked_rate'] = lock['rule']
+        if r['cache_read'] and not uncovered and rec.get('lock')!='total':
+            from .pricing.engine import fixed_tariff
+            matched = lock['rule'] if lock else select_price_rule(r, settings, price_index)
+            if matched and not matched.get('pricing_type') and rec['price_source']!='OpenCode 配置':
+                rates = fixed_tariff(r,matched)[1]
+                if rates.get('input') is not None and rates.get('cache_read') is not None:
+                    fx = exchange_rate(r,settings,matched) if matched.get('currency')=='USD' else 1
+                    try:
+                        saving = (rates['input']-rates['cache_read'])*fx*r['cache_read']/1e6*matched.get('multiplier',1)
+                    except OverflowError:
+                        saving = None
+                    if core.finite_number(saving):
+                        rec['saving'] = saving
         rec['device_ids'] = [did for did, _ in sources.get(r['message_id'], [('unknown', '来源未知')])]
         records.append(rec)
         rec["devices"] = ", ".join(name for _, name in sources.get(r["message_id"], [])) or "来源未知"
@@ -293,6 +332,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     payload["local_device"] = device_name
     payload['timezone'] = settings['label']
     payload['timezone_offset'] = settings['timezone_offset']
+    payload['today'] = datetime.now(settings['tz']).date().isoformat()
     payload['warnings'] = warnings or []
     payload['completeness'] = dict(messages=len(rows),
         attributed=sum(bool(sources.get(r['message_id'])) for r in rows),
@@ -302,6 +342,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     from .reporting import DEFAULTS
     import hashlib
     price_settings = {key: settings[key] for key in DEFAULTS if key != 'timezone_offset'}
+    price_settings['fx_history'] = settings.get('fx_history', {})
     payload['pricing_version'] = hashlib.sha256(json.dumps(price_settings, sort_keys=True).encode()).hexdigest()[:12]
     from .sync import status
     payload['sync'] = status(Path(ledger).parent)
@@ -339,7 +380,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
         ("总 token", token_display(total), f"{len(active_days)} 个活跃日"),
         ("输出 token", token_display(sum(r['out'] for r in records)), f"输入 {token_display(sum(r['in'] for r in records))}"),
         ("缓存读", token_display(cache), f"占总 token {cache_percent}%"),
-        ("消息数", f"{len(rows):,}", f"{sum(1 for session in sessions.values() if session['total'] > 0)} 个会话有 token 用量"),
+        ("消息数", f"{len(rows):,}", f"{sum(1 for session in sessions.values() if session['total'] > 0):,} 个会话有用量"),
         ("参考费用 CNY", reference_cost, f"{missing:,} 条缺价未计入" if missing else ""),
         ("原记录费用 USD", f"${sum(r['cost'] for r in rows):,.2f}", ""),
     ]
@@ -353,7 +394,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     # Keep the generated report self-contained while maintaining the browser
     # logic and styles as separate source assets.
     template = template.replace("@@CSS@@", _dashboard_asset("dashboard.css").rstrip("\n"))
-    template = template.replace("@@SCRIPT@@", _dashboard_asset("dashboard.js").rstrip("\n"))
+    template = template.replace("@@SCRIPT@@", dashboard_script())
     # Source session timestamps remain explicitly labelled Beijing time.
     template = template.replace('·　北京时间', '·　' + settings['label'])
     template = template.replace('时间（北京时间）', '时间（' + settings['label'] + '）')
@@ -366,7 +407,7 @@ def render(ledger, dest, db=None, device_name="本机", local_sessions=None, war
     import re
     page = re.sub(r"@@([A-Z]+)@@", lambda m: values[m[1]], template)
     dest = Path(dest)
-    with atomic_output(dest) as f:
+    with atomic_output(dest, newline='\n') as f:
         f.write(page)
     from .markdown import write
     write(payload, dest.with_suffix(".md"))

@@ -25,6 +25,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from opencode_usage import automation, core, profiling, safety
+from opencode_usage.live_report import LiveReport
 
 
 DEFAULT_SIZES = (10_000, 100_000)
@@ -129,6 +130,10 @@ def benchmark_rows(count):
             except Exception:
                 backup_verify_ok = False
         verify.finish()
+        live = LiveReport(report)
+        bootstrap = profiling.StageTimer()
+        live_bytes = len(live.read()) if report.exists() else 0
+        bootstrap.finish()
         return {
             'rows': count,
             'source_rows': _row_count(source, 'session_message'),
@@ -136,6 +141,8 @@ def benchmark_rows(count):
             'report_rows': report_rows,
             'ledger_bytes': ledger.stat().st_size,
             'report_html_bytes': report.stat().st_size if report.exists() else 0,
+            'interactive_html_bytes': live_bytes,
+            'interactive_prepare_ms': bootstrap.as_dict()['total'],
             'backup_count': backup_count,
             'backup_bytes': backup_bytes,
             'backup_verify_ms': verify.as_dict()['total'],

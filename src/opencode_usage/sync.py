@@ -12,7 +12,7 @@ from .workspace import state_path, inbox
 
 def import_snapshot(source, ledger, device_name=None):
     """Compatibility helper; interactive imports use accept to save receipts."""
-    return merge_snapshot(core.read_snapshot(source), ledger, device_name)['added']
+    return merge_snapshot(core.verified_snapshot(source), ledger, device_name)['added']
 
 
 def _archive(source, home, data):
@@ -25,10 +25,10 @@ def _archive(source, home, data):
 
 def archive_snapshot(source, home):
     """Validate and retain a normalized copy without modifying its source."""
-    return _archive(source, home, core.read_snapshot(source))
+    return _archive(source, home, core.verified_snapshot(source))
 
 
-def merge_snapshot(data, ledger, device_name=None):
+def merge_snapshot(data, ledger, device_name=None, *, journal=False, share_locks=False):
     """Commit usage, provenance and metadata together; count actual changes."""
     rows = data['records']
     sources = data.get('sources', {})
@@ -37,34 +37,36 @@ def merge_snapshot(data, ledger, device_name=None):
     result = dict(added=0, updated=0, same=0, metadata_updated=0)
     with closing(core.connect(ledger)) as c, c:
         core.metadata_schema(c)
-        existing = {r[0]: r for r in c.execute('SELECT ' + ','.join(core.FIELDS) + ' FROM usage')}
+        existing = dict(core.existing_usage(c, (r['message_id'] for r in rows)))
         for row in rows:
             old = existing.get(row['message_id'])
-            key = core.compare(row, old[1:] if old else None)
+            key = core.compare(row, old)
             if key == 'conflicts':
                 raise ValueError(f"消息存在不兼容变化，未写入: {row['message_id']}")
             result[key] += 1
-        core.store(rows, ledger, sources, connection=c)
+        core.store(rows, ledger, sources, connection=c, existing=existing)
         changed_sessions = set()
         for s in data.get('sessions', []):
             sid = s['session_id']
-            old = c.execute('SELECT title,project,time_updated FROM session_meta WHERE session_id=?', (sid,)).fetchone()
-            old = old or (None, None, None)
-            newer = (s.get('time_updated') or 0) > (old[2] or 0)
-            values = tuple(s.get(k) if s.get(k) and (not old[i] or newer) else old[i]
-                           for i, k in enumerate(('title', 'project')))
-            if values != old[:2]:
+            if core.merge_metadata(c, sid, s.get('title'), s.get('project'), s.get('time_updated')):
                 changed_sessions.add(sid)
-            c.execute('INSERT INTO session_meta(session_id,title,project,time_updated) VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title,project=excluded.project,time_updated=excluded.time_updated',
-                      (sid, *values, max(old[2] or 0, s.get('time_updated') or 0)))
         result['metadata_updated'] = len(changed_sessions)
+        if journal:
+            from .pricing import history, exchange
+            added, conflicts = exchange.receive(c, data) if share_locks and data.get('price_locks') else (0,0)
+            history.record(c,'import','导入 · '+data['device'],len(rows),
+                           dict(result,locks=added,kept_local_locks=conflicts))
     return result
 
 
 def accept(home, source, data, ledger, device_name=None):
     """Shared manual/automatic import: retain retry input until receipt is saved."""
+    if 'content_hash' in data:
+        _incoming_hash(source, data)
     archived = _archive(source, home, data)
-    result = merge_snapshot(data, ledger, device_name)
+    from .interaction import configuration
+    result = merge_snapshot(data, ledger, device_name, journal=True,
+                            share_locks=configuration(home).get('sync_locks') is True)
     receive(home, data, source)
     consume(home, archived)
     consume(home, source)
@@ -100,6 +102,10 @@ def receive(home, data, source, check_only=False):
         content_hash=digest, records=len(data['records']), recent_hashes=hashes[-20:])
     if str(previous.get('exported_at') or '') > str(entry.get('exported_at') or ''):
         entry = dict(previous, recent_hashes=hashes[-20:])
+    if data.get('price_locks'):
+        from .interaction import configuration
+        if configuration(home).get('sync_locks') is True:
+            entry['locks_received'] = digest
     state['devices'][device] = entry
     core.atomic_json(state_path(home, 'sync-state.json'), state)
 
@@ -115,8 +121,13 @@ def _incoming_hash(path, data):
 def skip_received(home, data, source):
     """A newer export can replay an acknowledged payload (including a format switch)."""
     previous = load(home)['devices'].get(data['device'], {})
-    if _incoming_hash(source, data) not in previous.get('recent_hashes', []):
+    digest = _incoming_hash(source, data)
+    if digest not in previous.get('recent_hashes', []):
         return False
+    if data.get('price_locks') and previous.get('locks_received') != digest:
+        from .interaction import configuration
+        if configuration(home).get('sync_locks') is True:
+            return False
     if str(data.get('exported_at') or '') > str(previous.get('exported_at') or ''):
         receive(home, data, source)  # Advance the receipt without merging twice.
     consume(home, source)
@@ -240,6 +251,9 @@ def _publish_snapshot(ledger, device, config, destination, repair_receipt):
     current = read_publication(destination, device, repair_receipt) if before is not None else None
     data = core.export_data(ledger, device, config['device_name'], include_metadata=config.get('sync_metadata', False),
                             local_only=not config.get('relay_history', False))
+    if config.get('sync_locks') is True:
+        from .pricing.exchange import attach
+        attach(ledger,data)
     digest = data['content_hash']
     # The exchange client may replace the file while we read it or build the export.
     if files.file_stamp(destination) != before:

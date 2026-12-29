@@ -146,6 +146,10 @@ def _schema_ok(connection):
         'session_meta': ('session_id', 'title', 'directory', 'project',
                          'duration_min', 'time_created', 'time_updated', 'last_seen'),
         'reference_costs': ('message_id', 'cost_cny', 'source', 'calculated_at'),
+        'price_locks': ('message_id','spec'),
+        'price_changes': ('operation','message_id','usage_hash','before_value','after_value'),
+        'price_history': ('id','stamp','kind','label','count','details','undone'),
+        'collection_cursor': ('identity','full_ms','checkpoint','stamp'),
     }
     return all(_table_columns(connection, table) == columns
                for table, columns in optional.items() if table in tables)

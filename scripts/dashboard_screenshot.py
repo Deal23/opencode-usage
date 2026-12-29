@@ -5,13 +5,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from opencode_usage import core, dashboard
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--browser', default='/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')
+    parser.add_argument('--browser', help='指定 Chromium 兼容浏览器路径；默认使用 Playwright 的无头 Chromium')
     args = parser.parse_args()
     output = Path(__file__).resolve().parents[1] / 'docs/images/dashboard.png'
     with TemporaryDirectory() as tmp:
@@ -38,10 +39,23 @@ def main():
              '总token': 845000, '已记录花费CNY': 5.32,
              '最近更新北京时间': '2026-10-30 14:20'},
         ]
-        dashboard.render(ledger, page, device_name='示例设备', local_sessions=sessions)
-        subprocess.run([args.browser, '--headless', '--disable-gpu', '--hide-scrollbars',
-                        '--force-device-scale-factor=1', '--window-size=1440,1236',
-                        f'--user-data-dir={home / "browser"}', f'--screenshot={output}', page.as_uri()], check=True)
+        with patch.object(Path, 'home', return_value=home):
+            dashboard.render(ledger, page, device_name='示例设备', local_sessions=sessions)
+        if args.browser:
+            subprocess.run([args.browser, '--headless', '--disable-gpu', '--hide-scrollbars',
+                            '--use-mock-keychain', '--password-store=basic', '--no-first-run',
+                            '--force-device-scale-factor=1', '--window-size=1440,1280',
+                            f'--user-data-dir={home / "browser"}', f'--screenshot={output}', page.as_uri()], check=True)
+        else:
+            try:
+                from playwright.sync_api import sync_playwright
+            except ImportError:
+                parser.error('请先安装 Playwright 和 Chromium，或通过 --browser 指定浏览器。')
+            with sync_playwright() as playwright, playwright.chromium.launch(headless=True) as browser:
+                tab = browser.new_page(viewport={'width': 1440, 'height': 1280}, offline=True)
+                tab.goto(page.as_uri())
+                tab.wait_for_function('preferencesReady && DATA.rows.length === 225')
+                tab.screenshot(path=output)
     print(f'已生成 {output}')
 
 

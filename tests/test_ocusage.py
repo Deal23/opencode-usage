@@ -116,7 +116,7 @@ class UsageTests(unittest.TestCase):
             config = interaction.configuration(home)
             self.assertIsNone(interaction.discover(config))
             self.assertFalse(ledger.exists())
-            self.assertEqual(automation.diagnose(home, config)['checks'], [{'name': 'source', 'ok': True, 'skipped': True}])
+            self.assertEqual(automation.diagnose(home, config)['checks'], [{'name': 'source', 'ok': True, 'skipped': True}, {'name':'pricing', 'ok':True}])
 
             remote = self.dir/'remote.db'
             ocusage.store([dict(zip(ocusage.FIELDS, ('remote-only', 's', 1000, 'p', 'm', 3, 0, 0, 0, 0, 0)))], remote)
@@ -512,6 +512,7 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(payload["sessions"][0]["title"], "Private title")
         data = json.loads(snap.read_text())
         data["version"] = 1
+        data.pop('content_hash', None)
         snap.write_text(json.dumps(data))
         import_snapshot(snap, target, "Old Linux")
         payload = render(target, self.dir / "legacy.html")
@@ -682,6 +683,7 @@ class UsageTests(unittest.TestCase):
         ocusage.export(self.ledger, "mac", a)
         data = json.loads(a.read_text())
         data["records"][0]["session_id"] = "different-session"
+        data['content_hash'] = ocusage.content_hash(data)
         b.write_text(json.dumps(data))
         rows, conflicts = ocusage.aggregate([a, b, a])
         self.assertEqual(rows, [])
@@ -698,6 +700,7 @@ class UsageTests(unittest.TestCase):
         new = dict(data["records"][0], message_id="new")
         data["records"].insert(0, new)
         data["records"][1]["session_id"] = "conflicting-session"
+        data['content_hash'] = ocusage.content_hash(data)
         snapshot.write_text(json.dumps(data))
         with self.assertRaises(ValueError):
             import_snapshot(snapshot, target)
@@ -711,11 +714,13 @@ class UsageTests(unittest.TestCase):
         data = json.loads(snapshot.read_text())
         data["records"][0]["input"] = 20
         data["records"][0]["cost"] = 0.5
+        data['content_hash'] = ocusage.content_hash(data)
         snapshot.write_text(json.dumps(data))
         self.assertEqual(import_snapshot(snapshot, self.ledger), 0)
         ocusage.collect(self.db, self.ledger)
         data["records"][0]["input"] = 1
         data["records"][0]["cost"] = 0
+        data['content_hash'] = ocusage.content_hash(data)
         snapshot.write_text(json.dumps(data))
         import_snapshot(snapshot, self.ledger)
         with closing(sqlite3.connect(self.ledger)) as c:

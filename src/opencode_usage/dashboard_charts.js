@@ -8,6 +8,7 @@ function dateTicks(days, maxLabels=6) {
   return ticks;
 }
 const shortDate = date => date.slice(5).replace('-', '/');
+/* include:model_trends */
 
 function modelDistributionGroups(key) {
   const groups=new Map();
@@ -20,7 +21,7 @@ function renderModelDistribution(selector, key, format) {
   const top=sorted.slice(0,5);
   const rest=sorted.slice(5).reduce((sum,m)=>sum+m.value,0),restMissing=sorted.slice(5).reduce((sum,m)=>sum+m.missing,0);
   if(sorted.length>5) top.push({name:'其他模型',value:rest,missing:restMissing});
-  const colors=['#4f5fdc','#29b9a5','#a78bfa','#f5b86b','#e67791','#aab5ca'];
+  const colors=distributionColors;
   $(selector).innerHTML=`<div class="distribution-list">${top.map((m,i)=>{const share=total?m.value/total*100:0,value=format(m.value,m.missing);return `<button type="button" class="distribution-row" data-model-index="${i}" aria-label="${esc(m.name)}，${value}，占比 ${share.toFixed(1)}%，查看模型消耗"><span class="distribution-name">${esc(m.name)}</span><span class="distribution-value">${value} · ${share.toFixed(1)}%</span><span class="distribution-track"><i style="width:${share}%;background:${colors[i]}"></i></span></button>`;}).join('')||'暂无用量'}</div>${key==='cost'&&sorted.some(m=>m.missing)?'<p class="note">费用占比仅按已知部分计算；缺价不代表免费。</p>':''}`;
 }
 function showDistributionModels(key,index){
@@ -41,7 +42,7 @@ renderModelDistribution('#model-cost-distribution','cost',(n,missing)=>costLabel
 let activitySpan=0, activityOffset=0, activitySelected='', activitySelectedHour=null;
 let hourSpan=0, hourOffset=0;
 let heatmapView='hours', calendarYear=0;
-let activityLeft=60, activityWidth=725;
+let activityLeft=60, activityWidth=725,activityCanvas=850;
 const dayMs=86400000;
 function drawCalendar(days) {
   const first=Number(days[0].date.slice(0,4)), last=Number(days[days.length-1].date.slice(0,4));
@@ -90,7 +91,7 @@ function openHeatmapDay(event) {
   const target=event.target.closest('[data-day]'); if(!target) return;
   if(event.type==='keydown' && event.key!=='Enter' && event.key!==' ') return;
   if(event.type==='keydown') event.preventDefault();
-  showActivityDay(target.dataset.day); if(!$('#activity-dialog').open) $('#activity-dialog').showModal();
+  showActivityDay(target.dataset.day,null,'sessions'); if(!$('#activity-dialog').open) $('#activity-dialog').showModal();
 }
 $('#activity-heatmap').onclick=openHeatmapDay;
 let activityDrawPending=false;
@@ -113,7 +114,13 @@ function moveChartFocus(event) {
 }
 $('#activity-heatmap').onkeydown=event=>{if(!moveChartFocus(event))openHeatmapDay(event);};
 function drawActivity() {
+  hideTrendTip();
+  trendTips.length=0;
   const daily = DATA.daily;
+  const costBars=trendByModel&&distributionMetric==='cost';
+  $('#trend-status').hidden=true;
+  $('#trend-status').innerHTML='';
+  if(!daily.length&&trendByModel)setDistributionScope('trend',[]);
   if (!daily.length) { ['activity-chart','activity-heatmap','activity-stats','activity-insights'].forEach(id=>$('#'+id).innerHTML='');$('#activity-summary').textContent='无匹配数据';$('#calendar-nav').hidden=true;if($('#activity-dialog').open) $('#activity-dialog').close();return; }
   $('#calendar-nav').hidden=heatmapView!=='calendar';
   const first=Date.parse(daily[0].date+'T00:00:00Z'), last=Date.parse(daily[daily.length-1].date+'T00:00:00Z');
@@ -124,48 +131,92 @@ function drawActivity() {
   if(hourSpan) {hourSpan=Math.max(6,Math.min(24,hourSpan));hourOffset=Math.max(-activityOffset*24,Math.min((totalDays-activityOffset)*24-hourSpan,hourOffset));}
   const start=first+activityOffset*dayMs, end=start+(activitySpan-1)*dayMs;
   const byDate=new Map(daily.map(r=>[r.date,r])), days=[];
-  for(let t=start;t<=end;t+=86400000) {const date=new Date(t).toISOString().slice(0,10);days.push(byDate.get(date)||{date,total:0,cost:0});}
-  const sumTokens=days.reduce((s,d)=>s+d.total,0), sumCost=days.reduce((s,d)=>s+d.cost,0), sumMissing=days.reduce((s,d)=>s+(d.missing||0),0);
-  const peakDay=days.reduce((best,d)=>d.total>best.total?d:best,days[0]);
-  let peakValue='无用量';
-  if(peakDay.total>0) {
-    const tokens=compactToken(peakDay.total);
-    peakValue=`<button type="button" class="detail-link" data-day="${peakDay.date}" aria-controls="activity-dialog" aria-haspopup="dialog" aria-label="最高用量日 ${peakDay.date.replaceAll('-','/')} · ${tokens} token，查看当日会话">${shortDate(peakDay.date)} · ${tokens}</button>`;
+  for(let t=start;t<=end;t+=86400000) {
+    const date=new Date(t).toISOString().slice(0,10);
+    days.push(trendByModel?modelPeriod(date):byDate.get(date)||{date,total:0,cost:0});
   }
-  $('#activity-stats').innerHTML=`<div class="activity-stat"><span>日均 token（含无用量日期）</span><strong>${compactToken(Math.round(sumTokens/days.length))}</strong></div><div class="activity-stat"><span>日均参考花费</span><strong>${costLabel(sumCost/days.length,sumMissing)}</strong></div><div class="activity-stat"><span>最高用量日</span><strong>${peakValue}</strong></div>`;
+  const sumTokens=days.reduce((s,d)=>s+d.total,0), sumCost=days.reduce((s,d)=>s+d.cost,0), sumMissing=days.reduce((s,d)=>s+(d.missing||0),0);
+  const peakKey=costBars?'cost':'total',peakTitle=costBars?'最高花费日':'最高用量日';
+  const peakDay=days.reduce((best,d)=>d[peakKey]>best[peakKey]?d:best,days[0]);
+  const action=trendByModel?'查看模型分布':'查看会话';
+  const avgCost=sumCost/days.length;
+  const amount=n=>'¥'+(n>=100000?compactToken(n):n.toFixed(2));
+  const peakEmpty=costBars?(sumMissing?'缺价':'¥0.00'):'无用量';
+  let peakStat=`<span>${peakTitle}</span><strong>${peakEmpty}</strong>`;
+  if(peakDay[peakKey]>0) {
+    const value=costBars?costLabel(peakDay.cost,peakDay.missing):compactToken(peakDay.total);
+    peakStat=`<span>${peakTitle} <time>${shortDate(peakDay.date)}</time></span><strong><button type="button" class="detail-link" data-day="${peakDay.date}" aria-controls="activity-dialog" aria-haspopup="dialog" aria-label="${peakTitle} ${peakDay.date.replaceAll('-','/')} · ${value}${costBars?'':' token'}，${action}" title="${value}">${costBars?amount(peakDay.cost):value}</button></strong>`;
+  }
+  $('#activity-stats').innerHTML=`
+    <div class="activity-stat"><span title="含无用量日期">日均 Token<small>（含无用量日期）</small></span><strong>${compactToken(Math.round(sumTokens/days.length))}</strong></div>
+    <div class="activity-stat"><span>日均<wbr>${sumMissing?'已知':'参考'}费用</span><strong title="${costLabel(avgCost,sumMissing)}">${sumMissing&&!sumCost?'缺价':amount(avgCost)}</strong></div>
+    <div class="activity-stat">${peakStat}</div>`;
   const firstDate=days[0].date, lastDate=days[days.length-1].date;
-  const w=850,h=260,R=65,T=20,B=38;
+  const w=trendCanvasWidth(),h=w<540?220:260,R=65,T=20,B=38;
   const nice = n => {if(!n)return 1; const p=10**Math.floor(Math.log10(n/4)), v=n/4;return [1,2,5,10].map(x=>x*p).find(x=>x>=v)};
   let chartDays=days;
   if(hourSpan) {
-    chartDays=Array.from({length:hourSpan},(_,i)=>{const index=hourOffset+i, date=new Date(start+Math.floor(index/24)*dayMs).toISOString().slice(0,10), hour=((index%24)+24)%24;return {date,hour,total:0,cost:0,missing:0};});
-    const hourly=new Map(chartDays.map(d=>[d.date+'/'+d.hour,d]));
-    DATA.rows.forEach(r=>{const d=hourly.get(r.d+'/'+r.h);if(d){d.total+=r.tot;d.cost+=r.cost;d.missing+=r.cost_missing?1:0;}});
+    chartDays=Array.from({length:hourSpan},(_,i)=>{
+      const index=hourOffset+i, date=new Date(start+Math.floor(index/24)*dayMs).toISOString().slice(0,10), hour=((index%24)+24)%24;
+      return trendByModel?modelPeriod(date,hour):{date,hour,total:0,cost:0,missing:0};
+    });
+    if(!trendByModel){
+      const hourly=new Map(chartDays.map(d=>[d.date+'/'+d.hour,d]));
+      DATA.rows.forEach(r=>{const d=hourly.get(r.d+'/'+r.h);if(d){d.total+=r.tot;d.cost+=r.cost;d.missing+=r.cost_missing?1:0;}});
+    }
   }
   const maxTokens=Math.max(0,...chartDays.map(d=>d.total)), maxCost=Math.max(0,...chartDays.map(d=>d.cost));
-  const step=nice(maxTokens), ceil=Math.ceil(maxTokens/step)*step||step*4;
+  const maxMain=costBars?maxCost:maxTokens;
+  const step=nice(maxMain), ceil=Math.ceil(maxMain/step)*step||step*4;
   const costStep=nice(maxCost), costCeil=Math.ceil(maxCost/costStep)*costStep||costStep*4;
   const money=n=>n.toFixed(2);
-  const axisToken=compactToken;
-  let tokenLabelLength=0;
-  for(let n=0;n<=ceil+step/100;n+=step) tokenLabelLength=Math.max(tokenLabelLength,axisToken(n).length);
-  const L=Math.max(60,tokenLabelLength*8+20), pw=w-L-R, ph=h-T-B;
-  activityLeft=L; activityWidth=pw;
-  let svg=`<svg viewBox="0 0 ${w} ${h}" role="group" aria-label="每日 token 与花费"><text x="${L}" y="12">token${hourSpan?' · '+chartDays[0].date+(chartDays[0].date!==chartDays[chartDays.length-1].date?' 至 '+chartDays[chartDays.length-1].date:''):''}</text><text x="${w-R}" y="12" text-anchor="end">人民币</text>`;
-  for(let n=0;n<=ceil+step/100;n+=step) {const y=T+ph-n/ceil*ph;svg+=`<line x1="${L}" y1="${y}" x2="${w-R}" y2="${y}" stroke="var(--grid)"/><text x="${L-8}" y="${y+4}" text-anchor="end">${axisToken(n)}</text>`;}
-  for(let n=0;n<=costCeil+costStep/100;n+=costStep) {const y=T+ph-n/costCeil*ph;svg+=`<text x="${w-R+8}" y="${y+4}">¥${money(n)}</text>`;}
-  const slot=pw/chartDays.length,bw=Math.max(.5,slot*.7), label=d=>d.hour===undefined?d.date:`${d.date} ${String(d.hour).padStart(2,'0')}:00–${String(d.hour+1).padStart(2,'0')}:00`;
+  const axisLabel=costBars?n=>'¥'+Number(n.toPrecision(4)):compactToken;
+  // Reserve both axes in either mode so dates and pointer targets stay aligned.
+  const L=w<540?68:84, pw=w-L-R, ph=h-T-B;
+  activityLeft=L;activityWidth=pw;activityCanvas=w;
+  const plotTitle=trendByModel?`${hourSpan?'每小时':'每日'}模型分布 · ${costBars?'参考费用':'Token'}`:'每日 token 与花费';
+  $('#activity-chart').setAttribute('aria-label',`${plotTitle}，左右方向键移动`);
+  const unit=costBars?(chartDays.some(d=>d.missing)?'人民币（仅已知费用）':'人民币'):'token';
+  const firstTick=chartDays[0].date,lastTick=chartDays[chartDays.length-1].date;
+  const tickDate=date=>w<420&&firstTick!==lastTick?shortDate(date):date;
+  const range=hourSpan?' · '+tickDate(firstTick)+(firstTick===lastTick?'':' 至 '+tickDate(lastTick)):'';
+  let svg=`<svg viewBox="0 0 ${w} ${h}" role="group" aria-label="${plotTitle}"><text x="${L}" y="12">${unit}${range}</text>`;
+  if(!trendByModel)svg+=`<text x="${w-R}" y="12" text-anchor="end">人民币</text>`;
+  for(let n=0;n<=ceil+step/100;n+=step) {const y=T+ph-n/ceil*ph;svg+=`<line x1="${L}" y1="${y}" x2="${w-R}" y2="${y}" stroke="var(--grid)"/><text x="${L-8}" y="${y+4}" text-anchor="end">${axisLabel(n)}</text>`;}
+  if(!trendByModel)for(let n=0;n<=costCeil+costStep/100;n+=costStep) {const y=T+ph-n/costCeil*ph;svg+=`<text x="${w-R+8}" y="${y+4}">¥${money(n)}</text>`;}
+  const slot=pw/chartDays.length,bw=Math.min(slot,Math.max(.5,slot*.7)), label=d=>d.hour===undefined?d.date:`${d.date} ${String(d.hour).padStart(2,'0')}:00–${String(d.hour+1).padStart(2,'0')}:00`;
   const selectedIndex=chartDays.findIndex(d=>d.date===activitySelected&&(d.hour===undefined||d.hour===activitySelectedHour)),chartFocus=selectedIndex>=0?selectedIndex:0;
-  chartDays.forEach((d,i)=>{const x=L+i*slot+(slot-bw)/2, bh=d.total/ceil*ph; if(d.total) svg+=`<rect x="${x}" y="${T+ph-bh}" width="${bw}" height="${bh}" fill="var(--bar)"><title>${label(d)}：${compactToken(d.total)} token，${costLabel(d.cost,d.missing)}</title></rect>`;});
-  if(maxCost) svg+=`<polyline fill="none" stroke="var(--cost-line)" stroke-width="2" points="${chartDays.map((d,i)=>`${L+(i+.5)*slot},${T+ph-d.cost/costCeil*ph}`).join(' ')}"/>`;
-  chartDays.forEach((d,i)=>{svg+=`<rect x="${L+i*slot}" y="${T}" width="${slot}" height="${ph}" fill="transparent" data-day="${d.date}"${d.hour===undefined?'':` data-hour="${d.hour}"`} role="button" tabindex="${i===chartFocus?0:-1}" aria-label="${label(d)}，${compactToken(d.total)} token，查看会话"><title>${label(d)}：${compactToken(d.total)} token，${costLabel(d.cost,d.missing)} · 点击查看会话</title></rect>`;});
-  if(hourSpan) {const tickStep=Math.max(1,Math.ceil(chartDays.length/8));chartDays.forEach((d,k)=>{if(k%tickStep===0) svg+=`<text x="${L+(k+.5)*slot}" y="${h-10}" text-anchor="middle">${d.date.slice(5)} ${String(d.hour).padStart(2,'0')}:00</text>`;});}
-  else dateTicks(days,days.length<=7?7:5).forEach(k=>{const x=L+(k+.5)*slot; svg+=`<text x="${x}" y="${h-10}" text-anchor="middle">${shortDate(days[k].date)}</text>`;});
-  $('#activity-chart').innerHTML=svg+'<rect id="activity-selection" y="20" height="202" fill="#4f5fdc" fill-opacity="0.2" stroke="#4f5fdc" visibility="hidden" pointer-events="none"/></svg>';
-  if($('#activity-dialog').open) {if(heatmapView==='calendar' || (activitySelected>=firstDate && activitySelected<=lastDate) || (hourSpan && chartDays.some(d=>d.date===activitySelected))) showActivityDay(activitySelected,activitySelectedHour); else $('#activity-dialog').close();}
+  const series=trendByModel?stackSeries(chartDays):null;
+  let targets='';
+  chartDays.forEach((d,i)=>{
+    const x=L+i*slot+(slot-bw)/2,bh=d.total/ceil*ph;
+    const period=label(d),description=`${compactToken(d.total)} token，${costLabel(d.cost,d.missing)}`;
+    let summary='',tip='';
+    if(series){
+      const bar=stackedBar(d,series,x,bw,T+ph,ph/ceil);
+      svg+=bar.svg;
+      summary=bar.parts.map(m=>`\n${esc(m.name)}：${m.label} · ${m.share}`).join('');
+      trendTips.push({period,description,parts:bar.parts});
+      tip=` data-tip="${i}"`;
+    }else if(d.total)svg+=`<rect x="${x}" y="${T+ph-bh}" width="${bw}" height="${bh}" fill="var(--bar)"/>`;
+    const title=series?'':`<title>${period}：${description} · 点击${action}</title>`;
+    targets+=`<rect x="${L+i*slot}" y="${T}" width="${slot}" height="${ph}" fill="transparent" data-day="${d.date}"${d.hour===undefined?'':` data-hour="${d.hour}"`}${tip} role="button" tabindex="${i===chartFocus?0:-1}" aria-label="${period}，${description}${summary}，${action}">${title}</rect>`;
+  });
+  if(!trendByModel&&maxCost)svg+=`<polyline fill="none" stroke="var(--cost-line)" stroke-width="2" points="${chartDays.map((d,i)=>`${L+(i+.5)*slot},${T+ph-d.cost/costCeil*ph}`).join(' ')}"/>`;
+  svg+=targets;
+  if(hourSpan){
+    const tickStep=Math.max(1,Math.ceil(chartDays.length/Math.max(2,Math.floor(pw/92))));
+    chartDays.forEach((d,k)=>{
+      if(k%tickStep===0)svg+=`<text x="${Math.min(w-42,L+(k+.5)*slot)}" y="${h-10}" text-anchor="middle">${d.date.slice(5)} ${String(d.hour).padStart(2,'0')}:00</text>`;
+    });
+  }else dateTicks(days,Math.min(days.length<=7?7:5,Math.max(2,Math.floor(pw/48)))).forEach(k=>{
+    svg+=`<text x="${L+(k+.5)*slot}" y="${h-10}" text-anchor="middle">${shortDate(days[k].date)}</text>`;
+  });
+  $('#activity-chart').innerHTML=svg+`<rect id="activity-selection" y="${T}" height="${ph}" fill="#4f5fdc" fill-opacity="0.2" stroke="#4f5fdc" visibility="hidden" pointer-events="none"/></svg>`;
+  if($('#activity-dialog').open) {if(heatmapView==='calendar' || (activitySelected>=firstDate && activitySelected<=lastDate) || (hourSpan && chartDays.some(d=>d.date===activitySelected))) showActivityDay(activitySelected,activitySelectedHour,activityView); else $('#activity-dialog').close();}
   if(heatmapView==='calendar') {drawCalendar(daily);return;}
   $('#activity-summary').textContent='';
-  const globalTokens=activitySpan===totalDays?sumTokens:daily.reduce((sum,d)=>sum+d.total,0);
+  const globalTokens=daily.reduce((sum,d)=>sum+d.total,0);
   renderActivityInsights(daily,totalDays,globalTokens,DATA.rows);
   const matrix=Array.from({length:7},()=>Array(24).fill(0));
   DATA.activity_hours.forEach(r=>{matrix[r.weekday][r.hour]+=r.total;});
@@ -180,8 +231,26 @@ function drawActivity() {
   $('#activity-heatmap').innerHTML=heat+'</svg>';
 }
 const inActivityPeriod=(row,date,hour)=>row.d===date && (hour==null || row.h===hour);
-function showActivityDay(date,hour=null) {
-  activitySelected=date; activitySelectedHour=hour;
+function showActivityDay(date,hour=null,view=trendByModel?'models':'sessions') {
+  hideTrendTip();
+  activitySelected=date;activitySelectedHour=hour;activityView=view;
+  const detail=$('#activity-day-detail'),scope=hour===null?'当日':'该小时';
+  const period=hour===null?'':` ${String(hour).padStart(2,'0')}:00–${String(hour+1).padStart(2,'0')}:00`;
+  $('#activity-dialog-title').textContent=date+period;
+  document.querySelectorAll('#activity-view button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.view===view)));
+  $('#day-model-tools').hidden=view!=='models';
+  detail.onclick=null;
+  function totals(day){
+    const prefix=view==='models'&&day.available.size>day.models.size?'可见模型':scope;
+    return `<div class="activity-stats"><div class="activity-stat"><span>${prefix}总用量</span><strong>${compactToken(day.total)} Token</strong></div><div class="activity-stat"><span>${prefix}总参考花费</span><strong>${costLabel(day.cost,day.missing)}</strong>${day.missing?`<span>${nf(day.missing)} 条缺价，仅已知部分</span>`:''}</div></div>`;
+  }
+  if(view==='models'){
+    const day=modelPeriod(date,hour);
+    setDistributionScope('day',[day]);
+    detail.innerHTML=totals(day);
+    renderDayModels(detail,day);
+    return;
+  }
   const sessions=new Map();
   DATA.rows.forEach(r=>{
     if(!inActivityPeriod(r,date,hour))return;
@@ -192,10 +261,7 @@ function showActivityDay(date,hour=null) {
   });
   const rows=[...sessions.values()].sort((a,b)=>b.total-a.total||String(a.id).localeCompare(String(b.id)));
   const daily=rows.reduce((sum,s)=>({total:sum.total+s.total,cost:sum.cost+s.cost,missing:sum.missing+s.missing}),{total:0,cost:0,missing:0});
-  const period=hour===null?'当日':`${String(hour).padStart(2,'0')}:00–${String(hour+1).padStart(2,'0')}:00`;
-  $('#activity-dialog-title').textContent=`${date}${hour===null?'':' '+period} · 会话消耗`;
-  const detail=$('#activity-day-detail'), scope=hour===null?'当日':'该小时';
-  detail.innerHTML=`<div class="activity-stats"><div class="activity-stat"><span>${scope}总用量</span><strong>${compactToken(daily.total)} Token</strong></div><div class="activity-stat"><span>${scope}总参考花费</span><strong>${costLabel(daily.cost,daily.missing)}</strong>${daily.missing?`<span>${nf(daily.missing)} 条缺价，仅已知部分</span>`:''}</div></div>`+(rows.length?`<div class="scroll" tabindex="0" role="region" aria-label="会话消耗列表"><table><thead><tr><th class="l">会话</th><th>消息数</th><th>Token</th><th>参考花费</th><th class="l">模型占比</th></tr></thead><tbody>${rows.map((s,i)=>`<tr><td class="l"><button type="button" class="detail-link" data-session="${i}" title="${esc(s.id)}" aria-controls="message-details">${esc(s.title)}</button></td><td>${nf(s.messages)}</td><td>${compactToken(s.total)}</td><td>${costLabel(s.cost,s.missing)}${s.missing?'（'+s.missing+' 条缺价）':''}</td><td class="l">${[...s.models].sort((a,b)=>b[1].total-a[1].total).map(([name,value])=>`${esc(name)} · 用量 ${s.total?(value.total/s.total*100).toFixed(1):'0.0'}% · 花费 ${value.missing?costLabel(value.cost,value.missing):(s.cost?(value.cost/s.cost*100).toFixed(1)+'%':'—')}`).join('<br>')}</td></tr>`).join('')}</tbody></table></div>`:`<p class="note">${hour===null?'当天':'该小时'}没有匹配的会话用量。</p>`);
+  detail.innerHTML=totals(daily)+(rows.length?`<div class="scroll" tabindex="0" role="region" aria-label="会话消耗列表"><table><thead><tr><th class="l">会话</th><th>消息数</th><th>Token</th><th>参考花费</th><th class="l">模型占比</th></tr></thead><tbody>${rows.map((s,i)=>`<tr><td class="l"><button type="button" class="detail-link" data-session="${i}" title="${esc(s.id)}" aria-controls="message-details">${esc(s.title)}</button></td><td>${nf(s.messages)}</td><td>${compactToken(s.total)}</td><td>${costLabel(s.cost,s.missing)}${s.missing?'（'+s.missing+' 条缺价）':''}</td><td class="l">${[...s.models].sort((a,b)=>b[1].total-a[1].total).map(([name,value])=>`${esc(name)} · 用量 ${s.total?(value.total/s.total*100).toFixed(1):'0.0'}% · 花费 ${value.missing?costLabel(value.cost,value.missing):(s.cost?(value.cost/s.cost*100).toFixed(1)+'%':'—')}`).join('<br>')}</td></tr>`).join('')}</tbody></table></div>`:`<p class="note">${hour===null?'当天':'该小时'}没有匹配的会话用量。</p>`);
   detail.onclick=event=>{
     const button=event.target.closest('button[data-session]');
     if(!button)return;
@@ -206,11 +272,29 @@ function showActivityDay(date,hour=null) {
   };
 }
 const activityChart=$('#activity-chart');
+activityChart.onpointerover=showTrendTip;
+activityChart.onpointerleave=hideTrendTip;
+activityChart.addEventListener('focusin',showTrendTip);
+activityChart.addEventListener('focusout',hideTrendTip);
+document.addEventListener('keydown',event=>{if(event.key==='Escape')hideTrendTip();});
+if(typeof window!=='undefined'){
+  window.addEventListener('scroll',hideTrendTip,true);
+  window.addEventListener('resize',hideTrendTip);
+}
+function trendCanvasWidth(){
+  const width=activityChart.clientWidth;
+  return width&&width<540?Math.max(320,width):850;
+}
+if(typeof ResizeObserver!=='undefined'){
+  new ResizeObserver(()=>{
+    if(activityChart.clientWidth&&trendCanvasWidth()!==activityCanvas&&DATA.daily.length)scheduleActivityDraw();
+  }).observe(activityChart);
+}
 let activityDrag=null;
 function clearActivityPreset() {document.querySelectorAll('#activity-controls button').forEach(button=>button.setAttribute('aria-pressed','false'));}
 function chartX(event) {
   const svg=activityChart.querySelector('svg'), rect=svg.getBoundingClientRect();
-  return Math.max(0,Math.min(1,((event.clientX-rect.left)*850/rect.width-activityLeft)/activityWidth));
+  return Math.max(0,Math.min(1,((event.clientX-rect.left)*activityCanvas/rect.width-activityLeft)/activityWidth));
 }
 function zoomActivity(direction,anchor) {
   if(!DATA.daily.length) return;
@@ -248,6 +332,7 @@ function stopTrendPan(){clearTimeout(panTimer);clearInterval(panRepeat);panTimer
   button.onpointerup=stopTrendPan;button.onpointercancel=stopTrendPan;button.onlostpointercapture=stopTrendPan;button.onblur=stopTrendPan;
 });
 activityChart.onpointerdown=event=>{
+  hideTrendTip();
   if(event.button!==0 || !DATA.daily.length || !event.target.closest('svg')) return;
   activityDrag={start:chartX(event),clientX:event.clientX,offset:hourSpan?hourOffset:activityOffset,span:hourSpan||activitySpan,hourly:!!hourSpan,box:event.shiftKey,moved:false};
   activityChart.setPointerCapture(event.pointerId);

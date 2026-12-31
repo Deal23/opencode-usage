@@ -238,11 +238,26 @@
 </section>
 <div class="activity-layout">
   <section class="card activity-card" aria-labelledby="trend-title">
-    <div class="section-heading"><h2 id="trend-title">每日趋势</h2><p>柱：Token · 线：参考花费</p></div>
+    <div class="section-heading trend-heading">
+      <h2 id="trend-title">每日趋势</h2>
+      <p id="trend-key">柱：Token · 线：参考花费</p>
+      <div class="model-tools" id="trend-model-tools" hidden>
+        <select id="trend-metric" aria-label="趋势分布指标"><option value="total">Token</option><option value="cost">参考费用</option></select>
+        <button type="button" id="trend-visible" aria-haspopup="dialog" aria-controls="distribution-picker">显示模型</button>
+      </div>
+      <div class="period-controls" id="trend-view" role="group" aria-label="每日趋势视图">
+        <button type="button" data-view="overview" aria-pressed="true" aria-controls="activity-chart">总览</button>
+        <button type="button" data-view="models" aria-pressed="false" aria-controls="activity-chart">模型分布</button>
+      </div>
+    </div>
     <div class="chart-toolbar"><div class="period-controls" id="activity-controls" role="group" aria-label="趋势显示范围"><button type="button" data-days="0" aria-pressed="true">全部</button><button type="button" data-days="30" aria-pressed="false">近 30 天</button><button type="button" data-days="7" aria-pressed="false">近一周</button></div>
       <div class="trend-controls" id="trend-controls" role="group" aria-label="趋势缩放与移动"><button type="button" id="trend-zoom-in" aria-label="放大趋势" title="放大">＋</button><button type="button" id="trend-zoom-out" aria-label="缩小趋势" title="缩小">−</button><button type="button" id="trend-left" aria-label="向左移动趋势" title="向左移动，可长按">←</button><button type="button" id="trend-right" aria-label="向右移动趋势" title="向右移动，可长按">→</button></div></div>
     <div class="activity-stats" id="activity-stats"></div>
-    <div class="trend-chart" id="activity-chart" tabindex="0" aria-label="每日趋势图，左右方向键移动"></div>
+    <div class="trend-plot">
+      <div class="trend-chart" id="activity-chart" tabindex="0" aria-label="每日趋势图，左右方向键移动"></div>
+      <p id="trend-status" class="note" role="status" hidden></p>
+      <div id="trend-tooltip" aria-hidden="true" hidden></div>
+    </div>
   </section>
   <section class="card activity-card" aria-labelledby="heatmap-title">
     <div class="section-heading"><h2 id="heatmap-title">活跃时段</h2><p id="activity-summary" aria-live="polite"></p></div>
@@ -252,7 +267,27 @@
     <div class="trend-chart" id="activity-heatmap" tabindex="0" role="region" aria-label="活跃时段热力图"></div>
   </section>
 </div>
-<dialog id="activity-dialog" aria-labelledby="activity-dialog-title"><div class="dialog-heading"><h2 id="activity-dialog-title">会话消耗</h2><button type="button" id="activity-close">关闭</button></div><div id="activity-day-detail"></div></dialog>
+<dialog id="activity-dialog" aria-labelledby="activity-dialog-title">
+  <div class="dialog-heading"><h2 id="activity-dialog-title">单日消耗</h2><button type="button" id="activity-close">关闭</button></div>
+  <div class="chart-toolbar">
+    <div class="period-controls" id="activity-view" role="group" aria-label="消耗明细视图">
+      <button type="button" data-view="sessions" aria-pressed="true" aria-controls="activity-day-detail">会话消耗</button>
+      <button type="button" data-view="models" aria-pressed="false" aria-controls="activity-day-detail">模型分布</button>
+    </div>
+    <div class="model-tools" id="day-model-tools" hidden>
+      <select id="day-metric" aria-label="明细分布指标"><option value="total">Token</option><option value="cost">参考费用</option></select>
+      <button type="button" id="day-visible" aria-haspopup="dialog" aria-controls="distribution-picker">显示模型</button>
+    </div>
+  </div>
+  <div id="activity-day-detail"></div>
+</dialog>
+<dialog id="distribution-picker" class="filter-dialog" aria-labelledby="distribution-title">
+  <div class="dialog-heading"><h2 id="distribution-title">显示模型</h2><button type="button" id="distribution-done">完成</button></div>
+  <p class="note"><span id="distribution-scope"></span> · 仅列出此范围内的模型，取消勾选即可隐藏。</p>
+  <div class="filter-search"><input id="distribution-query" type="search" placeholder="搜索模型…" aria-label="搜索分布模型"><button id="distribution-all" type="button">全部显示</button></div>
+  <p class="filter-result" id="distribution-count" role="status"></p>
+  <div id="distribution-options" class="filter-dialog-options" tabindex="0" role="region" aria-label="选择显示的模型"></div>
+</dialog>
 <dialog id="model-dialog" aria-labelledby="model-dialog-title"><div class="dialog-heading"><h2 id="model-dialog-title">模型消耗</h2><button type="button" id="model-dialog-close">关闭</button></div><div class="scroll five-rows" tabindex="0" role="region" aria-label="模型消耗列表"><table><thead><tr><th>Token</th><th>参考费用</th><th class="l">供应商 / 模型</th></tr></thead><tbody id="model-dialog-rows"></tbody></table></div></dialog>
 
 <section class="report-section" aria-labelledby="details-title">

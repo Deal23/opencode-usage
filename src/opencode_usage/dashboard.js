@@ -229,7 +229,7 @@ function openMessageScope(scope) {
   const previous=messageScope?.previous || {query:query.value,sortK,sortAsc,page,top:messageList.scrollTop,left:messageList.scrollLeft};
   messageScope={...scope,previous};
   const missing=scope.kind==='missing',hour=scope.hour==null?'':` ${String(scope.hour).padStart(2,'0')}:00`;
-  const label=missing?'仅缺价':`仅此会话：${scope.date}${hour} · ${scope.title}`;
+  const label=missing?'仅缺价':`仅此${scope.kind==='model'?'模型':'会话'}：${scope.date}${hour} · ${scope.title}`;
   chip.querySelector('span').textContent=label;chip.title='清除条件：'+label;chip.setAttribute('aria-label',chip.title);
   $('#message-prices').hidden=!missing || $('#settings-open').disabled;
   $('#message-details').open=true;$('#message-scope').hidden=false;
@@ -266,6 +266,8 @@ function messageRows(){
   const rows=!scope&&!q ? DATA.rows : DATA.rows.filter(r=>{
     if(scope?.kind==='missing' && !r.cost_missing)return false;
     if(scope?.kind==='session' && (r.sid!==scope.sid || !inActivityPeriod(r,scope.date,scope.hour)))return false;
+    if(scope?.kind==='model' && (!inActivityPeriod(r,scope.date,scope.hour) || modelKey(r.model,r.prov)!==scope.key ||
+      (!r.tot&&!r.cost&&!r.cost_missing)))return false;
     return !q || [r.model,r.prov,r.title,r.proj,r.devices,r.message_id,r.sid].map(value=>String(value??'')).join(' ').toLowerCase().includes(q);
   });
   return sortRows(rows,sortK,sortAsc);
@@ -306,7 +308,7 @@ if(ORIGINAL.paged){
 function drawMessages(shown){
   $('#tab tbody').innerHTML = shown.map((r,i) => `<tr>
     <td><b>${compactToken(r.tot)}</b></td><td>${r.cost_missing ? '未知（缺价）' : '¥'+r.cost.toFixed(2)} ${$('#settings-open').disabled?'':`<button class="detail-link" data-row-price="${i}">改价</button>`}</td><td class="l muted">${r.t}</td>
-    <td class="l">${messageScope?.kind==='missing'?esc(r.prov)+' / ':''}${esc(r.model)}</td>
+    <td class="l">${messageScope?.kind==='missing'||messageScope?.kind==='model'?esc(r.prov)+' / ':''}${esc(r.model)}</td>
     <td class="l" title="${esc(r.title)}">${esc((r.title||'—').slice(0,32))}</td>
     <td>${compactToken(r.in)}</td><td>${compactToken(r.out)}</td><td>${compactToken(r.reason)}</td>
     <td>${compactToken(r.cr)}</td><td class="l">${esc(r.devices)}</td><td class="l muted" title="${esc(r.proj)}">${esc((r.proj||'—').replace(/\\/g,'/').split('/').slice(-1)[0])}</td>

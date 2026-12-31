@@ -55,6 +55,7 @@ function updateColumns(){
 }
 function initPreferences(view){
   if(view&&Array.isArray(view.favorites)&&Array.isArray(view.hidden)&&view.panels)preferences=view;
+  restoreDistribution(preferences.distribution);
   setTheme(!!preferences.dark);listFavorites();
   $('#cost-threshold').value=preferences.threshold??50;
   $('#cost-threshold').onchange=()=>{preferences.threshold=Number($('#cost-threshold').value);storePreferences();};

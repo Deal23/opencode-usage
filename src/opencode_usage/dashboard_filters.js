@@ -352,7 +352,8 @@ function applyGlobal() {
   kpiNotes.forEach((e,i)=>e.textContent=notes[i]);
   kpiNotes[4].hidden=!missing;
   $('#device-summary').innerHTML=DATA.devices.map(d=>`<p>${esc(d.name)} · ${nf(d.messages)} 条 · ${compactToken(d.total)} token · ${costLabel(d.cost,d.missing)}${d.missing?` · ${nf(d.missing)} 条缺价`:''}</p>`).join('')||'无匹配数据';
-  activitySpan=0;activityOffset=0;if($('#activity-dialog').open) $('#activity-dialog').close();if($('#model-dialog').open) $('#model-dialog').close();
+  activitySpan=0;activityOffset=0;hourSpan=0;hourOffset=0;
+  if($('#activity-dialog').open) $('#activity-dialog').close();if($('#model-dialog').open) $('#model-dialog').close();
   document.querySelectorAll('#activity-controls button').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.days==='0')));
   tablePages.mtab=tablePages.ptab=tablePages.stab=0;
   renderSummaries();renderModelDistribution('#model-distribution','total',n=>compactToken(n)+' token');renderModelDistribution('#model-cost-distribution','cost',(n,missing)=>costLabel(n,missing));drawActivity();page=0;render();saveFilterState();

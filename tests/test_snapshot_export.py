@@ -9,6 +9,22 @@ from opencode_usage import actions, core, menu, sync
 
 
 class SnapshotExportTests(unittest.TestCase):
+    def test_snapshot_info_reuses_verified_stamp_without_another_stat(self):
+        from opencode_usage.files import file_stamp, snapshot_file_info
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'snapshot.json'
+            path.write_bytes(b'{}')
+            stamp = file_stamp(path)
+            with patch.object(Path, 'stat', side_effect=AssertionError('unexpected metadata lookup')):
+                self.assertEqual(snapshot_file_info(path, stamp), {'format':'json', 'bytes':2})
+
+    def test_deeply_nested_snapshot_is_reported_as_invalid_input(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'nested.snapshot.json'
+            path.write_text('['*10000 + '0' + ']'*10000, encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '嵌套过深'):
+                core.read_snapshot(path)
+
     def test_auto_export_rechecks_once_when_ctime_settles(self):
         for compressed in (False, True):
             with self.subTest(compressed=compressed), TemporaryDirectory() as tmp, patch.object(actions, 'notice'):

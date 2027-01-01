@@ -187,9 +187,10 @@ def auto_export(home, ledger, device, config):
             _prune_exports(local_path(config['export_dir']), device, saved, new_stamp, verified, remaining)
             if remaining != saved['history']:
                 _save_export_receipt(home, config, dict(saved, history=remaining))
-    if file_stamp(dest) != new_stamp:
+    final_stamp = file_stamp(dest)
+    if final_stamp != new_stamp:
         raise ValueError(f'完整快照在校验后发生变化，请重新刷新：{dest.name}')
-    info = snapshot_file_info(dest)
+    info = snapshot_file_info(dest, final_stamp)
     label = '内容未变，已复用完整累计快照' if reused else '已导出完整累计快照'
     notice(f'{label}（{snapshot_storage_label(info)}）：{dest}', 'ok')
     notice('快照包含已有会话标题和项目路径，请仅交给可信设备。', 'warn')

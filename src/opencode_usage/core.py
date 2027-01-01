@@ -371,7 +371,10 @@ def _matches_export(path, digest):
 def _load_snapshot_json(path):
     path = Path(path).expanduser()
     text = files.read_gzip_text(path) if path.suffix.lower() == '.gz' else path.read_text(encoding='utf-8')
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except RecursionError as exc:
+        raise ValueError(f'快照嵌套过深: {path}') from exc
     if not isinstance(data, dict):
         raise ValueError(f'快照格式无效: {path}')
     return data

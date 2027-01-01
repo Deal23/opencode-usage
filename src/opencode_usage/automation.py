@@ -354,17 +354,21 @@ def _refresh(config, device, home, ledger_diff, request_input=None, open_report=
                 if not saved.is_file():
                     raise ValueError('快照不是普通文件')
                 data = core.read_snapshot(saved)
-                if exchange and saved.parent.resolve() == exchange:
-                    if data['device'] == device or not sync.current_exchange_snapshot(saved, data):
-                        skipped += 1
-                        continue
-                if sync.skip_received(home, data, saved):
+                if exchange and saved.parent.resolve() == exchange and data['device'] == device:
+                    skipped += 1
+                    continue
+                digest = sync._incoming_hash(saved, data)
+                if (exchange and saved.parent.resolve() == exchange and
+                        not sync.current_exchange_snapshot(saved, data, digest=digest)):
+                    skipped += 1
+                    continue
+                if sync.skip_received(home, data, saved, digest=digest):
                     skipped += 1
                     continue
                 aliases = config.setdefault('device_aliases', {})
                 if data['version'] == 1 and data['device'] not in aliases:
                     aliases[data['device']] = request_input('legacy', data) if request_input else data['device']
-                merged = sync.accept(home, saved, data, ledger, aliases.get(data['device']) if data['version'] == 1 else None)
+                merged = sync.accept(home, saved, data, ledger, aliases.get(data['device']) if data['version'] == 1 else None, digest=digest)
                 metadata_updated += merged['metadata_updated']
                 config.pop('processed_snapshots', None)
                 save_configuration(home, config)

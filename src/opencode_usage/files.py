@@ -19,10 +19,15 @@ def file_stamp(path):
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns, info.st_mtime_ns
 
 
-def snapshot_file_info(path):
-    """Report the published encoding and actual file length without reading its payload again."""
+def snapshot_file_info(path, stamp=None):
+    """Report the published encoding and actual file length without reading its payload again.
+
+    Pass a verified ``file_stamp`` tuple to avoid a second metadata lookup and to
+    tie the reported size to the exact file version that was just validated.
+    """
     path = Path(path).expanduser()
-    return {'format': 'gzip' if path.suffix.lower() == '.gz' else 'json', 'bytes': path.stat().st_size}
+    size = stamp[3] if stamp is not None else path.stat().st_size
+    return {'format': 'gzip' if path.suffix.lower() == '.gz' else 'json', 'bytes': size}
 
 
 class GzipLimitError(ValueError):

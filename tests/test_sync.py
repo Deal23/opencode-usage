@@ -781,6 +781,17 @@ class SyncTests(unittest.TestCase):
             result = menu.merge_files([source], self.home, {})
         self.assertEqual(result['metadata_updated'], 0)
 
+    def test_manual_accept_without_digest_keeps_original_hash_checks(self):
+        from opencode_usage.sync import accept
+        core.store([self.row], self.ledger)
+        source = self.home/'external.json'
+        core.export(self.ledger, 'remote', source)
+        data = core.read_snapshot(source)
+        with patch.object(core, 'content_hash', wraps=core.content_hash) as hashed:
+            result = accept(self.home, source, data, self.ledger)
+        self.assertEqual(result['same'], 1)
+        self.assertEqual(hashed.call_count, 3)  # Declaration, archive name, and receipt.
+
     def test_failed_receipt_preserves_retry_input_and_external_source(self):
         from opencode_usage.sync import accept
         source = self.home/'external.json'
@@ -901,6 +912,45 @@ class SyncTests(unittest.TestCase):
             self.assertTrue(entry['collection_ok'])
         with self.assertRaises(ValueError):
             validate_exchange(self.home, self.home/'nested')
+
+    def test_heartbeat_does_not_rewrite_unchanged_state(self):
+        from opencode_usage.sync import read_heartbeats, receive
+        with tempfile.TemporaryDirectory() as folder:
+            exchange = Path(folder)
+            core.store([self.row], self.ledger)
+            source = exchange/'remote.snapshot.json'
+            core.export(self.ledger, 'remote', source)
+            data = core.read_snapshot(source)
+            receive(self.home, data, source)
+            core.atomic_json(exchange/'remote.status.json', dict(format='ocusage-status', version=1,
+                device='remote', checked_at='2026-01-01T00:00:00+00:00',
+                last_success='2026-01-01T00:00:00+00:00', collection_ok=True,
+                content_hash=data['content_hash']))
+            read_heartbeats(self.home, exchange)
+            state_file = state_path(self.home, 'sync-state.json')
+            saved = state_file.read_bytes()
+            with patch.object(core, 'atomic_json', wraps=core.atomic_json) as written:
+                read_heartbeats(self.home, exchange)
+            written.assert_not_called()
+            self.assertEqual(state_file.read_bytes(), saved)
+
+    def test_heartbeat_ignores_symlinked_status(self):
+        from opencode_usage.sync import read_heartbeats, receive
+        with tempfile.TemporaryDirectory() as folder:
+            exchange = Path(folder)/'exchange'
+            exchange.mkdir()
+            core.store([self.row], self.ledger)
+            source = exchange/'remote.snapshot.json'
+            core.export(self.ledger, 'remote', source)
+            data = core.read_snapshot(source)
+            receive(self.home, data, source)
+            outside = Path(folder)/'outside.status.json'
+            core.atomic_json(outside, dict(format='ocusage-status', version=1,
+                device='remote', checked_at='2026-01-01T00:00:00+00:00', collection_ok=True,
+                content_hash=data['content_hash']))
+            (exchange/'linked.status.json').symlink_to(outside)
+            read_heartbeats(self.home, exchange)
+            self.assertNotIn('checked_at', json.loads(state_path(self.home, 'sync-state.json').read_text(encoding='utf-8'))['devices']['remote'])
 
     def test_diagnostics_allowlist_and_update_result(self):
         from opencode_usage.automation import diagnostic_bundle

@@ -14,6 +14,12 @@ from opencode_usage import automation, core, sync
 from opencode_usage.workspace import inbox, state_path
 
 
+def snapshot_serializations(serialized):
+    """Count canonical snapshot payload serializations, not unrelated journal JSON."""
+    return [call for call in serialized.call_args_list
+            if isinstance(call.args[0], dict) and call.args[0].get('format') == 'ocusage-snapshot']
+
+
 class SyncCompressionTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -448,6 +454,62 @@ class SyncCompressionTests(unittest.TestCase):
         self.heartbeat.unlink()
         with self.assertRaisesRegex(ValueError, '哈希无效'):
             sync.current_exchange_snapshot(self.plain, data)
+
+    def test_refresh_hashes_snapshot_once_across_selection_archive_and_receipt(self):
+        core.export(self.ledger, 'remote', self.plain)
+        expected = core.read_snapshot(self.plain)['content_hash']
+        with patch.object(core, 'content_hash', wraps=core.content_hash) as hashed, \
+                patch.object(core.json, 'dumps', wraps=core.json.dumps) as serialized, \
+                patch('opencode_usage.maintenance.refresh_backup'), \
+                patch('opencode_usage.maintenance.refresh_report', return_value=(True, False)), \
+                patch.object(core, 'collect', return_value=0), \
+                patch.object(sync, 'publish', return_value={'format': 'json', 'bytes': 0}):
+            result = self.refresh('b')
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertEqual(result['imported']['added'], 1)
+        self.assertEqual(hashed.call_count, 1)
+        self.assertEqual(len(snapshot_serializations(serialized)), 1)
+        entry = sync.load(self.root/'b')['devices']['remote']
+        self.assertEqual(entry['content_hash'], expected)
+        self.assertEqual(entry['recent_hashes'], [expected])
+
+    def test_competing_slots_hash_each_read_snapshot_once(self):
+        plain = self.exchange/'remote.snapshot.json'
+        compressed = self.exchange/'remote.snapshot.json.gz'
+        core.export(self.ledger, 'remote', plain)
+        core.atomic_json(compressed, core.read_snapshot(plain), compress=True)
+        with patch.object(core, 'read_snapshot', wraps=core.read_snapshot) as read, \
+                patch.object(core, 'content_hash', wraps=core.content_hash) as hashed, \
+                patch.object(core.json, 'dumps', wraps=core.json.dumps) as serialized, \
+                patch('opencode_usage.maintenance.refresh_backup'), \
+                patch('opencode_usage.maintenance.refresh_report', return_value=(True, False)), \
+                patch.object(core, 'collect', return_value=0), \
+                patch.object(sync, 'publish', return_value={'format': 'json', 'bytes': 0}):
+            result = self.refresh('b')
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertEqual((result['imported']['added'], result['imported']['skipped']), (1, 1))
+        # Each main/alternate read is hashed once; no downstream stage hashes it again.
+        self.assertEqual((read.call_count, hashed.call_count, len(snapshot_serializations(serialized))), (4, 4, 4))
+
+    def test_refresh_reuses_digest_without_accepting_an_invalid_declaration(self):
+        core.export(self.ledger, 'remote', self.plain)
+        data = core.read_snapshot(self.plain)
+        data['content_hash'] = 'wrong'
+        core.atomic_json(self.plain, data)
+        original = self.plain.read_bytes()
+        with patch.object(core, 'content_hash', wraps=core.content_hash) as hashed, \
+                patch.object(core.json, 'dumps', wraps=core.json.dumps) as serialized, \
+                patch('opencode_usage.maintenance.refresh_backup'), \
+                patch('opencode_usage.maintenance.refresh_report', return_value=(True, False)), \
+                patch.object(core, 'collect', return_value=0), \
+                patch.object(sync, 'publish', return_value={'format': 'json', 'bytes': 0}):
+            result = self.refresh('b')
+        self.assertFalse(result['ok'])
+        self.assertEqual((result['imported']['failed'], result['records']), (1, 0))
+        self.assertTrue(any('哈希无效' in error for error in result['errors']))
+        self.assertEqual((hashed.call_count, len(snapshot_serializations(serialized))), (1, 1))
+        self.assertNotIn('remote', sync.load(self.root/'b')['devices'])
+        self.assertEqual(self.plain.read_bytes(), original)
 
     def test_no_marker_identical_transports_still_deduplicate(self):
         core.export(self.ledger, 'remote', self.exchange/'remote.snapshot.json')

@@ -15,10 +15,10 @@ def import_snapshot(source, ledger, device_name=None):
     return merge_snapshot(core.verified_snapshot(source), ledger, device_name)['added']
 
 
-def _archive(source, home, data):
+def _archive(source, home, data, *, digest=None):
     compressed = Path(source).suffix.lower() == '.gz'
     suffix = '.snapshot.json.gz' if compressed else '.snapshot.json'
-    dest = inbox(home)/f'{core.content_hash(data)}{suffix}'
+    dest = inbox(home)/f'{core.content_hash(data) if digest is None else digest}{suffix}'
     core.atomic_json(dest, data, compress=compressed)
     return dest
 
@@ -59,15 +59,15 @@ def merge_snapshot(data, ledger, device_name=None, *, journal=False, share_locks
     return result
 
 
-def accept(home, source, data, ledger, device_name=None):
+def accept(home, source, data, ledger, device_name=None, *, digest=None):
     """Shared manual/automatic import: retain retry input until receipt is saved."""
-    if 'content_hash' in data:
-        _incoming_hash(source, data)
-    archived = _archive(source, home, data)
+    if 'content_hash' in data or digest is not None:
+        _incoming_hash(source, data, digest)
+    archived = _archive(source, home, data, digest=digest)
     from .interaction import configuration
     result = merge_snapshot(data, ledger, device_name, journal=True,
                             share_locks=configuration(home).get('sync_locks') is True)
-    receive(home, data, source)
+    receive(home, data, source, digest=digest)
     consume(home, archived)
     consume(home, source)
     return result
@@ -86,9 +86,9 @@ def load(home):
     return data
 
 
-def receive(home, data, source, check_only=False):
+def receive(home, data, source, check_only=False, *, digest=None):
     state = load(home)
-    digest = core.content_hash(data)
+    digest = core.content_hash(data) if digest is None else digest
     device = data.get('device')
     if not isinstance(device, str) or not device.strip():
         raise ValueError('快照设备 ID 无效')
@@ -110,18 +110,18 @@ def receive(home, data, source, check_only=False):
     core.atomic_json(state_path(home, 'sync-state.json'), state)
 
 
-def _incoming_hash(path, data):
+def _incoming_hash(path, data, digest=None):
     """Check the declaration, when present, while hashing for selection or receipt lookup."""
-    digest = core.content_hash(data)
+    digest = core.content_hash(data) if digest is None else digest
     if 'content_hash' in data and data['content_hash'] != digest:
         raise ValueError(f'快照内容哈希无效：{Path(path).name}')
     return digest
 
 
-def skip_received(home, data, source):
+def skip_received(home, data, source, *, digest=None):
     """A newer export can replay an acknowledged payload (including a format switch)."""
     previous = load(home)['devices'].get(data['device'], {})
-    digest = _incoming_hash(source, data)
+    digest = _incoming_hash(source, data, digest)
     if digest not in previous.get('recent_hashes', []):
         return False
     if data.get('price_locks') and previous.get('locks_received') != digest:
@@ -129,7 +129,7 @@ def skip_received(home, data, source):
         if configuration(home).get('sync_locks') is True:
             return False
     if str(data.get('exported_at') or '') > str(previous.get('exported_at') or ''):
-        receive(home, data, source)  # Advance the receipt without merging twice.
+        receive(home, data, source, digest=digest)  # Advance the receipt without merging twice.
     consume(home, source)
     return True
 
@@ -160,7 +160,7 @@ def _heartbeat(folder, device):
     return beat
 
 
-def current_exchange_snapshot(path, data):
+def current_exchange_snapshot(path, data, *, digest=None):
     """Resolve competing slots; skip_received checks any selected input before merge."""
     device = data['device']
     names = publication_names(device)
@@ -173,7 +173,7 @@ def current_exchange_snapshot(path, data):
         advertised = _heartbeat(path.parent, device).get('content_hash')
     except (ValueError, OSError):
         advertised = None
-    digest = _incoming_hash(path, data)
+    digest = _incoming_hash(path, data, digest)
     if digest == advertised:
         return True
     if alternate.is_symlink() or not alternate.is_file():
@@ -259,7 +259,7 @@ def _publish_snapshot(ledger, device, config, destination, repair_receipt):
     if files.file_stamp(destination) != before:
         raise ValueError(f'自动发布目标已发生变化，请重试：{destination.name}')
     if current is not None and current['content_hash'] == digest:
-        return current
+        return current, before
 
     core.atomic_json(destination, data, compress=destination.suffix == '.gz')
     del data  # Don't hold the ledger export while parsing its on-disk replacement.
@@ -272,7 +272,7 @@ def _publish_snapshot(ledger, device, config, destination, repair_receipt):
         elif current['content_hash'] != digest:
             reason = '回读内容与本次导出不一致'
         elif after == before and before is not None:
-            return current
+            return current, after
         elif before is None or after is None or before[:4] != after[:4]:
             reason = '回读期间目标消失、被替换或文件属性已改变'
         elif attempt == 0:
@@ -302,8 +302,8 @@ def publish(home, ledger, device, config):
         raise ValueError('本机发布状态格式无效')
     beat = _heartbeat(exchange, device)
     switching = alternate.exists()
-    receipt = _publish_snapshot(ledger, device, config, destination, None if switching else previous)
-    result = files.snapshot_file_info(destination)
+    receipt, verified_stamp = _publish_snapshot(ledger, device, config, destination, None if switching else previous)
+    result = files.snapshot_file_info(destination, verified_stamp)
     state['published'] = dict(device=device, checked_at=datetime.now(timezone.utc).isoformat(),
         transport='unknown', target_key=_publication_key(destination), **receipt, **result)
     last = state_path(home, 'collection-status.json')
@@ -338,24 +338,33 @@ def configure_exchange(home, config, value):
 
 
 def read_heartbeats(home, exchange):
+    state_file = state_path(home, 'sync-state.json')
+    existed = state_file.exists()
     state = load(home)
+    changed = False
     for path in Path(exchange).glob('*.status.json'):
         try:
+            if path.is_symlink() or not path.is_file():
+                continue
             data = json.loads(path.read_text(encoding='utf-8'))
             entry = state['devices'].get(data.get('device'))
             if data.get('format') != 'ocusage-status' or not entry:
                 continue
+            updates = {'collection_ok': data.get('collection_ok')}
             for key in ('checked_at', 'last_success'):
                 value = data.get(key)
                 if value:
                     datetime.fromisoformat(value)
+                    updates[key] = value
             # Never let a heartbeat acknowledge a different usage snapshot.
             if entry.get('content_hash') == data.get('content_hash'):
-                entry.update(checked_at=data.get('checked_at'), last_success=data.get('last_success'),
-                             collection_ok=data.get('collection_ok'))
+                if any(key not in entry or entry[key] != value for key, value in updates.items()):
+                    entry.update(updates)
+                    changed = True
         except (OSError, ValueError, TypeError, AttributeError):
             continue
-    core.atomic_json(state_path(home, 'sync-state.json'), state)
+    if changed or not existed:
+        core.atomic_json(state_file, state)
 
 
 def status(home):

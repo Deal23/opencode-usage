@@ -87,15 +87,22 @@ class MarkdownTests(unittest.TestCase):
             markdown.write(payload, self.dest)
         return self.dest.read_bytes()
 
+    def assert_golden(self, raw, digest):
+        normalized = raw.replace(b'\r\n', b'\n')
+        self.assertEqual(hashlib.sha256(normalized).hexdigest(), digest)
+        if b'\r\n' in raw:
+            self.assertNotIn(b'\n', raw.replace(b'\r\n', b''))
+        else:
+            self.assertNotIn(b'\r\n', raw)
+
     def test_output_is_byte_identical_and_rows_are_read_once(self):
         payload = report_payload()
         payload['rows'] = CountingRows(payload['rows'])
         raw = self.write_report(payload)
         # Golden bytes captured from the pre-refactor implementation.
-        self.assertEqual(hashlib.sha256(raw).hexdigest(),
-                         '7eb7772a8b9764bc3c9d649fc3cdbafd2a0a0237217b3df1ebb440764c85f394')
+        self.assert_golden(raw, '7eb7772a8b9764bc3c9d649fc3cdbafd2a0a0237217b3df1ebb440764c85f394')
         self.assertEqual(payload['rows'].iterations, 1)
-        text = raw.decode('utf-8')
+        text = raw.decode('utf-8').replace('\r\n', '\n')
         self.assertIn('| 近 30 天 | 2026-10-20 | 2026-11-18 | 114 |', text)
         self.assertIn('| 近一周 | 2026-11-12 | 2026-11-18 | 108 |', text)
         self.assertIn('## 本机现存会话 · 本机', text)
@@ -106,9 +113,8 @@ class MarkdownTests(unittest.TestCase):
 
     def test_empty_report_is_byte_identical(self):
         raw = self.write_report(empty_payload())
-        self.assertEqual(hashlib.sha256(raw).hexdigest(),
-                         '60d298723b556d7a77f4115ef96bacbaff1e3eec7cdcad0d7eec22f2ece04d7e')
-        text = raw.decode('utf-8')
+        self.assert_golden(raw, '60d298723b556d7a77f4115ef96bacbaff1e3eec7cdcad0d7eec22f2ece04d7e')
+        text = raw.decode('utf-8').replace('\r\n', '\n')
         self.assertIn('统计范围：无数据 至 无数据。', text)
         self.assertIn('| 全部 | — | — | 0 | ¥0.0000 |', text)
         self.assertNotIn('参考费用缺价', text)

@@ -67,7 +67,7 @@ def refresh_backup(home):
     old = load(path)
     if stamp == old.get('stamp'):
         entries = safety.backups(home)
-        if entries and entries[0].name == old.get('name') and safety.verify_backup(entries[0])['ok']:
+        if entries and entries[0].name == old.get('name') and safety.reuse_verified_backup(entries[0]):
             return
     saved = safety.backup(home, 'refresh')
     if isinstance(saved, Path):

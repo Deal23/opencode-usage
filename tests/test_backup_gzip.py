@@ -412,6 +412,46 @@ class BackupGzipTests(unittest.TestCase):
             self.assertEqual([c.args[0] for c in expanded.call_args_list], [keeper])
         self.assertEqual(set(safety.backups(self.home)), {keeper, latest})
 
+    def test_reuse_cache_is_positive_process_local_and_still_hashes_artifact(self):
+        selected = self.backup()
+        real_verify = safety._verify_backup
+        failed = dict(ok=False, error='simulated verification failure')
+        with patch.dict(safety._VERIFIED_KEEPERS, clear=True):
+            with patch.object(safety, '_verify_backup', side_effect=[failed, real_verify(selected)]) as verified:
+                self.assertFalse(safety.reuse_verified_backup(selected))
+                self.assertTrue(safety.reuse_verified_backup(selected))
+            self.assertEqual(verified.call_count, 2)
+            with patch.object(safety, '_verify_backup', wraps=real_verify) as verified, \
+                    patch.object(safety, '_sha256', wraps=safety._sha256) as hashed:
+                self.assertTrue(safety.reuse_verified_backup(selected))
+            verified.assert_not_called()
+            hashed.assert_called_once_with(selected)
+            safety._VERIFIED_KEEPERS.clear()  # A new process starts with no proof.
+            with patch.object(safety, '_verify_backup', wraps=real_verify) as verified:
+                self.assertTrue(safety.reuse_verified_backup(selected))
+            self.assertEqual(verified.call_count, 1)
+
+    def test_reuse_cache_revalidates_after_backup_identity_change(self):
+        selected = self.backup()
+        self.assertTrue(safety.reuse_verified_backup(selected))
+        replacement = self.root/'replacement.db.gz'
+        shutil.copy2(selected, replacement)
+        if selected.samefile(replacement):
+            self.skipTest('temporary filesystem does not expose distinct file IDs')
+        replacement.replace(selected)
+        with patch.object(safety, '_verify_backup', wraps=safety._verify_backup) as verified:
+            self.assertTrue(safety.reuse_verified_backup(selected))
+        self.assertEqual(verified.call_count, 1)
+
+    def test_reuse_cache_does_not_shortcut_explicit_verification_or_restore(self):
+        selected = self.backup()
+        self.assertTrue(safety.reuse_verified_backup(selected))
+        with patch.object(safety, '_verify_backup', wraps=safety._verify_backup) as verified:
+            self.assertTrue(safety.verify_backup(selected)['ok'])
+            self.assertTrue(safety.verify_all(self.home)[0]['ok'])
+            safety.restore(self.home, selected)
+        self.assertEqual(verified.call_count, 3)
+
     def test_keeper_changed_while_checking_victim_stops_pruning(self):
         oldest = self.backup('victim')
         self.configure(False)

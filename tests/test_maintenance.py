@@ -1,12 +1,13 @@
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from opencode_usage import (automation, core, dashboard, expenses, maintenance, prices,
+from opencode_usage import (automation, backup_gzip, core, dashboard, expenses, maintenance, prices,
                             reference_costs, safety, sync, workspace_backup)
 from opencode_usage.live_report import LiveReport
 
@@ -113,6 +114,36 @@ class MaintenanceTests(unittest.TestCase):
         result=automation.diagnose(self.home,self.config)
         self.assertFalse(result['ok'])
         self.assertIn('pricing',[c['name'] for c in result['checks'] if not c['ok']])
+
+    def test_unchanged_refresh_backup_reuses_verified_gzip(self):
+        core.atomic_json(self.home/'menu-config.json',dict(self.config,compress_backups=True))
+        with patch.dict(safety._VERIFIED_KEEPERS,clear=True), \
+                patch.object(backup_gzip,'expand',wraps=backup_gzip.expand) as expanded:
+            maintenance.refresh_backup(self.home)
+            selected=safety.backups(self.home)[0]
+            self.assertEqual(expanded.call_count,1)
+            with patch.object(safety,'_verify_backup',wraps=safety._verify_backup) as verified:
+                maintenance.refresh_backup(self.home)
+                maintenance.refresh_backup(self.home)
+            verified.assert_not_called()
+            self.assertEqual(expanded.call_count,1)
+        self.assertEqual(safety.backups(self.home),[selected])
+
+    def test_changed_refresh_backup_is_fully_verified(self):
+        core.atomic_json(self.home/'menu-config.json',dict(self.config,compress_backups=True))
+        maintenance.refresh_backup(self.home)
+        selected=safety.backups(self.home)[0]
+        damaged=bytearray(selected.read_bytes())
+        damaged[-1]^=1
+        selected.write_bytes(damaged)
+        info=selected.stat()
+        os.utime(selected,ns=(info.st_atime_ns,info.st_mtime_ns+4_000_000_000))
+        with patch.object(safety,'_verify_backup',wraps=safety._verify_backup) as verified:
+            maintenance.refresh_backup(self.home)
+        self.assertEqual(verified.call_count,1)
+        self.assertEqual(verified.call_args.args[0],selected)
+        self.assertEqual(len(safety.backups(self.home)),2)
+        self.assertNotEqual(safety.backups(self.home)[0],selected)
 
     def test_incremental_and_reconciliation(self):
         source=self.root/'input.db'

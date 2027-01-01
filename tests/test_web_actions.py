@@ -172,3 +172,95 @@ class BrowserCompressionSettingsTests(unittest.TestCase):
                     self.call(action, **data)
                 self.assertEqual(self.config, before)
                 self.assertEqual(self.config_path.read_bytes(), on_disk)
+
+
+class BrowserSettingsLockTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.context = SimpleNamespace(home=Path(folder.name), config={}, device='local',
+                                       operation_lock=Lock(), restart_required=Event())
+
+    def call(self, action, **data):
+        return settings_from_browser(self.context, action, data)
+
+    def test_view_and_job_reads_bypass_lock_and_restart_check(self):
+        self.context.operation_lock.acquire()
+        self.addCleanup(self.context.operation_lock.release)
+        self.context.restart_required.set()
+        self.context.job = dict(id='job-1', phase='准备', n=2, cancel=False)
+
+        with patch('opencode_usage.maintenance.load', return_value={'dark': True}):
+            self.assertEqual(self.call('view-get'), {'dark': True})
+        self.assertEqual(self.call('job-status', job='job-1'), self.context.job)
+        self.assertFalse(self.context.job['cancel'])
+        self.assertEqual(self.call('job-cancel', job='job-1'), dict(self.context.job, cancel=True))
+        self.assertTrue(self.context.job['cancel'])
+        self.assertEqual(self.call('job-status', job='other'), {'phase': '等待任务', 'n': 0})
+
+    def test_job_cancel_does_not_interrupt_cost_submission(self):
+        self.context.job = dict(id='job-1', phase='提交费用', n=2, cancel=False)
+        self.assertEqual(self.call('job-cancel', job='job-1'), self.context.job)
+        self.assertFalse(self.context.job['cancel'])
+
+    def test_every_other_action_acquires_before_restart_check_and_releases(self):
+        actions = (
+            'view-save', 'workspace-backup', 'workspace-recover', 'backup-inspect',
+            'expenses-get', 'expenses-save', 'expenses-delete', 'schedule-get', 'schedule-save',
+            'install-update', 'migrate-workspace', 'open-workspace', 'export-csv',
+            'export-snapshot', 'export-dir-save', 'prices-get', 'prices-history', 'prices-undo',
+            'prices-export', 'prices-batch-preview', 'prices-batch-save', 'prices-override-preview',
+            'prices-override-save', 'backup-settings-save', 'backup-create', 'backup-list',
+            'backup-restore', 'diagnose', 'device-save', 'source-save', 'import-preview',
+            'import-confirm', 'sync-save', 'price-file-save', 'settings-save', 'settings-get',
+            'unknown-action',
+        )
+        self.context.restart_required.set()
+        for action in actions:
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(ValueError, '^请退出并重新运行 OCU。$'):
+                    self.call(action)
+                self.assertFalse(self.context.operation_lock.locked())
+
+    def test_lock_contention_precedes_restart_and_action_validation(self):
+        self.context.restart_required.set()
+        self.context.operation_lock.acquire()
+        self.addCleanup(self.context.operation_lock.release)
+        with self.assertRaisesRegex(ValueError, '^OCU 正在执行其他操作，请稍后再试。$'):
+            self.call('view-save')
+        self.assertTrue(self.context.operation_lock.locked())
+
+    def test_extracted_handlers_run_under_lock_and_release_on_return_or_error(self):
+        handlers = {
+            'backup-list': '_backup_action',
+            'import-preview': '_import_action',
+            'sync-save': '_sync_settings_action',
+            'price-file-save': '_price_file_action',
+            'export-csv': '_export_action',
+            'settings-get': '_settings_action',
+        }
+        for action, helper in handlers.items():
+            with self.subTest(action=action):
+                def handle(*args):
+                    self.assertTrue(self.context.operation_lock.locked())
+                    return {'ok': True}
+                with patch(f'opencode_usage.web_actions.{helper}', side_effect=handle):
+                    self.assertEqual(self.call(action), {'ok': True})
+                self.assertFalse(self.context.operation_lock.locked())
+                with patch(f'opencode_usage.web_actions.{helper}', side_effect=ValueError('handler failed')):
+                    with self.assertRaisesRegex(ValueError, '^handler failed$'):
+                        self.call(action)
+                self.assertFalse(self.context.operation_lock.locked())
+
+    def test_price_override_job_is_visible_without_lock_and_cleared_on_cancel(self):
+        def cancel(*args):
+            progress = args[-1]
+            self.assertTrue(self.context.operation_lock.locked())
+            self.assertEqual(self.call('job-status', job='job-1'), self.context.job)
+            self.call('job-cancel', job='job-1')
+            progress('准备', 1)
+        with patch('opencode_usage.web_actions._price_action', side_effect=cancel):
+            with self.assertRaisesRegex(ValueError, '^已取消，未更改参考费用。$'):
+                self.call('prices-override-save', job='job-1')
+        self.assertIsNone(self.context.job)
+        self.assertFalse(self.context.operation_lock.locked())

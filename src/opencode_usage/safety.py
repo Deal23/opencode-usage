@@ -448,6 +448,23 @@ def _verified_keeper(path, stamp, fields):
     return True
 
 
+def reuse_verified_backup(path):
+    """Reuse a positive proof only for non-authoritative refresh checks.
+
+    The process-local keeper cache is keyed by file identity, complete archive
+    state, and validated metadata. A hit still hashes the artifact, but avoids
+    another decompression and SQLite integrity/schema/count scan. Restore,
+    drill, and explicit/batch verification deliberately bypass this shortcut.
+    """
+    path = Path(path)
+    candidate = _rotation_candidate(path)
+    if candidate is None:
+        # A changed or malformed candidate must be reported by the normal
+        # verifier rather than treated as a cache hit or silently trusted.
+        return verify_backup(path)['ok']
+    return _verified_keeper(path, *candidate)
+
+
 def _unchanged(path, expected):
     try:
         return _archive_state(path) == expected

@@ -76,13 +76,52 @@ class DashboardAssetTests(unittest.TestCase):
             expected = {key: value for key, value in payload.items()
                         if key not in ('message_sources', 'activity_daily', 'pricing_version')}
             old = json.dumps(expected, ensure_ascii=False, allow_nan=False).replace('<', '\\u003c')
+            compact = json.dumps(expected, ensure_ascii=False, allow_nan=False,
+                                 separators=(',', ':')).replace('<', '\\u003c')
             decoded = json.loads(raw)
             self.assertEqual(decoded, json.loads(old))
+            self.assertEqual(raw, compact)
             self.assertEqual([r['model'] for r in decoded['rows']], [model] * len(rows))
             self.assertIn('\\u003c/script>', raw)
             self.assertNotIn('</script>', raw)
             self.assertLess(len(raw.encode('utf-8')), len(old.encode('utf-8')))
             self.assertEqual(ledger.read_bytes(), before)
+
+    def test_large_report_streams_collections_in_bounded_chunks(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            ledger = home/'ledger.db'
+            page = home/'report.html'
+            rows = [dict(zip(core.FIELDS, (f'm-{i}', 's', i, 'intern', 'model', 5, 2, 0, 0, 0, 0)))
+                    for i in range(300)]
+            core.store(rows, ledger)
+            original = json.dumps
+            list_sizes = []
+
+            def tracked(value, *args, **kwargs):
+                if isinstance(value, list):
+                    list_sizes.append(len(value))
+                return original(value, *args, **kwargs)
+
+            with patch('opencode_usage.dashboard.json.dumps', side_effect=tracked):
+                payload = dashboard.render(ledger, page, local_sessions=[])
+            self.assertLessEqual(max(list_sizes), 128, list_sizes)
+            raw = re.search(r'let DATA = (.*);\nconst ORIGINAL = DATA;', page.read_text(encoding='utf-8')).group(1)
+            expected = {key: value for key, value in payload.items()
+                        if key not in ('message_sources', 'activity_daily', 'pricing_version')}
+            self.assertEqual(raw, original(expected, ensure_ascii=False, allow_nan=False,
+                                           separators=(',', ':')).replace('<', '\\u003c'))
+
+    def test_streamed_report_failure_keeps_the_previous_file(self):
+        from opencode_usage.files import atomic_output
+        with tempfile.TemporaryDirectory() as folder:
+            page = Path(folder)/'report.html'
+            page.write_text('previous report', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                with atomic_output(page, newline='\n') as stream:
+                    dashboard._write_dashboard_page(stream, '@@DATA@@', {}, {'rows': [float('nan')]})
+            self.assertEqual(page.read_text(encoding='utf-8'), 'previous report')
 
     def test_wheel_contains_dashboard_assets_and_web_actions(self):
         with tempfile.TemporaryDirectory() as folder:

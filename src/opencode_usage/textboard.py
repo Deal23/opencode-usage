@@ -143,38 +143,10 @@ def session_title(title, sid):
     return title if title and title != '未命名会话' else f"未命名 · {clean(sid[-8:]).replace('│', '|')}"
 
 
-def recent_totals(rows, key_for, name_for):
-    # Dashboard rows are newest first (created_ms, before rounding for display).
-    # Keep the first five distinct entries, but count their entire ledger history.
-    latest = {}
-    for row in rows:
-        key = key_for(row)
-        if key not in latest:
-            if len(latest) == 5:
-                continue
-            latest[key] = dict(name=name_for(row), last=row['t'], total=0, cost=0, missing=0, messages=0)
-        entry = latest[key]
-        entry['total'] += row['tot']
-        entry['cost'] += row['cost']
-        entry['messages'] += 1
-        entry['missing'] += int(bool(row.get('cost_missing')))
-    return latest.values()
-
-
-def recent_model_rows(rows):
-    entries = recent_totals(rows, lambda r: (r['prov'], r['model']),
-                            lambda r: clean(f"{r['model']} / {r['prov']}").replace('│', '|'))
-    return [RECENT_MODEL, *[(f"{rank}. {entry['name']}", token_amount(entry['total']),
-                             reference_amount(entry['cost'], entry['missing'], entry['messages'], 2), entry['last'])
-                            for rank, entry in enumerate(entries, 1)]]
-
-
-def recent_session_rows(rows):
-    entries = recent_totals(rows, lambda r: r['sid'],
-                            lambda r: session_title(r['title'], r['sid']))
-    return [RECENT_SESSION, *[(f"{rank}. {entry['name']}", token_amount(entry['total']),
-                               reference_amount(entry['cost'], entry['missing'], entry['messages'], 2), entry['last'])
-                              for rank, entry in enumerate(entries, 1)]]
+def recent_rows(entries, header, name_for):
+    return [header, *[(f"{rank}. {name_for(entry['row'])}", token_amount(entry['total']),
+                       reference_amount(entry['cost'], entry['missing'], entry['messages'], 2), entry['row']['t'])
+                      for rank, entry in enumerate(entries, 1)]]
 
 
 def render(payload, now=None, width=10000):
@@ -185,35 +157,59 @@ def render(payload, now=None, width=10000):
     title = 'OCU  /  用量报告'
     lines = [title, '─' * min(width, cell_width(title)),
              f"快照时间  {now:%Y-%m-%d %H:%M}  {payload.get('timezone', 'UTC+8')}"]
-    week = []
+    period_windows = []
+    for label, span in (('今日', 1), ('近 7 天', 7), ('近 30 天', 30), ('累计总览', None)):
+        start = (today - timedelta(days=span-1)).isoformat() if span else None
+        period_windows.append((label, start, dict(total=0, cost=0, missing=0, messages=0)))
+    week_totals = {}
+    recent_sessions, recent_models = {}, {}
+    missing = 0
+    first = last = rows[0]['d'] if rows else None
+    # Dashboard rows are newest first (created_ms, before rounding for display).
+    # Collect all windows and recent tables together; retain the first five
+    # distinct recent entries while counting their entire ledger history.
+    today_text = today.isoformat()
+    for row in rows:
+        date = row['d']
+        absent = bool(row.get('cost_missing'))
+        first = min(first, date)
+        last = max(last, date)
+        for label, start, totals in period_windows:
+            if start is None or start <= date <= today_text:
+                totals['total'] += row['tot']
+                totals['cost'] += row['cost']
+                totals['missing'] += absent
+                totals['messages'] += 1
+                if label == '近 7 天':
+                    key = (row['model'], row['prov'])
+                    entry = week_totals.setdefault(key, dict(total=0, cost=0, missing=0, messages=0))
+                    entry['total'] += row['tot']
+                    entry['cost'] += row['cost']
+                    entry['messages'] += 1
+                    entry['missing'] += int(absent)
+        for latest, key in ((recent_sessions, row['sid']), (recent_models, (row['prov'], row['model']))):
+            if key not in latest:
+                if len(latest) == 5:
+                    continue
+                latest[key] = dict(row=row, total=0, cost=0, missing=0, messages=0)
+            entry = latest[key]
+            entry['total'] += row['tot']
+            entry['cost'] += row['cost']
+            entry['messages'] += 1
+            entry['missing'] += int(absent)
+        missing += absent
     if rows:
-        lines += [f"记录区间  {min(r['d'] for r in rows)} 至 {max(r['d'] for r in rows)}", '', '── 用量对比 ──']
+        lines += [f"记录区间  {first} 至 {last}", '', '── 用量对比 ──']
         periods = [PERIOD]
-        for label, span in (('今日', 1), ('近 7 天', 7), ('近 30 天', 30), ('累计总览', None)):
-            subset = rows
-            if span:
-                start = (today - timedelta(days=span-1)).isoformat()
-                subset = [r for r in rows if start <= r['d'] <= today.isoformat()]
-            if span == 7:
-                week = subset
-            total = sum(r['tot'] for r in subset)
-            absent = sum(bool(r.get('cost_missing')) for r in subset)
-            amount = reference_amount(sum(r['cost'] for r in subset), absent, len(subset))
-            periods.append((label, token_amount(total), f'{len(subset):,} 条', amount))
+        for label, _, totals in period_windows:
+            amount = reference_amount(totals['cost'], totals['missing'], totals['messages'])
+            periods.append((label, token_amount(totals['total']), f"{totals['messages']:,} 条", amount))
         lines.extend(table(periods, width))
     else:
         lines += ['', '暂无用量记录；在主菜单选 1 刷新，或在数据菜单导入快照。']
 
     # Use the same seven-day window as the comparison, not lifetime model aggregates.
-    totals = {}
-    for r in week:
-        key = (r['model'], r['prov'])
-        entry = totals.setdefault(key, dict(total=0, cost=0, missing=0, messages=0))
-        entry['total'] += r['tot']
-        entry['cost'] += r['cost']
-        entry['messages'] += 1
-        entry['missing'] += int(bool(r.get('cost_missing')))
-    active = {key: entry for key, entry in totals.items() if entry['total']}
+    active = {key: entry for key, entry in week_totals.items() if entry['total']}
     if active:
         week_total = sum(entry['total'] for entry in active.values())
         models = [MODEL]
@@ -234,11 +230,14 @@ def render(payload, now=None, width=10000):
         lines += ['', '── 会话排行 · 累计 Token 前 5 ──', *table(sessions, width)]
 
     if rows:
-        lines += ['', '── 最近活跃会话 · 前 5 ──', *table(recent_session_rows(rows), width),
-                  '', '── 最近活跃模型 · 前 5 ──', *table(recent_model_rows(rows), width)]
+        lines += ['', '── 最近活跃会话 · 前 5 ──',
+                  *table(recent_rows(recent_sessions.values(), RECENT_SESSION,
+                                     lambda row: session_title(row['title'], row['sid'])), width),
+                  '', '── 最近活跃模型 · 前 5 ──',
+                  *table(recent_rows(recent_models.values(), RECENT_MODEL,
+                                     lambda row: clean(f"{row['model']} / {row['prov']}").replace('│', '|')), width)]
 
     alerts = list(payload.get('warnings', []))
-    missing = sum(bool(r.get('cost_missing')) for r in rows)
     if missing:
         alerts.insert(0, f'累计 {missing:,} 条消息缺价；* 表示仅计已知费用，缺价不等于免费。')
     devices = payload.get('sync', {}).get('devices', {}).values()

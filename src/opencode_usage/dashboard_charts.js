@@ -192,8 +192,9 @@ function drawActivity() {
   if(!trendByModel)for(let n=0;n<=costCeil+costStep/100;n+=costStep) {const y=T+ph-n/costCeil*ph;svg+=`<text class="trend-axis-tick" x="${w-R+8}" y="${y+4}">¥${money(n)}</text>`;}
   const slot=pw/chartDays.length,bw=Math.min(slot,Math.max(.5,slot*.7)), label=d=>d.hour===undefined?d.date:`${d.date} ${String(d.hour).padStart(2,'0')}:00–${String(d.hour+1).padStart(2,'0')}:00`;
   const selectedIndex=chartDays.findIndex(d=>d.date===activitySelected&&(d.hour===undefined||d.hour===activitySelectedHour)),chartFocus=selectedIndex>=0?selectedIndex:0;
-  const series=trendByModel?stackSeries(chartDays):null;
-  if(series)svg+=trendLegendSvg(series,w,L,R,displayWidth);
+  const distribution=trendByModel?stackSeries(chartDays):null;
+  const series=distribution?.series;
+  if(distribution)svg+=trendLegendSvg(distribution.legend,w,L,R,displayWidth);
   else svg+=trendOverviewLegendSvg(w,L,R,displayWidth,axisTitleY);
   let targets='';
   chartDays.forEach((d,i)=>{

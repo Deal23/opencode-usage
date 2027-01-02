@@ -524,6 +524,7 @@ class BrowserIntegrationTests(unittest.TestCase):
             legend = page.locator('#activity-chart .model-legend')
             expect(legend).to_be_visible()
             expect(legend.locator('[role="listitem"]')).to_have_count(6)
+            expect(legend).not_to_contain_text('其他模型')
             legend.locator('[role="listitem"]').first.click()
             expect(page.locator('#activity-dialog')).to_be_hidden()
             target = page.locator('#activity-chart [data-day]').first
@@ -561,7 +562,7 @@ class BrowserIntegrationTests(unittest.TestCase):
                 }'''))
                 self.assertEqual(
                     legend.locator('rect').evaluate_all('els=>els.map(el=>getComputedStyle(el).fill)'),
-                    page.locator('#activity-chart rect[aria-hidden]').evaluate_all('els=>els.map(el=>getComputedStyle(el).fill)'))
+                    page.locator('#activity-chart rect[aria-hidden]').evaluate_all('els=>els.slice(0,6).map(el=>getComputedStyle(el).fill)'))
                 self.assertTrue(legend.evaluate('''legend=>{
                   const svg=legend.ownerSVGElement;
                   return [...legend.querySelectorAll('text')].every(el=>{
@@ -578,8 +579,7 @@ class BrowserIntegrationTests(unittest.TestCase):
                   const bars=[...document.querySelectorAll('#activity-chart rect[aria-hidden]')];
                   const colors=[...tip.querySelectorAll('i')].map(el=>getComputedStyle(el).backgroundColor);
                   const barColors=bars.map(el=>getComputedStyle(el).fill);
-                  return colors.slice(0,5).every((color,i)=>color===barColors[i]) &&
-                    colors.slice(5).every(color=>color===barColors[5]);
+                  return new Set(barColors).size===barColors.length && colors.every((color,i)=>color===barColors[i]);
                 }'''))
                 expect(tip.locator('.trend-tip-action')).to_have_text('点击查看模型分布')
                 self.assertTrue(tip.evaluate('''tip=>{
@@ -627,7 +627,7 @@ class BrowserIntegrationTests(unittest.TestCase):
             expect(legend.locator('i')).to_have_count(8)
             first_color = page.locator('#activity-chart rect[aria-hidden]').first.get_attribute('fill')
             self.assertIn(first_color, legend.filter(has_text='model-7').locator('i').get_attribute('style'))
-            expect(legend.filter(has_text='其他模型')).to_have_count(3)
+            expect(legend.filter(has_text='其他模型')).to_have_count(0)
             page.click('#distribution-done')
             page.select_option('#trend-metric', 'cost')
             page.click('#trend-visible')

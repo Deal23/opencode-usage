@@ -3,6 +3,7 @@ let trendByModel=false,activityView='sessions',distributionMetric='total';
 const hiddenModels=new Set();
 const distributionOptions={trend:new Map(),day:new Map()};
 const distributionColors=['#5566d9','#1ba698','#ae79df','#e9a042','#dc6381','#94a1ba'];
+const distributionColor=index=>index<distributionColors.length?distributionColors[index]:`hsl(${((index*137.508+180)%360).toFixed(1)},58%,${index%2?62:48}%)`;
 const bucketKey=(date,hour)=>hour==null?date:date+'/'+hour;
 const emptyBucket=()=>({total:0,cost:0,missing:0,models:new Map()});
 const bucketCache=new WeakMap();
@@ -74,19 +75,17 @@ function stackSeries(days){
     .sort((a,b)=>b.value-a.value||a.name.localeCompare(b.name));
   const sum=sorted.reduce((s,m)=>s+m.value,0);
   sorted.forEach((m,i)=>{
-    m.color=distributionColors[Math.min(i,5)];
+    m.color=distributionColor(i);
     m.share=modelShare(m.value,sum);
-    m.grouped=i>=5;
   });
-  const series=sorted.slice(0,5);
-  if(sorted.length>5)series.push({name:'其他模型',keys:new Set(sorted.slice(5).map(m=>m.key)),color:distributionColors[5]});
+  const series=sorted;
   if(!series.length){
     const empty=days.some(d=>d.models.size)?(metric==='cost'?(days.some(d=>d.missing)?'缺价，暂无已知费用':'参考费用为 ¥0.00'):'暂无 Token 用量'):
       hidden?'当前没有可见用量，可在「显示模型」中调整。':'当前范围暂无用量';
     $('#trend-status').innerHTML=`<span>${empty}</span>`;
     $('#trend-status').hidden=false;
   }
-  return series;
+  return {series,legend:series.slice(0,6)};
 }
 function trendChartTop(w,displayWidth){
   const scale=w/Math.max(1,displayWidth||w),rows=w<540?3:2;
@@ -126,18 +125,12 @@ function stackedBar(day,series,x,width,baseline,scale){
   const metric=distributionMetric,parts=[];
   let value=0,svg='';
   for(const m of series){
-    let amount=day.models.get(m.key)?.[metric]||0;
-    if(m.keys)for(const item of day.models.values())if(m.keys.has(item.key))amount+=item[metric];
+    const amount=day.models.get(m.key)?.[metric]||0;
     if(!amount)continue;
     value+=amount;
     svg+=`<rect x="${x}" y="${baseline-value*scale}" width="${width}" height="${amount*scale}" fill="${m.color}" aria-hidden="true"/>`;
-    const entries=m.keys
-      ?[...day.models.values()].filter(item=>m.keys.has(item.key)&&item[metric]).sort((a,b)=>b[metric]-a[metric]||a.name.localeCompare(b.name))
-      :[{key:m.key,name:m.name,[metric]:amount}];
-    for(const item of entries){
-      const label=metric==='cost'?`¥${item[metric].toFixed(2)}`:`${compactToken(item[metric])} Token`;
-      parts.push({name:item.name,color:m.color,label,share:modelShare(item[metric],day[metric])});
-    }
+    const label=metric==='cost'?`¥${amount.toFixed(2)}`:`${compactToken(amount)} Token`;
+    parts.push({name:m.name,color:m.color,label,share:modelShare(amount,day[metric])});
   }
   return {svg,parts};
 }
@@ -219,7 +212,7 @@ function openDistributionPicker(id){
     const swatch=m.color?`<i style="background:${m.color}" aria-hidden="true"></i>`:'';
     const value=cost?costLabel(m.value,m.missing):nf(m.value)+' Token';
     const share=m.share||(cost&&m.missing?'缺价':'—');
-    const info=trend&&!hiddenModels.has(m.key)?`<small title="${value}">${m.grouped?'其他模型 · ':''}${share}</small>`:'';
+    const info=trend&&!hiddenModels.has(m.key)?`<small title="${value}">${share}</small>`:'';
     return `<label><input type="checkbox" aria-label="${esc(m.name)}" value="${i}" ${hiddenModels.has(m.key)?'':'checked'}>${swatch}<span>${esc(m.name)}</span>${info}</label>`;
   }).join('');
   const inputs=[...options.querySelectorAll('input')];

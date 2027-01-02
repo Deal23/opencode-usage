@@ -124,6 +124,7 @@ input[type=checkbox]{margin:0;accent-color:var(--accent)}
 #activity-chart svg{touch-action:pan-y;user-select:none}
 .activity-card>.section-heading{align-self:center}
 .trend-heading{align-items:center}
+#trend-key{visibility:hidden}
 #trend-view{margin-left:auto}
 .trend-plot{min-width:0;position:relative}
 #trend-status{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;text-align:center}
@@ -303,6 +304,7 @@ dialog::backdrop{background:#16243d80}
 @media(max-width:1100px){.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(min-width:901px) and (max-width:1150px),(max-width:600px){
   #trend-key,#trend-model-tools{order:1;width:100%;min-height:32px;align-content:center}
+  /* Reserve the overview subtitle row without duplicating the in-chart legend. */
   #trend-key{display:flex;align-items:center}
 }
 @media(max-width:900px){

@@ -88,6 +88,40 @@ function stackSeries(days){
   }
   return series;
 }
+function trendChartTop(w,displayWidth){
+  const scale=w/Math.max(1,displayWidth||w),rows=w<540?3:2;
+  return Math.max(w<540?72:48,(30+(rows-1)*16)*scale);
+}
+function trendLegendLabel(name,maxWidth,fontSize){
+  let width=0,label='';
+  for(const char of name){
+    const size=char.codePointAt(0)>0x2e7f?fontSize:fontSize*.58;
+    if(width+size>maxWidth-fontSize)return label+'…';
+    label+=char;width+=size;
+  }
+  return label;
+}
+function trendLegendSvg(series,w,left,right,displayWidth){
+  if(!series.length)return '';
+  const scale=w/Math.max(1,displayWidth||w),narrow=w<540,columns=narrow?2:3;
+  const cell=(w-left-right)/columns,rowHeight=16*scale,top=14*scale;
+  const fontSize=11*scale,swatch=10*scale,gap=5*scale;
+  return `<g class="trend-legend model-legend" role="list" aria-label="模型图例">${series.map((m,i)=>{
+    const row=Math.floor(i/columns),itemsInRow=Math.min(columns,series.length-row*columns);
+    const offset=itemsInRow===1?(columns-1)/2:0;
+    const x=left+((i%columns)+offset)*cell,y=top+row*rowHeight;
+    const label=trendLegendLabel(m.name,cell-gap-swatch-gap,fontSize);
+    return `<g role="listitem" aria-label="${esc(m.name)}"><title>${esc(m.name)}</title><rect x="${x}" y="${y-8*scale}" width="${swatch}" height="${swatch}" rx="${2*scale}" fill="${m.color}"/><text x="${x+swatch+gap}" y="${y}" style="font-size:${fontSize}px">${esc(label)}</text></g>`;
+  }).join('')}</g>`;
+}
+function trendOverviewLegendSvg(w,left,right,displayWidth,axisTitleY){
+  const scale=w/Math.max(1,displayWidth||w),cell=(w-left-right)/2,y=axisTitleY/2+4*scale;
+  const swatch=10*scale,gap=5*scale;
+  return `<g class="trend-legend overview-legend" role="list" aria-label="趋势图例">
+    <g role="listitem" aria-label="Token 柱"><rect x="${left}" y="${y-8*scale}" width="${swatch}" height="${swatch}" rx="${2*scale}" fill="var(--bar)"/><text x="${left+swatch+gap}" y="${y}" style="font-size:${11*scale}px">Token</text></g>
+    <g role="listitem" aria-label="参考花费折线"><line x1="${left+cell}" y1="${y-3*scale}" x2="${left+cell+swatch}" y2="${y-3*scale}" stroke="var(--cost-line)" stroke-width="${2*scale}"/><text x="${left+cell+swatch+gap}" y="${y}" style="font-size:${11*scale}px">参考花费</text></g>
+  </g>`;
+}
 function stackedBar(day,series,x,width,baseline,scale){
   const metric=distributionMetric,parts=[];
   let value=0,svg='';
@@ -97,8 +131,13 @@ function stackedBar(day,series,x,width,baseline,scale){
     if(!amount)continue;
     value+=amount;
     svg+=`<rect x="${x}" y="${baseline-value*scale}" width="${width}" height="${amount*scale}" fill="${m.color}" aria-hidden="true"/>`;
-    const label=metric==='cost'?`¥${amount.toFixed(2)}`:`${compactToken(amount)} Token`;
-    parts.push({name:m.name,color:m.color,label,share:modelShare(amount,day[metric])});
+    const entries=m.keys
+      ?[...day.models.values()].filter(item=>m.keys.has(item.key)&&item[metric]).sort((a,b)=>b[metric]-a[metric]||a.name.localeCompare(b.name))
+      :[{key:m.key,name:m.name,[metric]:amount}];
+    for(const item of entries){
+      const label=metric==='cost'?`¥${item[metric].toFixed(2)}`:`${compactToken(item[metric])} Token`;
+      parts.push({name:item.name,color:m.color,label,share:modelShare(item[metric],day[metric])});
+    }
   }
   return {svg,parts};
 }

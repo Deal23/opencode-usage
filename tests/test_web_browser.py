@@ -521,6 +521,11 @@ class BrowserIntegrationTests(unittest.TestCase):
             page.set_default_timeout(5000)
             page.goto(_offline_report(Path(folder), rows, [], {}).resolve().as_uri())
             page.click('#trend-view [data-view="models"]')
+            legend = page.locator('#activity-chart .model-legend')
+            expect(legend).to_be_visible()
+            expect(legend.locator('[role="listitem"]')).to_have_count(6)
+            legend.locator('[role="listitem"]').first.click()
+            expect(page.locator('#activity-dialog')).to_be_hidden()
             target = page.locator('#activity-chart [data-day]').first
             tip = page.locator('#trend-tooltip')
             for width, metric, first, amount in [(1440, 'total', 'model-7', '700 Token'),
@@ -536,13 +541,45 @@ class BrowserIntegrationTests(unittest.TestCase):
                 expect(target.locator('title')).to_have_count(0)
                 expect(tip.locator('span').first).to_have_text(first)
                 expect(tip.locator('b').first).to_have_text(amount)
-                expect(tip.locator('span').last).to_have_text('其他模型')
+                expect(tip.locator('span').last).to_have_text('model-1' if metric == 'total' else 'model-7')
                 expect(tip.locator('.trend-tip-rows small').first).to_have_text('25.0%')
-                expect(tip.locator('i')).to_have_count(6)
+                expect(tip.locator('i')).to_have_count(7)
+                legend_rows = legend.locator('[role="listitem"]').evaluate_all('els=>new Set(els.map(el=>Math.round(el.getBoundingClientRect().top))).size')
+                self.assertEqual(legend_rows, 3 if width == 320 else 2)
+                if width == 1440:
+                    boxes = legend.locator('[role="listitem"]').evaluate_all('els=>els.map(el=>{const r=el.getBoundingClientRect();return [r.left,r.top];})')
+                    self.assertEqual(len({box[1] for box in boxes[:3]}), 1)
+                    self.assertEqual(len({box[1] for box in boxes[3:]}), 1)
+                    self.assertNotEqual(boxes[3][1], boxes[0][1])
+                    self.assertEqual(boxes[3][0], boxes[0][0])
+                    self.assertGreater(boxes[4][0], boxes[0][0])
+                self.assertTrue(page.locator('.trend-axis-title').first.evaluate('''el=>{
+                  const svg=el.ownerSVGElement,tick=svg.querySelector('line').nextElementSibling;
+                  const scale=svg.getBoundingClientRect().width/svg.viewBox.baseVal.width;
+                  return el.getBoundingClientRect().bottom<=svg.querySelector('line').getBoundingClientRect().top &&
+                    (Number(tick.getAttribute('y'))-Number(el.getAttribute('y')))*scale>=12;
+                }'''))
+                self.assertEqual(
+                    legend.locator('rect').evaluate_all('els=>els.map(el=>getComputedStyle(el).fill)'),
+                    page.locator('#activity-chart rect[aria-hidden]').evaluate_all('els=>els.map(el=>getComputedStyle(el).fill)'))
+                self.assertTrue(legend.evaluate('''legend=>{
+                  const svg=legend.ownerSVGElement;
+                  return [...legend.querySelectorAll('text')].every(el=>{
+                    const box=el.getBBox();
+                    return box.x>=0 && box.x+box.width<=svg.viewBox.baseVal.width;
+                  });
+                }'''))
+                self.assertTrue(legend.locator('text').first.evaluate('''el=>{
+                  const svg=el.ownerSVGElement;
+                  const shown=parseFloat(getComputedStyle(el).fontSize)*svg.getBoundingClientRect().width/svg.viewBox.baseVal.width;
+                  return shown>=10.5 && shown<=11.5;
+                }'''))
                 self.assertTrue(tip.evaluate('''tip=>{
-                  const bars=document.querySelectorAll('#activity-chart rect[aria-hidden]');
-                  return [...tip.querySelectorAll('i')].every((el,i)=>
-                    getComputedStyle(el).backgroundColor===getComputedStyle(bars[i]).fill);
+                  const bars=[...document.querySelectorAll('#activity-chart rect[aria-hidden]')];
+                  const colors=[...tip.querySelectorAll('i')].map(el=>getComputedStyle(el).backgroundColor);
+                  const barColors=bars.map(el=>getComputedStyle(el).fill);
+                  return colors.slice(0,5).every((color,i)=>color===barColors[i]) &&
+                    colors.slice(5).every(color=>color===barColors[5]);
                 }'''))
                 expect(tip.locator('.trend-tip-action')).to_have_text('点击查看模型分布')
                 self.assertTrue(tip.evaluate('''tip=>{
@@ -563,7 +600,7 @@ class BrowserIntegrationTests(unittest.TestCase):
             hour = page.locator('#activity-chart [data-hour="6"]')
             hour.hover()
             expect(tip).to_contain_text('06:00–07:00')
-            expect(tip.locator('i')).to_have_count(6)
+            expect(tip.locator('i')).to_have_count(7)
             hour.click()
             expect(tip).to_be_hidden()
             expect(page.locator('#activity-dialog')).to_be_visible()
@@ -578,6 +615,12 @@ class BrowserIntegrationTests(unittest.TestCase):
             page = browser.new_page(offline=True)
             page.set_default_timeout(5000)
             page.goto(_offline_report(Path(folder), rows, [], {}).resolve().as_uri())
+            stats = page.locator('#activity-stats')
+            expect(stats).to_contain_text('总 Token 用量')
+            expect(stats).to_contain_text('2.85 K')
+            expect(stats).not_to_contain_text('日均参考费用')
+            expect(stats).not_to_contain_text('含无用量日期')
+            expect(stats.locator('time')).to_have_text('2024/05/10')
             page.click('#trend-view [data-view="models"]')
             page.click('#trend-visible')
             legend = page.locator('#distribution-options label')
@@ -595,7 +638,7 @@ class BrowserIntegrationTests(unittest.TestCase):
             expect(page.locator('#activity-chart')).to_contain_text('仅已知费用')
             expect(page.locator('#activity-chart polyline')).to_have_count(0)
             fee_only = page.locator('#activity-chart [data-day="2024-05-12"]')
-            expect(fee_only).to_have_attribute('aria-label', re.compile('其他模型：¥13.33'))
+            expect(fee_only).to_have_attribute('aria-label', re.compile('fee-only：¥13.33'))
             fee_only.press('Enter')
             expect(page.locator('.day-model')).to_contain_text('fee-only')
             expect(page.locator('.day-model')).to_contain_text('¥13.33')
@@ -605,6 +648,15 @@ class BrowserIntegrationTests(unittest.TestCase):
                 page.set_viewport_size({'width': width, 'height': 800})
                 page.click('#trend-view [data-view="overview"]')
                 page.wait_for_function('activityCanvas===trendCanvasWidth()')
+                expect(page.locator('#activity-chart .model-legend')).to_have_count(0)
+                expect(page.locator('#activity-chart .overview-legend [role="listitem"]')).to_have_count(2)
+                self.assertTrue(page.locator('#activity-chart .trend-axis-title').nth(1).evaluate('''el=>{
+                  const ticks=[...el.ownerSVGElement.querySelectorAll('.trend-axis-tick')];
+                  const right=ticks.find(tick=>tick.getAttribute('text-anchor')!=='end');
+                  return el.getAttribute('x')===right.getAttribute('x') && el.getAttribute('text-anchor')!=='end';
+                }'''))
+                page.locator('#activity-chart .overview-legend [role="listitem"]').first.click()
+                expect(page.locator('#activity-dialog')).to_be_hidden()
 
                 def plot_bounds():
                     return page.evaluate('''() => {
@@ -617,6 +669,7 @@ class BrowserIntegrationTests(unittest.TestCase):
 
                 before = plot_bounds()
                 page.click('#trend-view [data-view="models"]')
+                expect(page.locator('#activity-chart .model-legend [role="listitem"]')).to_have_count(6)
                 self.assertEqual(plot_bounds(), before, width)
                 page.select_option('#trend-metric', 'total')
                 self.assertEqual(plot_bounds(), before, width)

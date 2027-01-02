@@ -135,24 +135,24 @@ function drawActivity() {
     const date=new Date(t).toISOString().slice(0,10);
     days.push(trendByModel?modelPeriod(date):byDate.get(date)||{date,total:0,cost:0});
   }
-  const sumTokens=days.reduce((s,d)=>s+d.total,0), sumCost=days.reduce((s,d)=>s+d.cost,0), sumMissing=days.reduce((s,d)=>s+(d.missing||0),0);
+  const sumTokens=days.reduce((s,d)=>s+d.total,0), sumMissing=days.reduce((s,d)=>s+(d.missing||0),0);
   const peakKey=costBars?'cost':'total',peakTitle=costBars?'最高花费日':'最高用量日';
   const peakDay=days.reduce((best,d)=>d[peakKey]>best[peakKey]?d:best,days[0]);
   const action=trendByModel?'查看模型分布':'查看会话';
-  const avgCost=sumCost/days.length;
   const amount=n=>'¥'+(n>=100000?compactToken(n):n.toFixed(2));
   const peakEmpty=costBars?(sumMissing?'缺价':'¥0.00'):'无用量';
   let peakStat=`<span>${peakTitle}</span><strong>${peakEmpty}</strong>`;
   if(peakDay[peakKey]>0) {
     const value=costBars?costLabel(peakDay.cost,peakDay.missing):compactToken(peakDay.total);
-    peakStat=`<span>${peakTitle} <time>${shortDate(peakDay.date)}</time></span><strong><button type="button" class="detail-link" data-day="${peakDay.date}" aria-controls="activity-dialog" aria-haspopup="dialog" aria-label="${peakTitle} ${peakDay.date.replaceAll('-','/')} · ${value}${costBars?'':' token'}，${action}" title="${value}">${costBars?amount(peakDay.cost):value}</button></strong>`;
+    peakStat=`<span>${peakTitle} <time>${peakDay.date.replaceAll('-','/')}</time></span><strong><button type="button" class="detail-link" data-day="${peakDay.date}" aria-controls="activity-dialog" aria-haspopup="dialog" aria-label="${peakTitle} ${peakDay.date.replaceAll('-','/')} · ${value}${costBars?'':' token'}，${action}" title="${value}">${costBars?amount(peakDay.cost):value}</button></strong>`;
   }
   $('#activity-stats').innerHTML=`
-    <div class="activity-stat"><span title="含无用量日期">日均 Token<small>（含无用量日期）</small></span><strong>${compactToken(Math.round(sumTokens/days.length))}</strong></div>
-    <div class="activity-stat"><span>日均<wbr>${sumMissing?'已知':'参考'}费用</span><strong title="${costLabel(avgCost,sumMissing)}">${sumMissing&&!sumCost?'缺价':amount(avgCost)}</strong></div>
+    <div class="activity-stat"><span title="含无用量日期">日均 Token</span><strong>${compactToken(Math.round(sumTokens/days.length))}</strong></div>
+    <div class="activity-stat"><span>总 Token 用量</span><strong>${compactToken(sumTokens)}</strong></div>
     <div class="activity-stat">${peakStat}</div>`;
   const firstDate=days[0].date, lastDate=days[days.length-1].date;
-  const w=trendCanvasWidth(),h=w<540?220:260,R=65,T=20,B=38;
+  const w=trendCanvasWidth(),displayWidth=activityChart.clientWidth||w,h=w<540?220:260,R=65,T=trendChartTop(w,displayWidth),B=38;
+  const axisTitleY=T-10*w/Math.max(1,displayWidth);
   const nice = n => {if(!n)return 1; const p=10**Math.floor(Math.log10(n/4)), v=n/4;return [1,2,5,10].map(x=>x*p).find(x=>x>=v)};
   let chartDays=days;
   if(hourSpan) {
@@ -176,17 +176,25 @@ function drawActivity() {
   activityLeft=L;activityWidth=pw;activityCanvas=w;
   const plotTitle=trendByModel?`${hourSpan?'每小时':'每日'}模型分布 · ${costBars?'参考费用':'Token'}`:'每日 token 与花费';
   $('#activity-chart').setAttribute('aria-label',`${plotTitle}，左右方向键移动`);
-  const unit=costBars?(chartDays.some(d=>d.missing)?'人民币（仅已知费用）':'人民币'):'token';
+  const knownOnly=costBars&&chartDays.some(d=>d.missing);
+  const unit=costBars?'人民币':'token';
   const firstTick=chartDays[0].date,lastTick=chartDays[chartDays.length-1].date;
   const tickDate=date=>w<420&&firstTick!==lastTick?shortDate(date):date;
-  const range=hourSpan?' · '+tickDate(firstTick)+(firstTick===lastTick?'':' 至 '+tickDate(lastTick)):'';
-  let svg=`<svg viewBox="0 0 ${w} ${h}" role="group" aria-label="${plotTitle}"><text x="${L}" y="12">${unit}${range}</text>`;
-  if(!trendByModel)svg+=`<text x="${w-R}" y="12" text-anchor="end">人民币</text>`;
-  for(let n=0;n<=ceil+step/100;n+=step) {const y=T+ph-n/ceil*ph;svg+=`<line x1="${L}" y1="${y}" x2="${w-R}" y2="${y}" stroke="var(--grid)"/><text x="${L-8}" y="${y+4}" text-anchor="end">${axisLabel(n)}</text>`;}
-  if(!trendByModel)for(let n=0;n<=costCeil+costStep/100;n+=costStep) {const y=T+ph-n/costCeil*ph;svg+=`<text x="${w-R+8}" y="${y+4}">¥${money(n)}</text>`;}
+  const range=hourSpan?tickDate(firstTick)+(firstTick===lastTick?'':' 至 '+tickDate(lastTick)):'';
+  const chartNote=[range,knownOnly?'仅已知费用':''].filter(Boolean).join(' · ');
+  let svg=`<svg viewBox="0 0 ${w} ${h}" role="group" aria-label="${plotTitle}">`;
+  svg+=`<text class="trend-axis-title" x="${L-8}" y="${axisTitleY}" text-anchor="end">${unit}</text>`;
+  if(!trendByModel){
+    svg+=`<text class="trend-axis-title" x="${w-R+8}" y="${axisTitleY}">人民币</text>`;
+    if(chartNote)svg+=`<text class="trend-axis-note" x="${w-R-8}" y="${axisTitleY}" text-anchor="end">${chartNote}</text>`;
+  }else if(chartNote)svg+=`<text class="trend-axis-note" x="${w-8}" y="${axisTitleY}" text-anchor="end">${chartNote}</text>`;
+  for(let n=0;n<=ceil+step/100;n+=step) {const y=T+ph-n/ceil*ph;svg+=`<line x1="${L}" y1="${y}" x2="${w-R}" y2="${y}" stroke="var(--grid)"/><text class="trend-axis-tick" x="${L-8}" y="${y+4}" text-anchor="end">${axisLabel(n)}</text>`;}
+  if(!trendByModel)for(let n=0;n<=costCeil+costStep/100;n+=costStep) {const y=T+ph-n/costCeil*ph;svg+=`<text class="trend-axis-tick" x="${w-R+8}" y="${y+4}">¥${money(n)}</text>`;}
   const slot=pw/chartDays.length,bw=Math.min(slot,Math.max(.5,slot*.7)), label=d=>d.hour===undefined?d.date:`${d.date} ${String(d.hour).padStart(2,'0')}:00–${String(d.hour+1).padStart(2,'0')}:00`;
   const selectedIndex=chartDays.findIndex(d=>d.date===activitySelected&&(d.hour===undefined||d.hour===activitySelectedHour)),chartFocus=selectedIndex>=0?selectedIndex:0;
   const series=trendByModel?stackSeries(chartDays):null;
+  if(series)svg+=trendLegendSvg(series,w,L,R,displayWidth);
+  else svg+=trendOverviewLegendSvg(w,L,R,displayWidth,axisTitleY);
   let targets='';
   chartDays.forEach((d,i)=>{
     const x=L+i*slot+(slot-bw)/2,bh=d.total/ceil*ph;
@@ -333,7 +341,7 @@ function stopTrendPan(){clearTimeout(panTimer);clearInterval(panRepeat);panTimer
 });
 activityChart.onpointerdown=event=>{
   hideTrendTip();
-  if(event.button!==0 || !DATA.daily.length || !event.target.closest('svg')) return;
+  if(event.button!==0 || !DATA.daily.length || !event.target.closest('svg') || event.target.closest('.trend-legend')) return;
   activityDrag={start:chartX(event),clientX:event.clientX,offset:hourSpan?hourOffset:activityOffset,span:hourSpan||activitySpan,hourly:!!hourSpan,box:event.shiftKey,moved:false};
   activityChart.setPointerCapture(event.pointerId);
 };
